@@ -155,19 +155,9 @@ export default function AdminNamesSection({
   };
 
   return (
-    <div className="admin-names-inline-block mt-3 pt-3 border-top">
+    <div className="admin-names-inline-block mt-5 pt-4 border-top">
       <div className="admin-names-inline-header">
         <span className="form-label m-0">Admin Names</span>
-        {isOwner && (
-          <button
-            type="button"
-            className="btn btn-add-part-colored btn-sm btn-add-admin-trigger"
-            onClick={() => setShowInviteModal(true)}
-          >
-            <span className="btn-plus-icon">+</span>
-            <span>Add More Admin Name</span>
-          </button>
-        )}
       </div>
 
       {feedback && (
@@ -298,6 +288,20 @@ export default function AdminNamesSection({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Add More Admin Name button placed below created admin boxes */}
+      {isOwner && (
+        <div className="admin-add-more-below mt-3">
+          <button
+            type="button"
+            className="btn btn-add-part-colored btn-sm btn-add-admin-trigger"
+            onClick={() => setShowInviteModal(true)}
+          >
+            <span className="btn-plus-icon">+</span>
+            <span>Add More Admin Name</span>
+          </button>
         </div>
       )}
 

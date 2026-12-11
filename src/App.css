@@ -7822,6 +7822,24 @@ img, video, canvas, svg {
 /* ==========================================================================
    ADMIN PREVIEW MODALS (QUESTION & PARTICIPANT FORM PREVIEWS)
    ========================================================================== */
+.wizard-header-compact-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
+}
+
+.btn-compact-inline {
+  width: auto !important;
+  min-width: 0 !important;
+  padding: 6px 11px !important;
+  font-size: 0.78rem !important;
+  line-height: 1.2 !important;
+  white-space: nowrap !important;
+  border-radius: 8px !important;
+}
+
 .btn-preview-toggle {
   display: inline-flex !important;
   align-items: center !important;
@@ -10202,11 +10220,19 @@ img, video, canvas, svg {
 }
 
 .admin-names-inline-block {
+  margin-top: 24px;
   margin-bottom: 16px;
-  padding: 12px 14px;
+  padding: 16px 18px;
   border-radius: 10px;
   background: #f8faff;
   border: 1px solid #e0e7ff;
+}
+
+.admin-add-more-below {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  padding-top: 6px;
 }
 
 .admin-names-inline-header {

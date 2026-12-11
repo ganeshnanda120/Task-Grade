@@ -23,7 +23,10 @@ export default function Step4ParticipantForm({
   isEditMode = false,
   isOwner = true,
   canEditExisting = true,
-  savedFieldIds = new Set()
+  savedFieldIds = new Set(),
+  canManageAdmins = false,
+  manageAdminsCount = 1,
+  onOpenManageAdmins
 }) {
   const [error, setError] = useState('');
   const [showCancelModal, setShowCancelModal] = useState(false);
@@ -387,21 +390,32 @@ export default function Step4ParticipantForm({
             Define the identification details that students must provide before taking or submitting this activity. Check "Optional" for any field you wish to make optional.
           </p>
         </div>
-        <button
-          type="button"
-          className="btn btn-secondary btn-preview-toggle"
-          onClick={() => {
-            setPreviewTestValues({});
-            setShowPreviewModal(true);
-          }}
-          title="Preview form as it appears on the student screen"
-        >
-          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
-            <circle cx="12" cy="12" r="3" />
-          </svg>
-          <span>Preview Form</span>
-        </button>
+        <div className="wizard-header-compact-actions">
+          {canManageAdmins && onOpenManageAdmins && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-compact-inline"
+              onClick={onOpenManageAdmins}
+            >
+              Manage Admins ({manageAdminsCount})
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-secondary btn-preview-toggle btn-compact-inline"
+            onClick={() => {
+              setPreviewTestValues({});
+              setShowPreviewModal(true);
+            }}
+            title="Preview form as it appears on the student screen"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+              <circle cx="12" cy="12" r="3" />
+            </svg>
+            <span>Preview Form</span>
+          </button>
+        </div>
       </div>
 
       {!canEditExisting && (

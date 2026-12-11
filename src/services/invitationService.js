@@ -124,6 +124,26 @@ export const hashInvitationToken = async (rawToken) => {
   return sha256FallbackHex(rawToken);
 };
 
+export const getPermissionsSignature = (permissions) => {
+  const norm = normalizeAdminPermissions(permissions);
+  return [
+    norm.questionGeneration ? '1' : '0',
+    norm.participantFormGeneration ? '1' : '0',
+    norm.evaluation ? '1' : '0',
+    norm.edit ? '1' : '0'
+  ].join('-');
+};
+
+export const countEnabledPermissions = (permissions) => {
+  const norm = normalizeAdminPermissions(permissions);
+  return (
+    (norm.questionGeneration ? 1 : 0) +
+    (norm.participantFormGeneration ? 1 : 0) +
+    (norm.evaluation ? 1 : 0) +
+    (norm.edit ? 1 : 0)
+  );
+};
+
 /**
  * Generates an invitation URL without exposing permission data or credentials in the URL.
  * @param {string} activityId
@@ -463,6 +483,120 @@ export const createAdminInvitation = async ({
     }
   }
 
+  const permSig = getPermissionsSignature(normalizedPermissions);
+  const permCount = countEnabledPermissions(normalizedPermissions);
+
+  // Check if an active invitation with the exact same permissions already exists for this activity
+  const candidateMap = new Map();
+  const collectCandidate = (inv) => {
+    if (!inv || !inv.tokenHash) return;
+    const status = inv.status || 'pending';
+    const expiresMs = Number(inv.expiresAtMs || 0);
+    if (status === 'revoked' || status !== 'pending' || (expiresMs > 0 && expiresMs <= Date.now())) return;
+    if (getPermissionsSignature(inv.permissions) !== permSig) return;
+    const url = inv.inviteUrl || getCachedOwnerSessionInviteUrl(inv.tokenHash);
+    if (!url) return;
+    candidateMap.set(inv.tokenHash, { ...inv, inviteUrl: url });
+  };
+
+  if (currentActivity.invitationsByHash && typeof currentActivity.invitationsByHash === 'object') {
+    Object.values(currentActivity.invitationsByHash).forEach(collectCandidate);
+  }
+  getLocalInvitationsForActivity(activityId).forEach(collectCandidate);
+
+  try {
+    const existingSnap = await getDocs(
+      query(
+        collection(db, 'activityInvitations'),
+        where('activityId', '==', activityId),
+        where('ownerUid', '==', ownerUser.uid)
+      )
+    );
+    existingSnap.forEach((docSnap) => collectCandidate(docSnap.data()));
+  } catch {
+    // Ignore query errors if offline or rules restrict list
+  }
+
+  const existingSamePerm = Array.from(candidateMap.values())
+    .sort((a, b) => Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0))[0];
+
+  if (existingSamePerm) {
+    const prevNames =
+      Array.isArray(existingSamePerm.invitedNames) && existingSamePerm.invitedNames.length > 0
+        ? existingSamePerm.invitedNames
+        : (existingSamePerm.invitedName
+            ? existingSamePerm.invitedName.split(',').map((n) => n.trim()).filter(Boolean)
+            : []);
+    const hasName = prevNames.some((n) => n.toLowerCase() === cleanName.toLowerCase());
+    const nextNames = hasName ? prevNames : [...prevNames, cleanName];
+    const nextInvitedName = nextNames.join(', ');
+    const updatedFields = sanitizeFirestorePayload({
+      invitedNames: nextNames,
+      invitedName: nextInvitedName,
+      permissionsSignature: permSig,
+      permissionCount: permCount
+    });
+
+    const updatedInvitation = {
+      ...existingSamePerm,
+      ...updatedFields
+    };
+    delete updatedInvitation.inviteUrl;
+
+    updateLocalInvitationRecord(existingSamePerm.tokenHash, updatedFields);
+
+    let updatedPrimary = false;
+    try {
+      await setDoc(doc(db, 'activityInvitations', existingSamePerm.tokenHash), updatedFields, { merge: true });
+      updatedPrimary = true;
+    } catch {
+      // Fallback below
+    }
+
+    if (!updatedPrimary || currentActivity.invitationsByHash?.[existingSamePerm.tokenHash]) {
+      try {
+        await setDoc(
+          actRef,
+          {
+            invitationsByHash: {
+              [existingSamePerm.tokenHash]: updatedInvitation
+            },
+            updatedAt: new Date().toISOString()
+          },
+          { merge: true }
+        );
+      } catch {
+        // Ignore fallback error
+      }
+    }
+
+    notifyInvitationListeners(activityId);
+
+    const ownerDisplayName =
+      currentActivity.ownerName ||
+      currentActivity.adminName ||
+      ownerProfile?.fullName ||
+      ownerUser.displayName ||
+      ownerUser.email ||
+      'Owner';
+
+    await recordActivityAuditLog(activityId, {
+      action: 'invitation_updated',
+      actorUid: ownerUser.uid,
+      actorName: ownerDisplayName,
+      actorEmail: ownerUser.email || '',
+      targetEmail: cleanEmail || null,
+      details: `Added ${cleanName} to shared permission invitation (${nextInvitedName})`,
+      permissions: normalizedPermissions
+    });
+
+    return {
+      invitation: updatedInvitation,
+      inviteUrl: existingSamePerm.inviteUrl,
+      reused: true
+    };
+  }
+
   const rawToken = generateSecureInvitationToken();
   const tokenHash = await hashInvitationToken(rawToken);
   const ttlHours = Math.max(1, Math.min(720, Number(expiresInHours) || 168));
@@ -487,11 +621,15 @@ export const createAdminInvitation = async ({
     ownerName: ownerDisplayName,
     ownerEmail: ownerUser.email || ownerProfile?.email || '',
     invitedName: cleanName,
+    invitedNames: [cleanName],
     invitedEmail: cleanEmail,
     invitedEmailLower: cleanEmailLower,
     permissions: normalizedPermissions,
+    permissionsSignature: permSig,
+    permissionCount: permCount,
     status: 'pending',
-    singleUse: true,
+    singleUse: false,
+    acceptedByUids: [],
     createdAt: new Date(createdMs).toISOString(),
     createdAtMs: createdMs,
     expiresAt: new Date(expiresAtMs).toISOString(),
@@ -872,12 +1010,24 @@ export const validateAdminInvitation = async (activityId, rawToken, currentUser)
     };
   }
 
+  if (Array.isArray(inv.acceptedByUids) && inv.acceptedByUids.includes(currentUser.uid)) {
+    return {
+      valid: false,
+      code: 'already_accepted_by_self',
+      invitation: {
+        ...inv,
+        permissions: normalizeAdminPermissions(inv.permissions)
+      },
+      message: 'You have already joined this activity using this invitation.'
+    };
+  }
+
   if (inv.status === 'accepted') {
     return {
       valid: false,
       code: 'already_accepted',
       invitation: inv,
-      message: 'This single-use invitation has already been accepted.'
+      message: 'This invitation has already been accepted.'
     };
   }
 
@@ -945,12 +1095,25 @@ export const acceptAdminInvitation = async (activityId, rawToken, currentUser, c
       throw new Error(`Only the invited account (${inv.invitedEmail}) can accept this invitation.`);
     }
 
+    const prevAccepted = Array.isArray(inv.acceptedByUids)
+      ? inv.acceptedByUids
+      : (inv.acceptedByUid ? [inv.acceptedByUid] : []);
+    if (prevAccepted.includes(currentUser.uid)) {
+      throw new Error('You have already accepted this invitation.');
+    }
+
     const ownerUid = getActivityOwnerUid(activity);
     if (ownerUid === currentUser.uid) {
       throw new Error('You are already the Primary Admin and Owner of this activity.');
     }
 
     const grantedPermissions = normalizeAdminPermissions(inv.permissions);
+    const nextAcceptedByUids = [...prevAccepted, currentUser.uid];
+    const targetUses =
+      Array.isArray(inv.invitedNames) && inv.invitedNames.length > 0
+        ? inv.invitedNames.length
+        : 1;
+    const nextStatus = nextAcceptedByUids.length >= targetUses ? 'accepted' : 'pending';
 
     const existingAdminUids = Array.isArray(activity.adminUids) ? activity.adminUids : [];
     const nextAdminUids = existingAdminUids.includes(currentUser.uid)
@@ -959,9 +1122,13 @@ export const acceptAdminInvitation = async (activityId, rawToken, currentUser, c
 
     const existingAdmins = Array.isArray(activity.admins) ? activity.admins : [];
     const filteredAdmins = existingAdmins.filter((a) => a && a.uid !== currentUser.uid);
+    const resolvedAdminName =
+      Array.isArray(inv.invitedNames) && inv.invitedNames.length === 1
+        ? inv.invitedNames[0]
+        : (displayName || inv.invitedName || 'Additional Admin');
     const nextAdminEntry = {
       uid: currentUser.uid,
-      name: inv.invitedName || displayName,
+      name: resolvedAdminName,
       email: currentEmail,
       permissions: grantedPermissions,
       addedAt: nowIso,
@@ -979,7 +1146,9 @@ export const acceptAdminInvitation = async (activityId, rawToken, currentUser, c
       grantedPermissions,
       nextAdminUids,
       nextAdmins,
-      nextAdminPermissions
+      nextAdminPermissions,
+      nextAcceptedByUids,
+      nextStatus
     };
   };
 
@@ -1004,11 +1173,14 @@ export const acceptAdminInvitation = async (activityId, rawToken, currentUser, c
         grantedPermissions,
         nextAdminUids,
         nextAdmins,
-        nextAdminPermissions
+        nextAdminPermissions,
+        nextAcceptedByUids,
+        nextStatus
       } = applyAcceptanceToActivity(inv, activity, now);
 
       tx.update(invRef, {
-        status: 'accepted',
+        status: nextStatus,
+        acceptedByUids: nextAcceptedByUids,
         acceptedAt: now,
         acceptedByUid: currentUser.uid,
         acceptedByEmail: currentEmail
@@ -1031,7 +1203,9 @@ export const acceptAdminInvitation = async (activityId, rawToken, currentUser, c
           adminPermissions: nextAdminPermissions,
           updatedAt: now
         },
-        grantedPermissions
+        grantedPermissions,
+        invitationStatus: nextStatus,
+        acceptedByUids: nextAcceptedByUids
       };
     });
   } catch (txErr) {
@@ -1060,12 +1234,15 @@ export const acceptAdminInvitation = async (activityId, rawToken, currentUser, c
         grantedPermissions,
         nextAdminUids,
         nextAdmins,
-        nextAdminPermissions
+        nextAdminPermissions,
+        nextAcceptedByUids,
+        nextStatus
       } = applyAcceptanceToActivity(inv, activity, now);
 
       const updatedInv = {
         ...inv,
-        status: 'accepted',
+        status: nextStatus,
+        acceptedByUids: nextAcceptedByUids,
         acceptedAt: now,
         acceptedByUid: currentUser.uid,
         acceptedByEmail: currentEmail
@@ -1093,13 +1270,16 @@ export const acceptAdminInvitation = async (activityId, rawToken, currentUser, c
           },
           updatedAt: now
         },
-        grantedPermissions
+        grantedPermissions,
+        invitationStatus: nextStatus,
+        acceptedByUids: nextAcceptedByUids
       };
     });
   }
 
   updateLocalInvitationRecord(tokenHash, {
-    status: 'accepted',
+    status: result.invitationStatus || 'accepted',
+    acceptedByUids: result.acceptedByUids || [currentUser.uid],
     acceptedAt: now,
     acceptedByUid: currentUser.uid,
     acceptedByEmail: currentEmail

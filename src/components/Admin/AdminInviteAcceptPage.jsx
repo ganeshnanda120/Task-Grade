@@ -23,9 +23,19 @@ export default function AdminInviteAcceptPage({
     let mounted = true;
     validateAdminInvitation(activityId, token, user)
       .then((res) => {
-        if (mounted) {
-          setValidationState({ key: requestKey, result: res });
+        if (!mounted) return;
+        if (res?.code === 'already_accepted_by_self') {
+          const perms = res.invitation?.permissions || {};
+          if (perms.questionGeneration || perms.participantFormGeneration || perms.edit) {
+            navigate(`/admin/edit/${activityId}`, { replace: true });
+          } else if (perms.evaluation) {
+            navigate(`/admin/submissions/${activityId}`, { replace: true });
+          } else {
+            navigate('/admin', { replace: true });
+          }
+          return;
         }
+        setValidationState({ key: requestKey, result: res });
       })
       .catch((err) => {
         if (mounted) {

@@ -20,7 +20,8 @@ export default function ManageAdminsModal({
   activity: initialActivity,
   user,
   profileData,
-  onClose
+  onClose,
+  onActivityUpdated
 }) {
   const activityId = initialActivity?.activityId;
   const [activity, setActivity] = useState(initialActivity);
@@ -101,6 +102,9 @@ export default function ManageAdminsModal({
         user
       );
       setActivity(updated);
+      if (onActivityUpdated) {
+        onActivityUpdated(updated);
+      }
       setNotice({ type: 'success', message: `Updated permission for ${adminEntry.name || adminEntry.email}.` });
       setTimeout(() => setNotice(null), 3000);
     } catch (err) {
@@ -117,6 +121,9 @@ export default function ManageAdminsModal({
     try {
       const updated = await revokeAdditionalAdminAccess(activityId, revokeTarget.uid, user);
       setActivity(updated);
+      if (onActivityUpdated) {
+        onActivityUpdated(updated);
+      }
       setNotice({ type: 'success', message: `Access revoked for ${revokeTarget.name || revokeTarget.email}.` });
       setRevokeTarget(null);
       setTimeout(() => setNotice(null), 3500);

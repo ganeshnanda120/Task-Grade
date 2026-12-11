@@ -1,10 +1,72 @@
-import { useState } from 'react';
+import { useState, useEffect, useMemo } from 'react';
+import { ACTIVITY_PERMISSION_LIST } from '../../services/activityPermissionService';
+import {
+  copyTextToClipboard,
+  countEnabledPermissions,
+  getCachedOwnerSessionInviteUrl,
+  subscribeActivityInvitations
+} from '../../services/invitationService';
 
-export default function Step5FinalizeShare({ activityId, shareUrl, activityData, onClose, isEditMode = false }) {
+export default function Step5FinalizeShare({
+  activityId,
+  shareUrl,
+  activityData,
+  user,
+  isOwner = true,
+  onClose,
+  isEditMode = false
+}) {
   const [copied, setCopied] = useState(false);
   const [shareNotice, setShareNotice] = useState('');
+  const [invitations, setInvitations] = useState([]);
+  const [copiedAdminInvId, setCopiedAdminInvId] = useState('');
 
   const finalUrl = shareUrl || `${window.location.origin}/activity/${activityId}`;
+
+  useEffect(() => {
+    if (!isOwner || !activityId || !user?.uid) return () => {};
+    const unsubscribe = subscribeActivityInvitations(activityId, user.uid, (list) => {
+      setInvitations(Array.isArray(list) ? list : []);
+    });
+    return () => unsubscribe();
+  }, [isOwner, activityId, user?.uid]);
+
+  const orderedAdminLinks = useMemo(() => {
+    return invitations
+      .filter((inv) => {
+        const status = inv?.effectiveStatus || inv?.status;
+        return status !== 'revoked' && status !== 'expired';
+      })
+      .map((inv) => {
+        const names =
+          Array.isArray(inv.invitedNames) && inv.invitedNames.length > 0
+            ? inv.invitedNames
+            : (inv.invitedName
+                ? inv.invitedName.split(',').map((n) => n.trim()).filter(Boolean)
+                : ['Invited Admin']);
+        const inviteUrl = inv.inviteUrl || getCachedOwnerSessionInviteUrl(inv.invitationId);
+        const permCount = countEnabledPermissions(inv.permissions);
+        return {
+          ...inv,
+          displayNames: names.join(', '),
+          inviteUrl,
+          permCount
+        };
+      })
+      .sort((a, b) => {
+        if (b.permCount !== a.permCount) return b.permCount - a.permCount;
+        return Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0);
+      });
+  }, [invitations]);
+
+  const handleCopyAdminLink = async (invId, url) => {
+    if (!url) return;
+    const ok = await copyTextToClipboard(url);
+    if (ok) {
+      setCopiedAdminInvId(invId);
+      setTimeout(() => setCopiedAdminInvId(''), 2500);
+    }
+  };
 
   const handleCopy = async () => {
     try {
@@ -131,6 +193,60 @@ export default function Step5FinalizeShare({ activityId, shareUrl, activityData,
           <span>Supported Apps:</span> WhatsApp • Telegram • Instagram • Email • Web Share
         </div>
       </div>
+
+      {/* Admin Invitation Links Box (Ordered by permission count descending) */}
+      {isOwner && orderedAdminLinks.length > 0 && (
+        <div className="share-card-container mt-4 text-left">
+          <label className="form-label block text-left mb-1">Admin Invitation Links:</label>
+          <p className="text-xs text-muted mb-3">
+            Ordered from most permissions to fewest. Admins with identical permissions share a single link.
+          </p>
+
+          <div className="flex flex-col gap-3">
+            {orderedAdminLinks.map((inv) => (
+              <div key={inv.invitationId} className="pending-invite-card">
+                <div className="flex-between align-center flex-wrap gap-2 mb-2">
+                  <strong className="text-sm text-dark">{inv.displayNames}</strong>
+                  <span className="badge-coadmin-pill">
+                    {inv.permCount} {inv.permCount === 1 ? 'Permission' : 'Permissions'}
+                  </span>
+                </div>
+
+                <div className="perm-pills-wrap mb-2">
+                  {ACTIVITY_PERMISSION_LIST.filter((p) => inv.permissions?.[p.key] === true).map((p) => (
+                    <span key={p.key} className="perm-status-pill on">
+                      {p.shortLabel}: ON
+                    </span>
+                  ))}
+                </div>
+
+                {inv.inviteUrl ? (
+                  <div className="share-input-group">
+                    <input
+                      type="text"
+                      className="form-input share-url-input text-xs"
+                      value={inv.inviteUrl}
+                      readOnly
+                      onClick={(e) => e.target.select()}
+                    />
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${copiedAdminInvId === inv.invitationId ? 'btn-success' : 'btn-secondary'}`}
+                      onClick={() => handleCopyAdminLink(inv.invitationId, inv.inviteUrl)}
+                    >
+                      {copiedAdminInvId === inv.invitationId ? '✓ Copied!' : 'Copy'}
+                    </button>
+                  </div>
+                ) : (
+                  <p className="text-xs text-muted m-0">
+                    Link is not cached in this browser session.
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       <div className="wizard-actions-bar flex-center mt-6">
         <button type="button" className="btn btn-primary btn-lg" onClick={onClose}>

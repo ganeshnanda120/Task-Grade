@@ -141,10 +141,14 @@ export default function AdminInviteModal({
                 <div className="invite-success-icon">✓</div>
                 <div>
                   <h4 className="m-0 font-bold text-dark text-sm">
-                    Invitation Link Ready for {generatedResult.invitation.invitedName}
+                    {generatedResult.reused
+                      ? `Shared Invitation Link Updated for ${generatedResult.invitation.invitedName}`
+                      : `Invitation Link Ready for ${generatedResult.invitation.invitedName}`}
                   </h4>
                   <p className="text-xs text-muted m-0 mt-1">
-                    Single-use link bound to this activity. Copy and share it with the admin.
+                    {generatedResult.reused
+                      ? 'Same permissions detected — sharing the same link for these admins.'
+                      : 'Link bound to this activity. Copy and share it with the admin.'}
                   </p>
                 </div>
               </div>

@@ -139,6 +139,18 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
     return parts[0] ? parts[0].slice(0, 2).toUpperCase() : 'Q';
   };
 
+  // Admin Invite URL extraction helper
+  const extractAdminInviteParams = (urlInput) => {
+    if (!urlInput || !urlInput.trim()) return null;
+    const trimmed = urlInput.trim();
+    const match = trimmed.match(/\/invite\/admin\/([^/?#]+)(?:\?([^#]*))?/i);
+    if (!match || !match[1]) return null;
+    const invActivityId = decodeURIComponent(match[1]);
+    const params = new URLSearchParams(match[2] || '');
+    const token = params.get('token') || '';
+    return { activityId: invActivityId, token };
+  };
+
   // URL extraction helper
   const extractExamId = (urlInput) => {
     if (!urlInput || !urlInput.trim()) return '';
@@ -171,6 +183,33 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
     if (e) e.preventDefault();
     setUrlError('');
     setJoinedActivity(null);
+
+    const inviteParams = extractAdminInviteParams(examUrl);
+    if (inviteParams?.activityId) {
+      setJoining(true);
+      try {
+        const activity = await getActivityById(inviteParams.activityId).catch(() => null);
+        if (activity) {
+          const permsInfo = getActivityPermissionsForUser(activity, user?.uid);
+          if (permsInfo.isAuthorized) {
+            const perms = permsInfo.permissions || {};
+            if (permsInfo.isOwner || perms.questionGeneration || perms.participantFormGeneration || perms.edit) {
+              navigate(`/admin/edit/${inviteParams.activityId}`);
+            } else if (perms.evaluation) {
+              navigate(`/admin/submissions/${inviteParams.activityId}`);
+            } else {
+              navigate('/admin');
+            }
+            return;
+          }
+        }
+        const queryStr = inviteParams.token ? `?token=${encodeURIComponent(inviteParams.token)}` : '';
+        navigate(`/invite/admin/${encodeURIComponent(inviteParams.activityId)}${queryStr}`);
+        return;
+      } finally {
+        setJoining(false);
+      }
+    }
 
     const rawId = extractExamId(examUrl);
     if (!rawId) {

@@ -17,11 +17,11 @@ import {
 } from '../../services/activityService';
 import {
   ACTIVITY_PERMISSION_LIST,
+  getActivityAdminsRoster,
   getActivityPermissionsForUser,
   getAuthorizedWizardSteps
 } from '../../services/activityPermissionService';
 import { getValidParticipantFields, isParticipantFormValid } from '../../utils/participantFormUtils';
-import logoImg from '../../assets/logo.png';
 
 export default function CreateActivityWizard({
   user,
@@ -91,10 +91,10 @@ export default function CreateActivityWizard({
         duration: initialActivity.duration || { months: 0, hours: 1, minutes: 0, seconds: 0 },
         password: initialActivity.password || '',
         participantLimit: initialActivity.participantLimit ?? '',
-        autoGradeMCQ: initialActivity.autoGradeMCQ ?? true,
+        autoGradeMCQ: initialActivity.autoGradeMCQ ?? false,
         enableNegativeMarking: initialActivity.enableNegativeMarking ?? false,
         negativeMarkValue: initialActivity.negativeMarkValue ?? '0.25',
-        showPercentageScore: initialActivity.showPercentageScore ?? true,
+        showPercentageScore: initialActivity.showPercentageScore ?? false,
         participantForm: (Array.isArray(initialActivity.participantForm) && initialActivity.participantForm.length > 0)
           ? initialActivity.participantForm
           : [
@@ -141,10 +141,10 @@ export default function CreateActivityWizard({
       duration: { months: 0, hours: 1, minutes: 0, seconds: 0 },
       password: '',
       participantLimit: '',
-      autoGradeMCQ: true,
+      autoGradeMCQ: false,
       enableNegativeMarking: false,
       negativeMarkValue: '0.25',
-      showPercentageScore: true,
+      showPercentageScore: false,
       participantForm: [
         { id: 'field_name', label: 'Name', isOptional: false, required: true }
       ]
@@ -477,19 +477,13 @@ export default function CreateActivityWizard({
     }
   };
 
-  const handleHeaderBack = () => {
-    if (!isOwner) {
-      onClose();
-      return;
-    }
-    if (window.history.state?.wizardOpen) {
-      window.history.back();
-    } else if (currentStep === 1) {
-      onClose();
-    } else {
-      setCurrentStep((prev) => prev - 1);
-    }
-  };
+  const activeAdminsCount = useMemo(() => {
+    const source = liveActivity || formData;
+    return getActivityAdminsRoster({
+      ...source,
+      ownerUid: source.ownerUid || source.adminUid || user?.uid
+    }).length;
+  }, [liveActivity, formData, user?.uid]);
 
   // If access was revoked while editing, block immediately
   if (isEditMode && !userPermsInfo.isAuthorized) {
@@ -508,43 +502,6 @@ export default function CreateActivityWizard({
   return (
     <div className="fullscreen-wizard-overlay fade-in">
       <div className="fullscreen-wizard-container">
-        {/* Wizard Top Header Bar */}
-        <div className="fullscreen-wizard-header">
-          <div className="wizard-header-left">
-            <button
-              type="button"
-              className="btn-back-circular"
-              onClick={handleHeaderBack}
-              title={currentStep === 1 || !isOwner ? "Return to Admin Dashboard" : "Go to previous step"}
-              aria-label="Back"
-            >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" width="20" height="20">
-                <line x1="19" y1="12" x2="5" y2="12" />
-                <polyline points="12 19 5 12 12 5" />
-              </svg>
-            </button>
-          </div>
-
-          <div className="wizard-header-right flex-align-center gap-3">
-            {isOwner && (isEditMode || liveActivity) && (
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => setShowManageAdminsModal(true)}
-              >
-                Manage Admins ({(formData.admins || []).length + 1})
-              </button>
-            )}
-
-            <div className="brand-badge-sm">
-              <img src={logoImg} alt="Task Grade" className="brand-logo-img" />
-              <span className="wizard-header-title">
-                {isEditMode ? `Edit Activity${formData.title ? `: ${formData.title}` : ''}` : 'Activity Creator'}
-              </span>
-            </div>
-          </div>
-        </div>
-
         {/* Additional Admin Active Permissions Banner */}
         {!isOwner && (
           <div className="collaborator-perms-banner">
@@ -701,6 +658,9 @@ export default function CreateActivityWizard({
                 canAccessParticipantForm={isOwner || permissions.participantFormGeneration}
                 savedQuestionIds={savedQuestionIds}
                 onActivityUpdated={(saved) => setLiveActivity(saved)}
+                canManageAdmins={isOwner}
+                manageAdminsCount={activeAdminsCount}
+                onOpenManageAdmins={() => setShowManageAdminsModal(true)}
               />
             ) : (
               <ActivityAccessDenied
@@ -727,6 +687,9 @@ export default function CreateActivityWizard({
                 isOwner={isOwner}
                 canEditExisting={isOwner || permissions.edit}
                 savedFieldIds={savedFieldIds}
+                canManageAdmins={isOwner}
+                manageAdminsCount={activeAdminsCount}
+                onOpenManageAdmins={() => setShowManageAdminsModal(true)}
               />
             ) : (
               <ActivityAccessDenied
@@ -745,6 +708,8 @@ export default function CreateActivityWizard({
                 activityId={activityId}
                 shareUrl={publishedUrl}
                 activityData={formData}
+                user={user}
+                isOwner={isOwner}
                 onClose={onClose}
                 isEditMode={isEditMode}
               />
@@ -767,6 +732,15 @@ export default function CreateActivityWizard({
           user={user}
           profileData={profileData}
           onClose={() => setShowManageAdminsModal(false)}
+          onActivityUpdated={(updated) => {
+            if (!updated) return;
+            setLiveActivity(updated);
+            updateFormData({
+              admins: updated.admins || [],
+              adminUids: updated.adminUids || [],
+              adminPermissions: updated.adminPermissions || {}
+            });
+          }}
         />
       )}
     </div>
