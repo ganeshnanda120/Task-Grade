@@ -172,6 +172,18 @@ export default function Login({ onNavigate }) {
         </div>
       )}
 
+      {safeRedirect && safeRedirect.startsWith('/invite/admin/') && !resetMode && (
+        <div className="alert alert-info" role="status" style={{ marginBottom: '1.25rem', padding: '10px 14px', borderRadius: '8px', fontSize: '13px', background: 'rgba(79, 70, 229, 0.08)', border: '1px solid rgba(79, 70, 229, 0.25)', color: '#3730a3', display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+            <circle cx="8.5" cy="7" r="4" />
+            <line x1="20" y1="8" x2="20" y2="14" />
+            <line x1="23" y1="11" x2="17" y2="11" />
+          </svg>
+          <span>Sign in with your invited email account to review and accept this Admin Invitation.</span>
+        </div>
+      )}
+
       {error && (
         <div className="alert alert-error" role="alert">
           <svg className="alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">

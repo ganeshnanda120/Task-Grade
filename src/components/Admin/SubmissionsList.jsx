@@ -1,16 +1,24 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { getAdminSubmissions, getAdminActivities } from '../../services/adminService';
+import { subscribeActivityById } from '../../services/activityService';
+import {
+  ACTIVITY_PERMISSIONS,
+  hasActivityPermission
+} from '../../services/activityPermissionService';
 import {
   getEvaluationStats,
   getSubmissionEvaluationStatus,
   getSubmissionPublicationStatus
 } from '../../services/evaluationService';
 import SubmissionChecker from './SubmissionChecker';
+import ActivityAccessDenied from './ActivityAccessDenied';
 
 export default function SubmissionsList({ user, onBack, filterActivityId }) {
   const [submissions, setSubmissions] = useState([]);
   const [activitiesMap, setActivitiesMap] = useState({});
+  const [liveFilteredActivity, setLiveFilteredActivity] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [accessDeniedMessage, setAccessDeniedMessage] = useState('');
 
   // Search & Filter state
   const [searchQuery, setSearchQuery] = useState('');
@@ -23,9 +31,10 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
   const loadSubmissionsData = useCallback(async () => {
     if (!user?.uid) return;
     setLoading(true);
+    setAccessDeniedMessage('');
     try {
       const [subList, actList] = await Promise.all([
-        getAdminSubmissions(user.uid),
+        getAdminSubmissions(user.uid, filterActivityId),
         getAdminActivities(user.uid)
       ]);
 
@@ -37,11 +46,30 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
       setSubmissions(subList || []);
       setActivitiesMap(aMap);
     } catch (err) {
-      console.warn("Load admin submissions error:", err);
+      if (err.message?.startsWith('Unauthorized:')) {
+        setAccessDeniedMessage(err.message);
+      } else {
+        console.warn("Load admin submissions error:", err);
+      }
     } finally {
       setLoading(false);
     }
-  }, [user]);
+  }, [user, filterActivityId]);
+
+  useEffect(() => {
+    if (!filterActivityId || filterActivityId === 'all') return () => {};
+    const unsub = subscribeActivityById(filterActivityId, (freshAct) => {
+      if (freshAct) {
+        setLiveFilteredActivity(freshAct);
+        if (!hasActivityPermission(freshAct, user?.uid, ACTIVITY_PERMISSIONS.EVALUATION)) {
+          setAccessDeniedMessage('Evaluation permission is required (or was revoked) for this activity.');
+        } else {
+          setAccessDeniedMessage('');
+        }
+      }
+    });
+    return () => unsub();
+  }, [filterActivityId, user?.uid]);
 
   useEffect(() => {
     let active = true;
@@ -58,8 +86,11 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
   // Current activity for this review view
   const currentActivity = useMemo(() => {
     if (!filterActivityId || filterActivityId === 'all') return null;
+    if (liveFilteredActivity && liveFilteredActivity.activityId === filterActivityId) {
+      return liveFilteredActivity;
+    }
     return activitiesMap[filterActivityId] || { activityId: filterActivityId, title: 'Activity' };
-  }, [filterActivityId, activitiesMap]);
+  }, [filterActivityId, liveFilteredActivity, activitiesMap]);
 
   // Submissions filtered strictly to this activity (Phase 1: Do not mix participants from different activities)
   const activitySubmissions = useMemo(() => {
@@ -126,6 +157,18 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
       return timeB - timeA;
     });
   }, [filteredSubmissions, sortBy]);
+
+  if (accessDeniedMessage) {
+    return (
+      <ActivityAccessDenied
+        title="Evaluation Access Restricted"
+        activityTitle={currentActivity?.title}
+        message={accessDeniedMessage}
+        requiredPermission={ACTIVITY_PERMISSIONS.EVALUATION}
+        onBackToAdmin={onBack}
+      />
+    );
+  }
 
   return (
     <div className="submissions-list-container evaluation-dashboard-container fade-in">

@@ -1,0 +1,266 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function authEmailLower() {
+      return ('email' in request.auth.token && request.auth.token.email != null)
+        ? request.auth.token.email.lower()
+        : '';
+    }
+
+    function activityExists(activityId) {
+      return exists(/databases/$(database)/documents/activities/$(activityId));
+    }
+
+    function activityData(activityId) {
+      return get(/databases/$(database)/documents/activities/$(activityId)).data;
+    }
+
+    function isOwnerOf(data) {
+      return isSignedIn() && (
+        (('ownerUid' in data) && data.ownerUid == request.auth.uid) ||
+        (('adminUid' in data) && data.adminUid == request.auth.uid)
+      );
+    }
+
+    function isActiveAdminOf(data) {
+      return isSignedIn() &&
+        ('adminPermissions' in data) &&
+        (request.auth.uid in data.adminPermissions);
+    }
+
+    function hasPerm(data, permKey) {
+      return isOwnerOf(data) || (
+        isActiveAdminOf(data) &&
+        data.adminPermissions[request.auth.uid][permKey] == true
+      );
+    }
+
+    function isActivityOwnerById(activityId) {
+      return activityExists(activityId) && isOwnerOf(activityData(activityId));
+    }
+
+    function hasActivityPermById(activityId, permKey) {
+      return activityExists(activityId) && hasPerm(activityData(activityId), permKey);
+    }
+
+    function onlyKeysChanged(allowedKeys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(allowedKeys);
+    }
+
+    function anyKeyChanged(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasAny(keys);
+    }
+
+    function unchangedAdminFields() {
+      return request.resource.data.ownerUid == resource.data.ownerUid &&
+        request.resource.data.adminUid == resource.data.adminUid &&
+        request.resource.data.adminUids == resource.data.adminUids &&
+        request.resource.data.admins == resource.data.admins &&
+        request.resource.data.adminPermissions == resource.data.adminPermissions &&
+        request.resource.data.activityId == resource.data.activityId &&
+        request.resource.data.createdAt == resource.data.createdAt;
+    }
+
+    function isAcceptingValidInvitation(activityId) {
+      let invId = request.resource.data.lastAcceptedInvitationId;
+      let inv = get(/databases/$(database)/documents/activityInvitations/$(invId)).data;
+      let invAfter = getAfter(/databases/$(database)/documents/activityInvitations/$(invId)).data;
+
+      return isSignedIn() &&
+        !isOwnerOf(resource.data) &&
+        invId is string &&
+        exists(/databases/$(database)/documents/activityInvitations/$(invId)) &&
+        inv.activityId == activityId &&
+        inv.status == 'pending' &&
+        request.time.toMillis() < inv.expiresAtMs &&
+        (
+          !('invitedEmailLower' in inv) ||
+          inv.invitedEmailLower == '' ||
+          (authEmailLower() != '' && authEmailLower() == inv.invitedEmailLower)
+        ) &&
+        invAfter.status == 'accepted' &&
+        invAfter.acceptedByUid == request.auth.uid &&
+        onlyKeysChanged(['adminUids', 'admins', 'adminPermissions', 'lastAcceptedInvitationId', 'updatedAt']) &&
+        (!('ownerUid' in resource.data) || request.resource.data.ownerUid == resource.data.ownerUid) &&
+        request.resource.data.adminUid == resource.data.adminUid &&
+        (
+          (!('adminPermissions' in resource.data) && request.resource.data.adminPermissions.keys().hasOnly([request.auth.uid])) ||
+          request.resource.data.adminPermissions.diff(resource.data.adminPermissions).affectedKeys().hasOnly([request.auth.uid])
+        ) &&
+        request.resource.data.adminPermissions[request.auth.uid] == inv.permissions &&
+        request.auth.uid in request.resource.data.adminUids &&
+        (!('adminUids' in resource.data) || request.resource.data.adminUids.hasAll(resource.data.adminUids));
+    }
+
+    function isAuthorizedAdminContentUpdate() {
+      let basicKeys = [
+        'purpose', 'institutionName', 'title', 'subject', 'totalMarks',
+        'startTime', 'endTime', 'startTimeMs', 'endTimeMs',
+        'adminTimezone', 'adminTimezoneOffset', 'partMode',
+        'partNavigationMode', 'isMultiPart', 'timeConfiguration',
+        'duration', 'password', 'participantLimit', 'autoGradeMCQ',
+        'enableNegativeMarking', 'negativeMarkValue', 'showPercentageScore'
+      ];
+      let questionKeys = ['parts', 'sections'];
+      let formKeys = ['participantForm'];
+
+      let touchesBasic = anyKeyChanged(basicKeys);
+      let touchesQuestions = anyKeyChanged(questionKeys);
+      let touchesForm = anyKeyChanged(formKeys);
+
+      return isActiveAdminOf(resource.data) &&
+        unchangedAdminFields() &&
+        request.resource.data.status == resource.data.status &&
+        onlyKeysChanged([
+          'purpose', 'institutionName', 'title', 'subject', 'totalMarks',
+          'startTime', 'endTime', 'startTimeMs', 'endTimeMs',
+          'adminTimezone', 'adminTimezoneOffset', 'partMode',
+          'partNavigationMode', 'isMultiPart', 'timeConfiguration',
+          'duration', 'password', 'participantLimit', 'autoGradeMCQ',
+          'enableNegativeMarking', 'negativeMarkValue', 'showPercentageScore',
+          'parts', 'sections', 'participantForm',
+          'updatedAt', 'lastModifiedByUid', 'lastModifiedByName'
+        ]) &&
+        (!touchesBasic || hasPerm(resource.data, 'edit')) &&
+        (!touchesQuestions || hasPerm(resource.data, 'questionGeneration')) &&
+        (!touchesForm || hasPerm(resource.data, 'participantFormGeneration')) &&
+        (!touchesQuestions || hasPerm(resource.data, 'edit') ||
+          ((!('parts' in resource.data) || !(resource.data.parts is list) || request.resource.data.parts.size() >= resource.data.parts.size()) &&
+           (!('sections' in resource.data) || !(resource.data.sections is list) || request.resource.data.sections.size() >= resource.data.sections.size()))) &&
+        (!touchesForm || hasPerm(resource.data, 'edit') ||
+          (!('participantForm' in resource.data) || !(resource.data.participantForm is list) || request.resource.data.participantForm.size() >= resource.data.participantForm.size()));
+    }
+
+    // User Profiles
+    match /users/{userId} {
+      allow read, create, update: if isSignedIn() && request.auth.uid == userId;
+      allow delete: if false;
+    }
+
+    match /Users/{userId} {
+      allow read, create, update: if isSignedIn() && request.auth.uid == userId;
+      allow delete: if false;
+    }
+
+    // Activities Collection
+    match /activities/{activityId} {
+      allow get: if isSignedIn() && (
+        resource == null ||
+        isOwnerOf(resource.data) ||
+        isActiveAdminOf(resource.data) ||
+        resource.data.status == 'published'
+      );
+
+      allow list: if isSignedIn() && (
+        isOwnerOf(resource.data) ||
+        isActiveAdminOf(resource.data) ||
+        resource.data.status == 'published'
+      );
+
+      allow create: if isSignedIn() &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        request.resource.data.adminUid == request.auth.uid;
+
+      allow update: if isSignedIn() && (
+        (
+          isOwnerOf(resource.data) &&
+          (!('ownerUid' in resource.data) || request.resource.data.ownerUid == resource.data.ownerUid) &&
+          request.resource.data.adminUid == resource.data.adminUid
+        ) ||
+        isAcceptingValidInvitation(activityId) ||
+        isAuthorizedAdminContentUpdate()
+      );
+
+      allow delete: if isOwnerOf(resource.data);
+
+      // Immutable Activity Audit Logs
+      match /auditLogs/{logId} {
+        allow read: if isSignedIn() && activityExists(activityId) && (
+          isOwnerOf(activityData(activityId)) ||
+          isActiveAdminOf(activityData(activityId))
+        );
+        allow create: if isSignedIn() &&
+          activityExists(activityId) &&
+          request.resource.data.actorUid == request.auth.uid &&
+          (
+            isOwnerOf(activityData(activityId)) ||
+            isActiveAdminOf(activityData(activityId))
+          );
+        allow update, delete: if false;
+      }
+    }
+
+    // Admin Invitation Tokens (Hashed token document IDs)
+    match /activityInvitations/{tokenHash} {
+      allow get: if isSignedIn() && (
+        resource == null ||
+        resource.data.ownerUid == request.auth.uid ||
+        !('invitedEmailLower' in resource.data) ||
+        resource.data.invitedEmailLower == '' ||
+        (authEmailLower() != '' && authEmailLower() == resource.data.invitedEmailLower)
+      );
+
+      allow list: if isSignedIn() && resource.data.ownerUid == request.auth.uid;
+
+      allow create: if isSignedIn() &&
+        request.resource.data.ownerUid == request.auth.uid &&
+        isActivityOwnerById(request.resource.data.activityId) &&
+        request.resource.data.status == 'pending' &&
+        request.resource.data.singleUse == true &&
+        request.resource.data.invitedName is string &&
+        request.resource.data.invitedName.size() > 0;
+
+      allow update: if isSignedIn() && (
+        // Owner revoking a pending invitation
+        (
+          resource.data.ownerUid == request.auth.uid &&
+          resource.data.status == 'pending' &&
+          request.resource.data.status == 'revoked' &&
+          request.resource.data.revokedByUid == request.auth.uid &&
+          onlyKeysChanged(['status', 'revokedAt', 'revokedByUid'])
+        ) ||
+        // Invited user accepting a valid, unexpired, single-use invitation
+        (
+          resource.data.status == 'pending' &&
+          request.time.toMillis() < resource.data.expiresAtMs &&
+          (
+            !('invitedEmailLower' in resource.data) ||
+            resource.data.invitedEmailLower == '' ||
+            (authEmailLower() != '' && authEmailLower() == resource.data.invitedEmailLower)
+          ) &&
+          request.resource.data.status == 'accepted' &&
+          request.resource.data.acceptedByUid == request.auth.uid &&
+          onlyKeysChanged(['status', 'acceptedAt', 'acceptedByUid', 'acceptedByEmail'])
+        )
+      );
+
+      allow delete: if false;
+    }
+
+    // Participant Submissions & Evaluation Records
+    match /submissions/{submissionId} {
+      allow read: if isSignedIn() && (
+        resource.data.userUid == request.auth.uid ||
+        hasActivityPermById(resource.data.activityId, 'evaluation')
+      );
+
+      allow create: if isSignedIn() &&
+        request.resource.data.userUid == request.auth.uid;
+
+      allow update: if isSignedIn() &&
+        hasActivityPermById(resource.data.activityId, 'evaluation') &&
+        request.resource.data.userUid == resource.data.userUid &&
+        request.resource.data.activityId == resource.data.activityId &&
+        request.resource.data.answers == resource.data.answers &&
+        request.resource.data.participantData == resource.data.participantData;
+
+      allow delete: if isSignedIn() && isActivityOwnerById(resource.data.activityId);
+    }
+  }
+}

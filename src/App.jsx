@@ -10,6 +10,7 @@ import VerifyEmail from './components/Auth/VerifyEmail';
 import CompleteProfile from './components/Profile/CompleteProfile';
 import Dashboard from './pages/Dashboard';
 import StudentActivityScreen from './components/Student/StudentActivityScreen';
+import AdminInviteAcceptPage from './components/Admin/AdminInviteAcceptPage';
 import AccessDenied from './pages/AccessDenied';
 import NotFound from './pages/NotFound';
 import logoImg from './assets/logo.png';
@@ -48,6 +49,9 @@ const isKnownDashboardRoute = (path) => {
     return true;
   }
   if (matchRoute('/admin/edit/:activityId', path)) {
+    return true;
+  }
+  if (matchRoute('/admin/admins/:activityId', path)) {
     return true;
   }
   return false;
@@ -141,7 +145,7 @@ function AppContent() {
         if (currentPath !== '/') {
           sessionStorage.setItem('quizora_redirect_after_auth', fullTarget);
         }
-        if (currentPath.startsWith('/activity/')) {
+        if (currentPath.startsWith('/activity/') || currentPath.startsWith('/invite/admin/')) {
           navigate(`/login?redirect=${encodeURIComponent(fullTarget)}`, { replace: true });
         } else {
           navigate('/login', { replace: true });
@@ -312,6 +316,22 @@ function AppContent() {
             Retry Loading
           </button>
         </div>
+      );
+    }
+
+    // Admin Invitation Acceptance Screen
+    const inviteMatch = matchRoute('/invite/admin/:activityId', currentPath);
+    if (inviteMatch?.activityId) {
+      return (
+        <AdminInviteAcceptPage
+          activityId={inviteMatch.activityId}
+          token={query?.token || ''}
+          user={user}
+          profileData={profileData}
+          onAccepted={() => {
+            fetchProfile(user.uid);
+          }}
+        />
       );
     }
 

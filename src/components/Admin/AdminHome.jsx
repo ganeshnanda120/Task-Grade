@@ -1,53 +1,94 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { getAdminActivities, getAdminSubmissions, duplicateAdminActivity, deleteAdminActivity, subscribeAdminActivities } from '../../services/adminService';
+import {
+  ACTIVITY_PERMISSIONS,
+  ACTIVITY_PERMISSION_LIST,
+  getActivityAdminsRoster,
+  getActivityPermissionsForUser,
+  hasActivityPermission,
+  isActivityOwner,
+  isAuthorizedActivityAdmin
+} from '../../services/activityPermissionService';
+import { getActivityById } from '../../services/activityService';
 import { sortNewestFirst } from '../../utils/timeUtils';
 import SubmissionsList from './SubmissionsList';
+import ManageAdminsModal from './ManageAdminsModal';
+import ActivityAccessDenied from './ActivityAccessDenied';
 
 export default function AdminHome({
   user,
+  profileData,
   onSelectOption,
   onOpenCreate,
   onEditActivity,
   onOpenShareLink,
   onOpenSubmissions,
   onOpenResults,
+  onOpenManageAdmins,
   onCloseModal,
   initialSubmissionsActivityId,
-  initialResultsActivityId
+  initialResultsActivityId,
+  initialManageAdminsActivityId
 }) {
   const [activities, setActivities] = useState([]);
   const [submissions, setSubmissions] = useState([]);
   const [loading, setLoading] = useState(true);
 
-  // Search & Type Filters state
   const [searchQuery, setSearchQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState('All');
 
-  // Interactive feedback & modal states
   const [copiedId, setCopiedId] = useState(null);
   const [actionNotice, setActionNotice] = useState(null);
   const [manualSubmissionsActivity, setManualSubmissionsActivity] = useState(null);
   const [manualResultsActivity, setManualResultsActivity] = useState(null);
+  const [manualManageAdminsActivity, setManualManageAdminsActivity] = useState(null);
+  const [directRouteActivity, setDirectRouteActivity] = useState(null);
   const [deleteTargetActivity, setDeleteTargetActivity] = useState(null);
   const [deletingActivity, setDeletingActivity] = useState(false);
+
+  // Load direct-routed activity if not yet in activities list
+  const directTargetId = initialSubmissionsActivityId && initialSubmissionsActivityId !== 'all'
+    ? initialSubmissionsActivityId
+    : (initialResultsActivityId || initialManageAdminsActivityId || null);
+
+  useEffect(() => {
+    let active = true;
+    if (directTargetId && !activities.some((a) => a.activityId === directTargetId)) {
+      getActivityById(directTargetId).then((act) => {
+        if (active && act) setDirectRouteActivity(act);
+      });
+    }
+    return () => {
+      active = false;
+    };
+  }, [directTargetId, activities]);
+
+  const resolveActivityById = useCallback((id) => {
+    if (!id) return null;
+    if (id === 'all') return { activityId: 'all', title: 'All Authorized Activities' };
+    const found = activities.find((a) => a.activityId === id);
+    if (found) return found;
+    if (directRouteActivity && directRouteActivity.activityId === id) return directRouteActivity;
+    return { activityId: id, title: 'Activity' };
+  }, [activities, directRouteActivity]);
 
   const selectedSubmissionsActivity = useMemo(() => {
     if (manualSubmissionsActivity) return manualSubmissionsActivity;
     if (!initialSubmissionsActivityId) return null;
-    return activities.find((a) => a.activityId === initialSubmissionsActivityId) || {
-      activityId: initialSubmissionsActivityId,
-      title: 'Activity'
-    };
-  }, [manualSubmissionsActivity, initialSubmissionsActivityId, activities]);
+    return resolveActivityById(initialSubmissionsActivityId);
+  }, [manualSubmissionsActivity, initialSubmissionsActivityId, resolveActivityById]);
 
   const selectedResultsActivity = useMemo(() => {
     if (manualResultsActivity) return manualResultsActivity;
     if (!initialResultsActivityId) return null;
-    return activities.find((a) => a.activityId === initialResultsActivityId) || {
-      activityId: initialResultsActivityId,
-      title: 'Activity'
-    };
-  }, [manualResultsActivity, initialResultsActivityId, activities]);
+    return resolveActivityById(initialResultsActivityId);
+  }, [manualResultsActivity, initialResultsActivityId, resolveActivityById]);
+
+  const selectedManageAdminsActivity = useMemo(() => {
+    if (manualManageAdminsActivity) return manualManageAdminsActivity;
+    if (!initialManageAdminsActivityId) return null;
+    return resolveActivityById(initialManageAdminsActivityId);
+  }, [manualManageAdminsActivity, initialManageAdminsActivityId, resolveActivityById]);
 
   const handleCloseSubmissions = () => {
     setManualSubmissionsActivity(null);
@@ -59,7 +100,12 @@ export default function AdminHome({
     if (onCloseModal) onCloseModal();
   };
 
-  // Load activities and submissions for current logged-in admin only
+  const handleCloseManageAdmins = () => {
+    setManualManageAdminsActivity(null);
+    if (onCloseModal) onCloseModal();
+  };
+
+  // Load owned AND shared authorized activities & evaluation-authorized submissions
   const loadData = useCallback(async () => {
     if (!user?.uid) return;
     try {
@@ -67,10 +113,9 @@ export default function AdminHome({
         getAdminActivities(user.uid),
         getAdminSubmissions(user.uid)
       ]);
-      const ownActivities = (acts || []).filter((a) => a.adminUid === user.uid);
-      const ownSubmissions = (subs || []).filter((s) => s.adminUid === user.uid);
-      setActivities(ownActivities);
-      setSubmissions(ownSubmissions);
+      const authorizedActivities = (acts || []).filter((a) => isAuthorizedActivityAdmin(a, user.uid));
+      setActivities(authorizedActivities);
+      setSubmissions(subs || []);
     } catch (err) {
       console.warn("Error loading admin dashboard data:", err);
     } finally {
@@ -89,9 +134,15 @@ export default function AdminHome({
 
       unsubscribe = subscribeAdminActivities(user.uid, (realtimeActs) => {
         if (active) {
-          const ownActivities = (realtimeActs || []).filter((a) => a.adminUid === user.uid);
-          setActivities(ownActivities);
+          const authorizedActs = (realtimeActs || []).filter((a) => isAuthorizedActivityAdmin(a, user.uid));
+          setActivities(authorizedActs);
           setLoading(false);
+          // Refresh submissions so newly granted/revoked Evaluation permissions take effect immediately
+          getAdminSubmissions(user.uid)
+            .then((subs) => {
+              if (active) setSubmissions(subs || []);
+            })
+            .catch(() => {});
         }
       });
     }
@@ -102,7 +153,6 @@ export default function AdminHome({
     };
   }, [user, loadData]);
 
-  // Handle Copy Link action
   const handleCopyLink = async (act) => {
     const link = act.shareUrl || `${window.location.origin}/activity/${act.activityId}`;
     try {
@@ -127,9 +177,11 @@ export default function AdminHome({
     }
   };
 
-  // Handle Duplicate Activity action
   const handleDuplicate = async (act) => {
-    if (act.adminUid !== user.uid) return;
+    if (!isActivityOwner(act, user.uid)) {
+      setActionNotice({ type: 'error', message: "Only the Primary Admin / Owner can duplicate an activity." });
+      return;
+    }
     try {
       await duplicateAdminActivity(act, user.uid);
       setActionNotice({ type: 'success', message: `Duplicated "${act.title || 'Activity'}" successfully as a new draft.` });
@@ -141,9 +193,13 @@ export default function AdminHome({
     }
   };
 
-  // Handle Delete Activity action
   const handleConfirmDeleteActivity = async () => {
     if (!deleteTargetActivity || !user?.uid) return;
+    if (!isActivityOwner(deleteTargetActivity, user.uid)) {
+      setActionNotice({ type: 'error', message: "Only the Primary Admin / Owner can delete an activity." });
+      setDeleteTargetActivity(null);
+      return;
+    }
     setDeletingActivity(true);
     try {
       await deleteAdminActivity(deleteTargetActivity.activityId, user.uid);
@@ -153,59 +209,48 @@ export default function AdminHome({
       setDeleteTargetActivity(null);
     } catch (err) {
       console.error("Error deleting activity:", err);
-      setActionNotice({ type: 'error', message: "Failed to delete activity. Please try again." });
+      setActionNotice({ type: 'error', message: err.message || "Failed to delete activity. Please try again." });
       setTimeout(() => setActionNotice(null), 4000);
     } finally {
       setDeletingActivity(false);
     }
   };
 
-  // Condition Helpers for Active vs Completed
+  const isActivityDraft = (act) => act?.status === 'draft';
+
   const isActivityActive = (act) => {
-    // Drafts (unfinished creation wizard steps) must NOT appear in Active until published
     if (act.status === 'draft') {
       return false;
     }
-
-    // If status is explicitly marked completed/expired, it is not active
     if (act.status === 'completed' || act.status === 'expired' || act.computedStatus === 'Completed' || act.computedStatus === 'Expired') {
       return false;
     }
-
     const now = new Date();
     const end = act.endTime ? new Date(act.endTime) : null;
     const isValidEnd = end && !isNaN(end.getTime());
-
-    // If final end date is configured and current time is past the final date, it's no longer active
     if (isValidEnd && now > end) {
       return false;
     }
-
-    // Must be published or active
     const isPublished = act.status === 'published' || act.status === 'active' || act.shareUrl || act.computedStatus === 'Active';
     return !!isPublished;
   };
 
   const isActivityCompleted = (act) => {
+    if (act.status === 'draft') return false;
     const now = new Date();
     const end = act.endTime ? new Date(act.endTime) : null;
     const isValidEnd = end && !isNaN(end.getTime());
-
     const isExplicitlyCompleted =
       act.status === 'completed' ||
       act.status === 'expired' ||
       act.computedStatus === 'Completed' ||
       act.computedStatus === 'Expired';
-
-    // Only completed if final date has passed OR status is explicitly completed
     const isEndPassed = isValidEnd && now > end;
-
     return isExplicitlyCompleted || isEndPassed;
   };
 
-  // Filter activities by adminUid == user.uid, search query, and selected purpose filter
   const filterActivityItem = (act) => {
-    if (act.adminUid !== user.uid) return false;
+    if (!isAuthorizedActivityAdmin(act, user?.uid)) return false;
 
     if (searchQuery.trim()) {
       const titleLower = (act.title || '').toLowerCase();
@@ -219,7 +264,6 @@ export default function AdminHome({
     if (typeFilter !== 'All') {
       const purposeLower = (act.purpose || 'Exam').toLowerCase();
       const filterLower = typeFilter.toLowerCase();
-
       if (typeFilter === 'Other') {
         if (['exam', 'assignment', 'custom'].includes(purposeLower)) {
           return false;
@@ -236,10 +280,10 @@ export default function AdminHome({
     return sortNewestFirst(activities);
   }, [activities]);
 
+  const draftActivities = sortedActivities.filter((act) => isActivityDraft(act) && filterActivityItem(act));
   const activeActivities = sortedActivities.filter((act) => isActivityActive(act) && filterActivityItem(act));
   const completedActivities = sortedActivities.filter((act) => !isActivityActive(act) && isActivityCompleted(act) && filterActivityItem(act));
 
-  // Compute stats for a single activity
   const getSubmissionsForActivity = (activityId) => {
     return submissions.filter((s) => s.activityId === activityId);
   };
@@ -271,9 +315,64 @@ export default function AdminHome({
     }
   };
 
+  const renderRoleAndPermissionsBadges = (act) => {
+    const permsInfo = getActivityPermissionsForUser(act, user?.uid);
+    const roster = getActivityAdminsRoster(act);
+    const additionalCount = roster.filter((r) => !r.isOwner).length;
+
+    return (
+      <div className="card-admin-role-strip">
+        {permsInfo.isOwner ? (
+          <span className="badge-owner-pill-sm">
+            Primary Owner {additionalCount > 0 ? `• ${additionalCount} Co-Admin${additionalCount === 1 ? '' : 's'}` : ''}
+          </span>
+        ) : (
+          <div className="coadmin-badges-row">
+            <span className="badge-coadmin-pill-sm">Additional Admin</span>
+            {ACTIVITY_PERMISSION_LIST.filter((p) => permsInfo.permissions[p.key]).map((p) => (
+              <span key={p.key} className="perm-mini-tag">{p.shortLabel}</span>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const canOpenWorkspace = (permsInfo) => {
+    if (!permsInfo?.isAuthorized) return false;
+    if (permsInfo.isOwner) return true;
+    const p = permsInfo.permissions;
+    return p.questionGeneration || p.participantFormGeneration || p.edit;
+  };
+
+  const getWorkspaceButtonLabel = (permsInfo, isDraft = false) => {
+    if (permsInfo.isOwner) return isDraft ? 'Continue Setup' : 'Edit';
+    const p = permsInfo.permissions;
+    if (p.edit) return 'Edit';
+    if (p.questionGeneration && p.participantFormGeneration) return 'Questions & Form';
+    if (p.questionGeneration) return 'Add Questions';
+    if (p.participantFormGeneration) return 'Participant Form';
+    return 'Open';
+  };
+
+  const canEvaluateSelectedSubmissions = useMemo(() => {
+    if (!selectedSubmissionsActivity) return false;
+    if (selectedSubmissionsActivity.activityId === 'all') return true;
+    return hasActivityPermission(selectedSubmissionsActivity, user?.uid, ACTIVITY_PERMISSIONS.EVALUATION);
+  }, [selectedSubmissionsActivity, user?.uid]);
+
+  const canViewSelectedResults = useMemo(() => {
+    if (!selectedResultsActivity) return false;
+    return hasActivityPermission(selectedResultsActivity, user?.uid, ACTIVITY_PERMISSIONS.EVALUATION);
+  }, [selectedResultsActivity, user?.uid]);
+
+  const canManageSelectedAdmins = useMemo(() => {
+    if (!selectedManageAdminsActivity) return false;
+    return isActivityOwner(selectedManageAdminsActivity, user?.uid);
+  }, [selectedManageAdminsActivity, user?.uid]);
+
   return (
     <div className="admin-dashboard-redesign fade-in">
-      {/* Toast Notice */}
       {actionNotice && (
         <div className={`admin-toast-banner alert-${actionNotice.type} fade-in`}>
           <span>{actionNotice.message}</span>
@@ -281,7 +380,7 @@ export default function AdminHome({
         </div>
       )}
 
-      {/* 1. CREATE SECTION (Large Hero Card at Top) */}
+      {/* 1. CREATE SECTION */}
       <section className="create-section mb-8">
         <div className="create-hero-card">
           <div className="create-hero-content">
@@ -346,6 +445,110 @@ export default function AdminHome({
         </div>
       </section>
 
+      {/* DRAFTS & COLLABORATIVE WORKSPACE SECTION (Shown when drafts exist) */}
+      {!loading && draftActivities.length > 0 && (
+        <section className="dashboard-section mb-8">
+          <div className="section-header-row">
+            <div className="section-title-box">
+              <span className="status-draft-indicator"></span>
+              <h2 className="section-heading">DRAFTS &amp; COLLABORATION</h2>
+            </div>
+            <span className="section-count-badge draft-badge">{draftActivities.length} Draft</span>
+          </div>
+
+          <div className="activities-grid">
+            {draftActivities.map((act) => {
+              const permsInfo = getActivityPermissionsForUser(act, user?.uid);
+              const showWorkspaceBtn = canOpenWorkspace(permsInfo);
+
+              return (
+                <div key={act.activityId} className="activity-card draft-card-theme">
+                  <div className="card-top-bar">
+                    <span className={`purpose-tag tag-${(act.purpose || 'Exam').toLowerCase()}`}>
+                      {act.purpose || 'Exam'}
+                    </span>
+                    <span className="draft-badge-pill">✎ Draft</span>
+                  </div>
+
+                  {renderRoleAndPermissionsBadges(act)}
+
+                  <h3 className="card-activity-title">{act.title || 'Untitled Activity Draft'}</h3>
+
+                  {act.subject && (
+                    <p className="card-activity-subject">
+                      <strong>Subject:</strong> {act.subject}
+                    </p>
+                  )}
+
+                  <div className="card-info-list">
+                    <div className="info-item">
+                      <span className="info-label">Primary Owner:</span>
+                      <span className="info-value">{act.ownerName || act.adminName || 'Owner'}</span>
+                    </div>
+                    <div className="info-item">
+                      <span className="info-label">Last Updated:</span>
+                      <span className="info-value">
+                        {act.updatedAt ? new Date(act.updatedAt).toLocaleString() : 'Recently'}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="card-buttons-row">
+                    {showWorkspaceBtn && (
+                      <button
+                        type="button"
+                        className="btn btn-card-action btn-edit"
+                        onClick={() => onEditActivity && onEditActivity(act)}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+                          <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+                        </svg>
+                        <span>{getWorkspaceButtonLabel(permsInfo, true)}</span>
+                      </button>
+                    )}
+
+                    {permsInfo.isOwner && (
+                      <button
+                        type="button"
+                        className="btn btn-card-action btn-manage-admins"
+                        onClick={() => {
+                          if (onOpenManageAdmins) onOpenManageAdmins(act);
+                          else setManualManageAdminsActivity(act);
+                        }}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+                          <circle cx="9" cy="7" r="4" />
+                          <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+                          <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                        </svg>
+                        <span>Manage Admins</span>
+                      </button>
+                    )}
+
+                    {permsInfo.isOwner && (
+                      <button
+                        type="button"
+                        className="btn btn-card-action btn-delete-activity"
+                        onClick={() => setDeleteTargetActivity(act)}
+                        title="Delete Draft"
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <polyline points="3 6 5 6 21 6" />
+                          <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                        </svg>
+                        <span>Delete</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* 2. ACTIVE SECTION */}
       <section className="dashboard-section mb-8">
         <div className="section-header-row">
@@ -379,7 +582,11 @@ export default function AdminHome({
         ) : (
           <div className="activities-grid">
             {activeActivities.map((act) => {
-              const actSubmissions = getSubmissionsForActivity(act.activityId);
+              const permsInfo = getActivityPermissionsForUser(act, user?.uid);
+              const canEval = permsInfo.isOwner || permsInfo.permissions.evaluation;
+              const showWorkspaceBtn = canOpenWorkspace(permsInfo);
+
+              const actSubmissions = canEval ? getSubmissionsForActivity(act.activityId) : [];
               const participantCount = actSubmissions.length;
               const link = act.shareUrl || `${window.location.origin}/activity/${act.activityId}`;
               const isCopied = copiedId === act.activityId;
@@ -392,6 +599,8 @@ export default function AdminHome({
                     </span>
                     <span className="active-badge-pill">● Active</span>
                   </div>
+
+                  {renderRoleAndPermissionsBadges(act)}
 
                   <h3 className="card-activity-title">{act.title || 'Untitled Activity'}</h3>
 
@@ -416,18 +625,20 @@ export default function AdminHome({
                       </span>
                     </div>
 
-                    <div className="info-item highlight-item">
-                      <span className="info-label">Participants:</span>
-                      <span className="info-value participant-live-count">
-                        <svg className="users-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                          <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
-                          <circle cx="9" cy="7" r="4" />
-                          <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
-                          <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-                        </svg>
-                        {participantCount} {participantCount === 1 ? 'Participant' : 'Participants'}
-                      </span>
-                    </div>
+                    {canEval && (
+                      <div className="info-item highlight-item">
+                        <span className="info-label">Participants:</span>
+                        <span className="info-value participant-live-count">
+                          <svg className="users-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                            <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+                            <circle cx="9" cy="7" r="4" />
+                            <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+                            <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                          </svg>
+                          {participantCount} {participantCount === 1 ? 'Participant' : 'Participants'}
+                        </span>
+                      </div>
+                    )}
 
                     <div className="info-item link-item">
                       <span className="info-label">Activity Link:</span>
@@ -459,23 +670,25 @@ export default function AdminHome({
                       <span>Open</span>
                     </a>
 
-                    <button
-                      type="button"
-                      className="btn btn-card-action btn-edit"
-                      onClick={() => {
-                        const subsCount = getSubmissionsForActivity(act.activityId).length;
-                        if (onEditActivity) {
-                          onEditActivity({ ...act, participantSubmissionsCount: subsCount });
-                        }
-                      }}
-                      title="Edit Activity"
-                    >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                        <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
-                        <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
-                      </svg>
-                      <span>Edit</span>
-                    </button>
+                    {showWorkspaceBtn && (
+                      <button
+                        type="button"
+                        className="btn btn-card-action btn-edit"
+                        onClick={() => {
+                          const subsCount = getSubmissionsForActivity(act.activityId).length;
+                          if (onEditActivity) {
+                            onEditActivity({ ...act, participantSubmissionsCount: subsCount });
+                          }
+                        }}
+                        title={getWorkspaceButtonLabel(permsInfo)}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+                          <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+                        </svg>
+                        <span>{getWorkspaceButtonLabel(permsInfo)}</span>
+                      </button>
+                    )}
 
                     <button
                       type="button"
@@ -510,41 +723,65 @@ export default function AdminHome({
                       <span>Share Link</span>
                     </button>
 
-                    <button
-                      type="button"
-                      className="btn btn-card-action btn-submissions"
-                      onClick={() => {
-                        if (onOpenSubmissions) {
-                          onOpenSubmissions(act);
-                        } else {
-                          setManualSubmissionsActivity(act);
-                        }
-                      }}
-                      title="View student submissions & grade answers"
-                    >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                        <polyline points="14 2 14 8 20 8" />
-                        <line x1="16" y1="13" x2="8" y2="13" />
-                        <line x1="16" y1="17" x2="8" y2="17" />
-                      </svg>
-                      <span>View Submissions</span>
-                    </button>
+                    {canEval && (
+                      <button
+                        type="button"
+                        className="btn btn-card-action btn-submissions"
+                        onClick={() => {
+                          if (onOpenSubmissions) {
+                            onOpenSubmissions(act);
+                          } else {
+                            setManualSubmissionsActivity(act);
+                          }
+                        }}
+                        title="View student submissions & grade answers"
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                          <polyline points="14 2 14 8 20 8" />
+                          <line x1="16" y1="13" x2="8" y2="13" />
+                          <line x1="16" y1="17" x2="8" y2="17" />
+                        </svg>
+                        <span>View Submissions</span>
+                      </button>
+                    )}
 
-                    <button
-                      type="button"
-                      className="btn btn-card-action btn-delete-activity"
-                      onClick={() => setDeleteTargetActivity(act)}
-                      title="Delete Activity"
-                    >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                        <polyline points="3 6 5 6 21 6" />
-                        <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                        <line x1="10" y1="11" x2="10" y2="17" />
-                        <line x1="14" y1="11" x2="14" y2="17" />
-                      </svg>
-                      <span>Delete</span>
-                    </button>
+                    {permsInfo.isOwner && (
+                      <button
+                        type="button"
+                        className="btn btn-card-action btn-manage-admins"
+                        onClick={() => {
+                          if (onOpenManageAdmins) onOpenManageAdmins(act);
+                          else setManualManageAdminsActivity(act);
+                        }}
+                        title="Manage Admins & Permissions"
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+                          <circle cx="9" cy="7" r="4" />
+                          <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+                          <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                        </svg>
+                        <span>Manage Admins</span>
+                      </button>
+                    )}
+
+                    {permsInfo.isOwner && (
+                      <button
+                        type="button"
+                        className="btn btn-card-action btn-delete-activity"
+                        onClick={() => setDeleteTargetActivity(act)}
+                        title="Delete Activity"
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <polyline points="3 6 5 6 21 6" />
+                          <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                          <line x1="10" y1="11" x2="10" y2="17" />
+                          <line x1="14" y1="11" x2="14" y2="17" />
+                        </svg>
+                        <span>Delete</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               );
@@ -589,9 +826,13 @@ export default function AdminHome({
         ) : (
           <div className="activities-grid">
             {completedActivities.map((act) => {
-              const actSubmissions = getSubmissionsForActivity(act.activityId);
+              const permsInfo = getActivityPermissionsForUser(act, user?.uid);
+              const canEval = permsInfo.isOwner || permsInfo.permissions.evaluation;
+              const showWorkspaceBtn = canOpenWorkspace(permsInfo);
+
+              const actSubmissions = canEval ? getSubmissionsForActivity(act.activityId) : [];
               const totalParticipants = actSubmissions.length;
-              const avgScore = getAverageScoreText(act.activityId);
+              const avgScore = canEval ? getAverageScoreText(act.activityId) : 'Restricted';
 
               const completionDate = act.endTime
                 ? new Date(act.endTime).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
@@ -608,6 +849,8 @@ export default function AdminHome({
                     <span className="completed-badge-pill">✓ Finished</span>
                   </div>
 
+                  {renderRoleAndPermissionsBadges(act)}
+
                   <h3 className="card-activity-title">{act.title || 'Untitled Activity'}</h3>
 
                   {act.subject && (
@@ -618,90 +861,134 @@ export default function AdminHome({
 
                   <div className="card-info-list">
                     <div className="info-item">
-                      <span className="info-label">Total Participants:</span>
-                      <span className="info-value">
-                        <strong className="text-highlight">{totalParticipants}</strong>
-                      </span>
-                    </div>
-
-                    <div className="info-item">
                       <span className="info-label">Completion Date:</span>
                       <span className="info-value">{completionDate}</span>
                     </div>
 
-                    <div className="info-item highlight-score-item">
-                      <span className="info-label">Average Score:</span>
-                      <span className="info-value avg-score-tag">{avgScore}</span>
-                    </div>
+                    {canEval && (
+                      <>
+                        <div className="info-item">
+                          <span className="info-label">Total Participants:</span>
+                          <span className="info-value">
+                            <strong className="text-highlight">{totalParticipants}</strong>
+                          </span>
+                        </div>
+                        <div className="info-item highlight-score-item">
+                          <span className="info-label">Average Score:</span>
+                          <span className="info-value avg-score-tag">{avgScore}</span>
+                        </div>
+                      </>
+                    )}
                   </div>
 
                   {/* COMPLETED CARD BUTTONS */}
                   <div className="card-buttons-row">
-                    <button
-                      type="button"
-                      className="btn btn-card-action btn-results"
-                      onClick={() => {
-                        if (onOpenResults) {
-                          onOpenResults(act);
-                        } else {
-                          setManualResultsActivity(act);
-                        }
-                      }}
-                    >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                        <line x1="18" y1="20" x2="18" y2="10" />
-                        <line x1="12" y1="20" x2="12" y2="4" />
-                        <line x1="6" y1="20" x2="6" y2="14" />
-                      </svg>
-                      <span>Open Results</span>
-                    </button>
+                    {canEval && (
+                      <button
+                        type="button"
+                        className="btn btn-card-action btn-results"
+                        onClick={() => {
+                          if (onOpenResults) {
+                            onOpenResults(act);
+                          } else {
+                            setManualResultsActivity(act);
+                          }
+                        }}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <line x1="18" y1="20" x2="18" y2="10" />
+                          <line x1="12" y1="20" x2="12" y2="4" />
+                          <line x1="6" y1="20" x2="6" y2="14" />
+                        </svg>
+                        <span>Open Results</span>
+                      </button>
+                    )}
 
-                    <button
-                      type="button"
-                      className="btn btn-card-action btn-submissions"
-                      onClick={() => {
-                        if (onOpenSubmissions) {
-                          onOpenSubmissions(act);
-                        } else {
-                          setManualSubmissionsActivity(act);
-                        }
-                      }}
-                    >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                        <polyline points="14 2 14 8 20 8" />
-                        <line x1="16" y1="13" x2="8" y2="13" />
-                        <line x1="16" y1="17" x2="8" y2="17" />
-                      </svg>
-                      <span>View Submissions</span>
-                    </button>
+                    {canEval && (
+                      <button
+                        type="button"
+                        className="btn btn-card-action btn-submissions"
+                        onClick={() => {
+                          if (onOpenSubmissions) {
+                            onOpenSubmissions(act);
+                          } else {
+                            setManualSubmissionsActivity(act);
+                          }
+                        }}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                          <polyline points="14 2 14 8 20 8" />
+                          <line x1="16" y1="13" x2="8" y2="13" />
+                          <line x1="16" y1="17" x2="8" y2="17" />
+                        </svg>
+                        <span>View Submissions</span>
+                      </button>
+                    )}
 
-                    <button
-                      type="button"
-                      className="btn btn-card-action btn-duplicate"
-                      onClick={() => handleDuplicate(act)}
-                    >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                        <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-                        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                      </svg>
-                      <span>Duplicate Activity</span>
-                    </button>
+                    {showWorkspaceBtn && (
+                      <button
+                        type="button"
+                        className="btn btn-card-action btn-edit"
+                        onClick={() => onEditActivity && onEditActivity({ ...act, participantSubmissionsCount: totalParticipants })}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+                          <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+                        </svg>
+                        <span>{getWorkspaceButtonLabel(permsInfo)}</span>
+                      </button>
+                    )}
 
-                    <button
-                      type="button"
-                      className="btn btn-card-action btn-delete-activity"
-                      onClick={() => setDeleteTargetActivity(act)}
-                      title="Delete Activity"
-                    >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                        <polyline points="3 6 5 6 21 6" />
-                        <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                        <line x1="10" y1="11" x2="10" y2="17" />
-                        <line x1="14" y1="11" x2="14" y2="17" />
-                      </svg>
-                      <span>Delete</span>
-                    </button>
+                    {permsInfo.isOwner && (
+                      <button
+                        type="button"
+                        className="btn btn-card-action btn-manage-admins"
+                        onClick={() => {
+                          if (onOpenManageAdmins) onOpenManageAdmins(act);
+                          else setManualManageAdminsActivity(act);
+                        }}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+                          <circle cx="9" cy="7" r="4" />
+                          <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+                          <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                        </svg>
+                        <span>Manage Admins</span>
+                      </button>
+                    )}
+
+                    {permsInfo.isOwner && (
+                      <button
+                        type="button"
+                        className="btn btn-card-action btn-duplicate"
+                        onClick={() => handleDuplicate(act)}
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                          <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                        </svg>
+                        <span>Duplicate Activity</span>
+                      </button>
+                    )}
+
+                    {permsInfo.isOwner && (
+                      <button
+                        type="button"
+                        className="btn btn-card-action btn-delete-activity"
+                        onClick={() => setDeleteTargetActivity(act)}
+                        title="Delete Activity"
+                      >
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <polyline points="3 6 5 6 21 6" />
+                          <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                          <line x1="10" y1="11" x2="10" y2="17" />
+                          <line x1="14" y1="11" x2="14" y2="17" />
+                        </svg>
+                        <span>Delete</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               );
@@ -751,6 +1038,30 @@ export default function AdminHome({
         </div>
       )}
 
+      {/* MANAGE ADMINS MODAL (Owner Only) */}
+      {selectedManageAdminsActivity && (
+        canManageSelectedAdmins ? (
+          <ManageAdminsModal
+            activity={selectedManageAdminsActivity}
+            user={user}
+            profileData={profileData}
+            onClose={handleCloseManageAdmins}
+          />
+        ) : (
+          <div className="modal-backdrop" onClick={handleCloseManageAdmins}>
+            <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+              <ActivityAccessDenied
+                title="Owner Access Required"
+                activityTitle={selectedManageAdminsActivity.title}
+                message="Only the Primary Admin and Owner of this activity can manage admins and permissions."
+                requiredPermission="Activity Owner"
+                onBackToAdmin={handleCloseManageAdmins}
+              />
+            </div>
+          </div>
+        )
+      )}
+
       {/* VIEW SUBMISSIONS MODAL */}
       {selectedSubmissionsActivity && (
         <div className="modal-backdrop" onClick={handleCloseSubmissions}>
@@ -770,11 +1081,21 @@ export default function AdminHome({
               </button>
             </div>
             <div className="modal-body-scroll">
-              <SubmissionsList
-                user={user}
-                filterActivityId={selectedSubmissionsActivity.activityId}
-                onBack={handleCloseSubmissions}
-              />
+              {canEvaluateSelectedSubmissions ? (
+                <SubmissionsList
+                  user={user}
+                  filterActivityId={selectedSubmissionsActivity.activityId}
+                  onBack={handleCloseSubmissions}
+                />
+              ) : (
+                <ActivityAccessDenied
+                  title="Evaluation Permission Required"
+                  activityTitle={selectedSubmissionsActivity.title}
+                  message="You do not have the Evaluation permission for this activity. Only the Owner or an admin granted Evaluation permission can access submissions and grade answers."
+                  requiredPermission={ACTIVITY_PERMISSIONS.EVALUATION}
+                  onBackToAdmin={handleCloseSubmissions}
+                />
+              )}
             </div>
           </div>
         </div>
@@ -802,7 +1123,15 @@ export default function AdminHome({
             </div>
 
             <div className="modal-body-content">
-              {(() => {
+              {!canViewSelectedResults ? (
+                <ActivityAccessDenied
+                  title="Evaluation Permission Required"
+                  activityTitle={selectedResultsActivity.title}
+                  message="You do not have Evaluation permission to view participant results and evaluation records for this activity."
+                  requiredPermission={ACTIVITY_PERMISSIONS.EVALUATION}
+                  onBackToAdmin={handleCloseResults}
+                />
+              ) : (() => {
                 const subs = getSubmissionsForActivity(selectedResultsActivity.activityId);
                 const avg = getAverageScoreText(selectedResultsActivity.activityId);
                 const scoredSubs = subs.filter((s) => s.score !== undefined);

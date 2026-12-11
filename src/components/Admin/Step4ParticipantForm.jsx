@@ -20,7 +20,10 @@ export default function Step4ParticipantForm({
   onResetQuestions,
   saving,
   publishingError = '',
-  isEditMode = false
+  isEditMode = false,
+  isOwner = true,
+  canEditExisting = true,
+  savedFieldIds = new Set()
 }) {
   const [error, setError] = useState('');
   const [showCancelModal, setShowCancelModal] = useState(false);
@@ -44,9 +47,18 @@ export default function Step4ParticipantForm({
         { id: 'field_name', label: 'Name', isOptional: false, required: true }
       ];
 
+  const isFieldLocked = (field) => {
+    if (canEditExisting) return false;
+    return Boolean(field?.id && savedFieldIds.has(String(field.id)));
+  };
+
   // Reorder field up in the list
   const handleMoveUp = (index) => {
     if (index <= 0) return;
+    if (isFieldLocked(participantFields[index]) || isFieldLocked(participantFields[index - 1])) {
+      setError('Edit permission is required to reorder existing saved fields.');
+      return;
+    }
     setError('');
     const updated = [...participantFields];
     const [moved] = updated.splice(index, 1);
@@ -57,6 +69,10 @@ export default function Step4ParticipantForm({
   // Reorder field down in the list
   const handleMoveDown = (index) => {
     if (index >= participantFields.length - 1) return;
+    if (isFieldLocked(participantFields[index]) || isFieldLocked(participantFields[index + 1])) {
+      setError('Edit permission is required to reorder existing saved fields.');
+      return;
+    }
     setError('');
     const updated = [...participantFields];
     const [moved] = updated.splice(index, 1);
@@ -65,6 +81,10 @@ export default function Step4ParticipantForm({
   };
 
   const handleToggleOptional = (index, isOptional) => {
+    if (isFieldLocked(participantFields[index])) {
+      setError('Edit permission is required to modify existing saved fields.');
+      return;
+    }
     setError('');
     const updated = [...participantFields];
     updated[index] = {
@@ -112,6 +132,10 @@ export default function Step4ParticipantForm({
     setError('');
     const field = participantFields[index];
     if (!field) return;
+    if (isFieldLocked(field)) {
+      setError('Edit permission is required to modify existing saved fields.');
+      return;
+    }
     setEditingFieldIndex(index);
     setCustomLabel(field.label || '');
     setCustomError('');
@@ -167,6 +191,10 @@ export default function Step4ParticipantForm({
   // Request field deletion
   const handleRequestDelete = (index) => {
     setError('');
+    if (isFieldLocked(participantFields[index])) {
+      setError('Edit permission is required to delete existing saved fields.');
+      return;
+    }
     setDeleteTargetIndex(index);
     setShowDeleteModal(true);
   };
@@ -376,6 +404,14 @@ export default function Step4ParticipantForm({
         </button>
       </div>
 
+      {!canEditExisting && (
+        <div className="alert alert-info mb-4" role="status">
+          <span>
+            <strong>Participant Form Generation Mode (Edit OFF):</strong> You can add new participant fields. Existing saved fields are locked and cannot be edited, toggled, reordered, or deleted.
+          </span>
+        </div>
+      )}
+
       {(error || publishingError) && (
         <div className="alert alert-error mb-4">
           <svg className="alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -449,6 +485,9 @@ export default function Step4ParticipantForm({
           ) : (
             participantFields.map((field, index) => {
               const isFieldOptional = field.isOptional === true;
+              const locked = isFieldLocked(field);
+              const prevLocked = index > 0 && isFieldLocked(participantFields[index - 1]);
+              const nextLocked = index < participantFields.length - 1 && isFieldLocked(participantFields[index + 1]);
               return (
                 <div key={field.id || index} className="participant-field-card">
                 <div className="field-card-main">
@@ -456,16 +495,25 @@ export default function Step4ParticipantForm({
                   <div className="field-name-display-wrapper flex-align-center">
                     <span className="field-static-name font-bold text-dark text-base">{field.label}</span>
                     {field.isCustom && <span className="custom-pill ml-2">Custom</span>}
+                    {locked && (
+                      <span className="locked-saved-pill ml-2" title="Edit permission required to alter saved field">
+                        🔒 Saved
+                      </span>
+                    )}
                   </div>
                 </div>
 
                 <div className="field-card-controls">
                   {/* Optional Checkbox Toggle */}
-                  <label className="checkbox-toggle-label cursor-pointer select-none" title={isFieldOptional ? 'Field is optional' : 'Field is required'}>
+                  <label
+                    className={`checkbox-toggle-label select-none ${locked ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
+                    title={locked ? 'Edit permission required to change saved field' : (isFieldOptional ? 'Field is optional' : 'Field is required')}
+                  >
                     <input
                       type="checkbox"
                       className="field-checkbox-input"
                       checked={isFieldOptional}
+                      disabled={locked}
                       onChange={(e) => handleToggleOptional(index, e.target.checked)}
                     />
                     <span className={`toggle-option-text ${isFieldOptional ? 'text-dark font-semibold' : 'text-primary font-bold'}`}>
@@ -473,63 +521,67 @@ export default function Step4ParticipantForm({
                     </span>
                   </label>
 
-                  {/* Reorder Buttons */}
-                  <button
-                    type="button"
-                    className="btn-reorder-field-icon"
-                    onClick={() => handleMoveUp(index)}
-                    disabled={index === 0}
-                    title="Move Up"
-                    aria-label={`Move ${field.label} up`}
-                  >
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                      <polyline points="18 15 12 9 6 15" />
-                    </svg>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-reorder-field-icon"
-                    onClick={() => handleMoveDown(index)}
-                    disabled={index === participantFields.length - 1}
-                    title="Move Down"
-                    aria-label={`Move ${field.label} down`}
-                  >
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-                      <polyline points="6 9 12 15 18 9" />
-                    </svg>
-                  </button>
+                  {!locked && (
+                    <>
+                      {/* Reorder Buttons */}
+                      <button
+                        type="button"
+                        className="btn-reorder-field-icon"
+                        onClick={() => handleMoveUp(index)}
+                        disabled={index === 0 || prevLocked}
+                        title="Move Up"
+                        aria-label={`Move ${field.label} up`}
+                      >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                          <polyline points="18 15 12 9 6 15" />
+                        </svg>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-reorder-field-icon"
+                        onClick={() => handleMoveDown(index)}
+                        disabled={index === participantFields.length - 1 || nextLocked}
+                        title="Move Down"
+                        aria-label={`Move ${field.label} down`}
+                      >
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                          <polyline points="6 9 12 15 18 9" />
+                        </svg>
+                      </button>
 
-                  {/* Edit button for custom added fields */}
-                  {field.isCustom && (
-                    <button
-                      type="button"
-                      className="btn-edit-field-icon"
-                      onClick={() => handleOpenEditModal(index)}
-                      title={`Edit ${field.label}`}
-                      aria-label={`Edit ${field.label}`}
-                    >
-                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
-                        <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
-                      </svg>
-                    </button>
+                      {/* Edit button for custom added fields */}
+                      {field.isCustom && (
+                        <button
+                          type="button"
+                          className="btn-edit-field-icon"
+                          onClick={() => handleOpenEditModal(index)}
+                          title={`Edit ${field.label}`}
+                          aria-label={`Edit ${field.label}`}
+                        >
+                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+                            <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+                          </svg>
+                        </button>
+                      )}
+
+                      {/* Delete button */}
+                      <button
+                        type="button"
+                        className="btn-delete-field-icon"
+                        onClick={() => handleRequestDelete(index)}
+                        title={`Delete ${field.label}`}
+                        aria-label={`Delete ${field.label}`}
+                      >
+                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                          <polyline points="3 6 5 6 21 6" />
+                          <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                          <line x1="10" y1="11" x2="10" y2="17" />
+                          <line x1="14" y1="11" x2="14" y2="17" />
+                        </svg>
+                      </button>
+                    </>
                   )}
-
-                  {/* Delete button */}
-                  <button
-                    type="button"
-                    className="btn-delete-field-icon"
-                    onClick={() => handleRequestDelete(index)}
-                    title={`Delete ${field.label}`}
-                    aria-label={`Delete ${field.label}`}
-                  >
-                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                      <polyline points="3 6 5 6 21 6" />
-                      <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                      <line x1="10" y1="11" x2="10" y2="17" />
-                      <line x1="14" y1="11" x2="14" y2="17" />
-                    </svg>
-                  </button>
                 </div>
               </div>
             );
@@ -543,19 +595,25 @@ export default function Step4ParticipantForm({
         <button
           type="button"
           className="btn btn-secondary"
-          onClick={() => setShowCancelModal(true)}
+          onClick={() => (isOwner ? setShowCancelModal(true) : (onBack && onBack()))}
           disabled={saving}
         >
-          Cancel
+          {isOwner ? 'Cancel' : 'Back'}
         </button>
         <button type="submit" className="btn btn-primary" disabled={saving}>
           {saving ? (
             <div className="spinner-container">
               <div className="spinner"></div>
-              <span>{isEditMode ? 'Saving Changes...' : 'Finalizing Activity...'}</span>
+              <span>{isEditMode || !isOwner ? 'Saving Changes...' : 'Finalizing Activity...'}</span>
             </div>
           ) : (
-            <span>{isEditMode ? 'Save Changes & Update Activity' : 'Continue to Share Link \u2192'}</span>
+            <span>
+              {!isOwner
+                ? 'Save Participant Form'
+                : isEditMode
+                ? 'Save Changes & Update Activity'
+                : 'Continue to Share Link \u2192'}
+            </span>
           )}
         </button>
       </div>

@@ -5,13 +5,36 @@ import {
   saveEvaluation,
   unpublishSubmissionResult
 } from '../../services/evaluationService';
+import { subscribeActivityById } from '../../services/activityService';
+import {
+  ACTIVITY_PERMISSIONS,
+  hasActivityPermission
+} from '../../services/activityPermissionService';
 import {
   normalizeActivityQuestions,
   getQuestionUploadedFiles,
   getQuestionDescriptionText
 } from '../../utils/questionUtils';
+import ActivityAccessDenied from './ActivityAccessDenied';
 
-export default function SubmissionChecker({ submission, activity, user, onClose, onGraded }) {
+export default function SubmissionChecker({ submission, activity: initialActivity, user, onClose, onGraded }) {
+  const [liveActivity, setLiveActivity] = useState(initialActivity);
+  const activity = liveActivity || initialActivity;
+  const activityId = activity?.activityId || submission?.activityId;
+
+  useEffect(() => {
+    if (!activityId) return () => {};
+    const unsub = subscribeActivityById(activityId, (fresh) => {
+      if (fresh) setLiveActivity(fresh);
+    });
+    return () => unsub();
+  }, [activityId]);
+
+  const canEvaluate = useMemo(() => {
+    if (!activity || !user?.uid) return true;
+    return hasActivityPermission(activity, user.uid, ACTIVITY_PERMISSIONS.EVALUATION);
+  }, [activity, user?.uid]);
+
   const normalized = useMemo(() => normalizeActivityQuestions(activity), [activity]);
 
   // Track initial evaluation state
@@ -252,6 +275,22 @@ export default function SubmissionChecker({ submission, activity, user, onClose,
   };
   const isPublished = submission.isPublished === true;
   const isAutoGradeEnabled = activity?.autoGradeMCQ !== false;
+
+  if (!canEvaluate) {
+    return (
+      <div className="modal-backdrop" onClick={onClose}>
+        <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+          <ActivityAccessDenied
+            title="Evaluation Access Revoked"
+            activityTitle={activity?.title}
+            message="Your Evaluation permission for this activity is no longer active."
+            requiredPermission={ACTIVITY_PERMISSIONS.EVALUATION}
+            onBackToAdmin={onClose}
+          />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="modal-backdrop" onClick={handleRequestClose}>

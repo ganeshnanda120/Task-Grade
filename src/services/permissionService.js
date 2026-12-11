@@ -306,6 +306,11 @@ export const ROUTE_PERMISSIONS = {
     authRequired: true,
     permission: PERMISSIONS.VIEW_RESULTS,
     description: 'Activity Results'
+  },
+  '/admin/admins': {
+    authRequired: true,
+    permission: PERMISSIONS.MANAGE_ACTIVITY,
+    description: 'Manage Activity Admins'
   }
 };
 
@@ -317,8 +322,8 @@ export const ROUTE_PERMISSIONS = {
  * @returns {{ allowed: boolean, reason?: string, code?: string, requiredRole?: string, requiredPermission?: string }}
  */
 export const canAccessRoute = (path, profileData, user) => {
-  // Public or dynamic student activity routes
-  if (path.startsWith('/activity/')) {
+  // Public, dynamic student activity routes, and admin invitation acceptance routes
+  if (path.startsWith('/activity/') || path.startsWith('/invite/admin/')) {
     return { allowed: true };
   }
   if (['/login', '/register', '/verify-email', '/complete-profile'].includes(path)) {
@@ -334,6 +339,22 @@ export const canAccessRoute = (path, profileData, user) => {
     };
   }
 
+  // Collaborating additional admins invited to specific activities can open the Admin portal
+  // (per-activity permissions are enforced strictly per activity in AdminHome & backend services).
+  const hasCollaboratingActivities =
+    Array.isArray(profileData?.collaboratingActivityIds) &&
+    profileData.collaboratingActivityIds.length > 0;
+  if (
+    hasCollaboratingActivities &&
+    (path === '/admin' ||
+      path.startsWith('/admin/edit/') ||
+      path.startsWith('/admin/submissions/') ||
+      path.startsWith('/admin/results/') ||
+      path.startsWith('/admin/admins/'))
+  ) {
+    return { allowed: true };
+  }
+
   // Match route permission
   let routeConfig = ROUTE_PERMISSIONS[path];
 
@@ -345,6 +366,8 @@ export const canAccessRoute = (path, profileData, user) => {
       routeConfig = ROUTE_PERMISSIONS['/admin/results'];
     } else if (path.startsWith('/admin/edit/')) {
       routeConfig = ROUTE_PERMISSIONS['/admin/edit'];
+    } else if (path.startsWith('/admin/admins/')) {
+      routeConfig = ROUTE_PERMISSIONS['/admin/admins'];
     } else if (path.startsWith('/admin')) {
       routeConfig = ROUTE_PERMISSIONS['/admin'];
     }

@@ -7,8 +7,16 @@ import ProfileModal from '../components/Profile/ProfileModal';
 import CreateActivityWizard from '../components/Admin/CreateActivityWizard';
 import AdminHome from '../components/Admin/AdminHome';
 import Step5FinalizeShare from '../components/Admin/Step5FinalizeShare';
+import ActivityAccessDenied from '../components/Admin/ActivityAccessDenied';
 import StudentSubmissionResult from '../components/Student/StudentSubmissionResult';
-import { getActivityById } from '../services/activityService';
+import { getActivityById, subscribeActivityById } from '../services/activityService';
+import {
+  ACTIVITY_PERMISSIONS,
+  getActivityPermissionsForUser,
+  hasActivityPermission,
+  isActivityOwner,
+  isAuthorizedActivityAdmin
+} from '../services/activityPermissionService';
 import { getStudentHistorySubmissions } from '../services/evaluationService';
 import { getAdminActivities, subscribeAdminActivities } from '../services/adminService';
 import { extractTimestamp, sortNewestFirst, formatHistoryDateTime } from '../utils/timeUtils';
@@ -32,29 +40,60 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
   const submissionsMatch = matchRoute('/admin/submissions/:activityId', currentPath);
   const resultsMatch = matchRoute('/admin/results/:activityId', currentPath);
   const editMatch = matchRoute('/admin/edit/:activityId', currentPath);
+  const adminsMatch = matchRoute('/admin/admins/:activityId', currentPath);
   const editingActivityId = editMatch?.activityId || null;
   const [editingActivity, setEditingActivity] = useState(null);
+  const editingActivityRef = useRef(null);
 
-  // Fetch activity payload if navigated directly to /admin/edit/:activityId
+  useEffect(() => {
+    editingActivityRef.current = editingActivity;
+  }, [editingActivity]);
+
+  // Fetch & subscribe in real time to activity payload if navigated directly to /admin/edit/:activityId
   useEffect(() => {
     let isMounted = true;
-    if (editingActivityId && (!editingActivity || editingActivity.activityId !== editingActivityId)) {
-      getActivityById(editingActivityId).then((act) => {
-        if (isMounted) {
-          if (act) {
-            setEditingActivity(act);
-          } else {
-            navigate('/admin');
-          }
+    let unsubscribe = () => {};
+
+    if (editingActivityId) {
+      const currentCached = editingActivityRef.current;
+      if (!currentCached || currentCached.activityId !== editingActivityId) {
+        getActivityById(editingActivityId)
+          .then((act) => {
+            if (isMounted) {
+              if (act) {
+                setEditingActivity(act);
+              } else {
+                navigate('/admin');
+              }
+            }
+          });
+      }
+
+      unsubscribe = subscribeActivityById(editingActivityId, (freshAct) => {
+        if (isMounted && freshAct) {
+          setEditingActivity(freshAct);
         }
       });
     }
+
     return () => {
       isMounted = false;
+      unsubscribe();
     };
-  }, [editingActivityId, editingActivity, navigate]);
+  }, [editingActivityId, navigate]);
 
-  const showEditWizard = Boolean(editingActivityId && editingActivity);
+  const loadingEditActivity = Boolean(editingActivityId && (!editingActivity || editingActivity.activityId !== editingActivityId));
+  const showEditWizard = Boolean(editingActivityId && editingActivity && editingActivity.activityId === editingActivityId);
+  const editPermsInfo = editingActivity
+    ? getActivityPermissionsForUser(editingActivity, user?.uid)
+    : null;
+  const canOpenEditWizard = Boolean(
+    editPermsInfo?.isAuthorized &&
+      (editPermsInfo.isOwner ||
+        editPermsInfo.permissions.questionGeneration ||
+        editPermsInfo.permissions.participantFormGeneration ||
+        editPermsInfo.permissions.edit)
+  );
 
   // User Dashboard: Paste Exam URL state
   const [examUrl, setExamUrl] = useState('');
@@ -553,7 +592,11 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
                         if (item.submission) {
                           setSelectedResultSub(item.submission);
                         } else if (item.activity) {
-                          navigate(`/admin/submissions/${item.activity.activityId}`);
+                          if (hasActivityPermission(item.activity, user?.uid, ACTIVITY_PERMISSIONS.EVALUATION)) {
+                            navigate(`/admin/submissions/${item.activity.activityId}`);
+                          } else if (isAuthorizedActivityAdmin(item.activity, user?.uid)) {
+                            navigate(`/admin/edit/${item.activity.activityId}`);
+                          }
                         }
                       }}
                     >
@@ -566,7 +609,9 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
                       <div className="history-item-meta">
                         <span>{item.date}</span>
                         <span className="history-role-tag">
-                          {item.type === 'admin' ? 'Created by you' : 'Participated as User'}
+                          {item.type === 'admin'
+                            ? (isActivityOwner(item.activity, user?.uid) ? 'Created by you (Owner)' : 'Shared Admin')
+                            : 'Participated as User'}
                         </span>
                         <span className={`history-status ${item.isPublished ? 'status-published font-bold text-primary' : ''}`}>
                           {item.status}
@@ -578,7 +623,9 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
                         )}
                         {item.type === 'admin' && (
                           <span className="text-primary font-bold text-xs ml-2">
-                            View Submissions &rarr;
+                            {hasActivityPermission(item.activity, user?.uid, ACTIVITY_PERMISSIONS.EVALUATION)
+                              ? 'View Submissions \u2192'
+                              : 'Open Activity \u2192'}
                           </span>
                         )}
                       </div>
@@ -613,6 +660,7 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
           <div className="dashboard-section-view fade-in">
             <AdminHome
               user={user}
+              profileData={profileData}
               onSelectOption={handleAdminOptionSelect}
               onOpenCreate={() => navigate('/admin/create')}
               onEditActivity={(act) => {
@@ -622,9 +670,11 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
               onOpenShareLink={(act) => setShareActivityData(act)}
               onOpenSubmissions={(act) => navigate(`/admin/submissions/${act.activityId}`)}
               onOpenResults={(act) => navigate(`/admin/results/${act.activityId}`)}
+              onOpenManageAdmins={(act) => navigate(`/admin/admins/${act.activityId}`)}
               onCloseModal={() => navigate('/admin')}
               initialSubmissionsActivityId={submissionsMatch?.activityId || (currentPath === '/admin/submissions' ? 'all' : null)}
               initialResultsActivityId={resultsMatch?.activityId || null}
+              initialManageAdminsActivityId={adminsMatch?.activityId || null}
             />
           </div>
         )}
@@ -654,17 +704,66 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
       )}
 
       {/* Admin Activity Creation / Edit Wizard Modal */}
-      {(showCreateWizard || showEditWizard) && (
+      {showCreateWizard && (
         <CreateActivityWizard
-          key={showEditWizard ? `edit_${editingActivityId}` : 'create_new'}
+          key="create_new"
           user={user}
           profileData={profileData}
-          initialActivity={showEditWizard ? editingActivity : null}
+          initialActivity={null}
           onClose={() => {
             setEditingActivity(null);
             navigate('/admin');
           }}
         />
+      )}
+
+      {editingActivityId && loadingEditActivity && !editingActivity && (
+        <div className="fullscreen-wizard-overlay fade-in">
+          <div className="full-page-loader">
+            <div className="spinner large"></div>
+            <p>Loading activity permissions...</p>
+          </div>
+        </div>
+      )}
+
+      {showEditWizard && (
+        canOpenEditWizard ? (
+          <CreateActivityWizard
+            key={`edit_${editingActivityId}`}
+            user={user}
+            profileData={profileData}
+            initialActivity={editingActivity}
+            onClose={() => {
+              setEditingActivity(null);
+              navigate('/admin');
+            }}
+          />
+        ) : (
+          <div className="fullscreen-wizard-overlay fade-in" style={{ overflowY: 'auto', padding: '40px 16px' }}>
+            <ActivityAccessDenied
+              title={editPermsInfo?.isAuthorized ? 'Workspace Section Restricted' : 'Activity Access Revoked or Unauthorized'}
+              activityTitle={editingActivity?.title || editingActivityId}
+              message={
+                editPermsInfo?.isAuthorized
+                  ? 'Your current permissions on this activity do not include Question Generation, Participant Form Generation, or Edit. If you hold Evaluation permission, open Submissions from the Admin dashboard.'
+                  : 'You do not have administrative permissions for this activity. Your access may have been revoked by the activity owner.'
+              }
+              requiredPermission={
+                editPermsInfo?.isAuthorized
+                  ? 'questionGeneration / participantFormGeneration / edit'
+                  : 'Activity Admin Membership'
+              }
+              onBackToAdmin={() => {
+                setEditingActivity(null);
+                navigate('/admin');
+              }}
+              onBackToDashboard={() => {
+                setEditingActivity(null);
+                navigate('/dashboard');
+              }}
+            />
+          </div>
+        )
       )}
 
       {/* Share / Open Modal */}

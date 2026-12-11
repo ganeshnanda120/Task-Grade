@@ -1,0 +1,57 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function activityDoc(activityId) {
+      return firestore.get(/databases/(default)/documents/activities/$(activityId)).data;
+    }
+
+    function canUploadActivityQuestions(activityId) {
+      let data = activityDoc(activityId);
+      return isSignedIn() && (
+        data.ownerUid == request.auth.uid ||
+        data.adminUid == request.auth.uid ||
+        (
+          ('adminPermissions' in data) &&
+          (request.auth.uid in data.adminPermissions) &&
+          data.adminPermissions[request.auth.uid].questionGeneration == true
+        )
+      );
+    }
+
+    function canReadSubmissionFiles(activityId) {
+      let data = activityDoc(activityId);
+      return isSignedIn() && (
+        data.ownerUid == request.auth.uid ||
+        data.adminUid == request.auth.uid ||
+        (
+          ('adminPermissions' in data) &&
+          (request.auth.uid in data.adminPermissions) &&
+          data.adminPermissions[request.auth.uid].evaluation == true
+        )
+      );
+    }
+
+    // Profile Pictures
+    match /profilePictures/{userId}/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Activity Question Papers & Images
+    match /activities/{activityId}/questions/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow write: if canUploadActivityQuestions(activityId);
+    }
+
+    // Student Submission Answer Files
+    match /submissions/{activityId}/answers/{allPaths=**} {
+      allow read: if isSignedIn() || canReadSubmissionFiles(activityId);
+      allow write: if isSignedIn();
+    }
+  }
+}

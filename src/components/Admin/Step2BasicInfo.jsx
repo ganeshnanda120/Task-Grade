@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import AdminNamesSection from './AdminNamesSection';
 
 const TIME_CONFIG_OPTIONS = [
   { id: 'start_on_begin', label: 'Start when user begins' },
@@ -10,11 +11,19 @@ const TIME_CONFIG_OPTIONS = [
 const PURPOSE_OPTIONS = ['Exam', 'Assignment', 'Custom', 'Other'];
 
 export default function Step2BasicInfo({
+  activityId,
+  user,
+  profileData,
   formData,
   updateFormData,
   onNext,
   onBack,
-  saving
+  saving,
+  isOwner = true,
+  canEditBasicInfo = true,
+  canMoveToQuestions = true,
+  canMoveToForm = true,
+  onActivityRosterUpdated
 }) {
   const [errors, setErrors] = useState({});
   const [editingTitleIdx, setEditingTitleIdx] = useState(null);
@@ -552,6 +561,10 @@ export default function Step2BasicInfo({
 
   const handleSubmit = (e) => {
     e.preventDefault();
+    if (!canEditBasicInfo) {
+      onNext();
+      return;
+    }
     if (validateForm()) {
       onNext();
     }
@@ -568,6 +581,14 @@ export default function Step2BasicInfo({
           Configure title, main activity schedule, total marks, evaluation rules, and part navigation.
         </p>
       </div>
+
+      {!canEditBasicInfo && (
+        <div className="alert alert-info mb-4" role="status">
+          <span>
+            <strong>View-Only Mode:</strong> You do not have <strong>Edit</strong> permission for this activity. Existing Basic Information and settings cannot be modified.
+          </span>
+        </div>
+      )}
 
       {/* Delete Part Confirmation Dialog Modal (Tab 1) */}
       {deleteConfirmIdx !== null && (
@@ -667,6 +688,7 @@ export default function Step2BasicInfo({
       <div className="form-card-section">
         <h3 className="section-subtitle">Basic Information</h3>
 
+        <fieldset disabled={!canEditBasicInfo} className="basic-info-fieldset">
         <div className="form-grid-2">
           {/* Institution Name */}
           <div className="form-group">
@@ -683,10 +705,10 @@ export default function Step2BasicInfo({
             />
           </div>
 
-          {/* Admin Name */}
+          {/* Primary Admin Name */}
           <div className="form-group">
             <label className="form-label" htmlFor="adminName">
-              Admin Name <span className="req-star">*</span>
+              Primary Admin Name <span className="req-star">*</span>
             </label>
             <input
               type="text"
@@ -694,11 +716,23 @@ export default function Step2BasicInfo({
               className="form-input"
               value={formData.adminName || ''}
               onChange={(e) => handleInputChange('adminName', e.target.value)}
+              disabled={!isOwner || !canEditBasicInfo}
               required
             />
           </div>
         </div>
+        </fieldset>
 
+        {/* Admin Names & Add More Admin Name Button directly below Primary Admin */}
+        <AdminNamesSection
+          activityId={activityId}
+          activityData={formData}
+          user={user}
+          profileData={profileData}
+          onActivityRosterUpdated={onActivityRosterUpdated}
+        />
+
+        <fieldset disabled={!canEditBasicInfo} className="basic-info-fieldset mt-4">
         <div className="form-grid-3">
           {/* Purpose */}
           <div className="form-group">
@@ -776,8 +810,10 @@ export default function Step2BasicInfo({
             {errors.totalMarks && <span className="field-error-text">{errors.totalMarks}</span>}
           </div>
         </div>
+        </fieldset>
       </div>
 
+      <fieldset disabled={!canEditBasicInfo} className="basic-info-fieldset">
       {/* Main Start and End Time Schedule */}
       <div className="form-card-section">
         <h3 className="section-subtitle">Main Activity Schedule</h3>
@@ -1601,6 +1637,7 @@ export default function Step2BasicInfo({
           </label>
         </div>
       </div>
+      </fieldset>
 
       {/* Cancel Basic Info Confirmation Dialog Modal */}
       {showCancelModal && (
@@ -1646,21 +1683,27 @@ export default function Step2BasicInfo({
         <button
           type="button"
           className="btn btn-secondary"
-          onClick={() => setShowCancelModal(true)}
+          onClick={() => (isOwner ? setShowCancelModal(true) : (onBack && onBack()))}
           disabled={saving}
         >
-          Cancel
+          {isOwner ? 'Cancel' : 'Back to Dashboard'}
         </button>
-        <button type="submit" className="btn btn-primary" disabled={saving}>
-          {saving ? (
-            <div className="spinner-container">
-              <div className="spinner"></div>
-              <span>Saving Draft...</span>
-            </div>
-          ) : (
-            <span>Move to Questions &rarr;</span>
-          )}
-        </button>
+        {(canEditBasicInfo || canMoveToQuestions || canMoveToForm) && (
+          <button type="submit" className="btn btn-primary" disabled={saving}>
+            {saving ? (
+              <div className="spinner-container">
+                <div className="spinner"></div>
+                <span>Saving...</span>
+              </div>
+            ) : (
+              <span>
+                {!canEditBasicInfo
+                  ? (canMoveToQuestions ? 'Continue to Questions \u2192' : 'Continue to Participant Form \u2192')
+                  : (canMoveToQuestions ? 'Move to Questions \u2192' : (canMoveToForm ? 'Save & Go to Participant Form \u2192' : 'Save Basic Info Changes'))}
+              </span>
+            )}
+          </button>
+        )}
       </div>
     </form>
   );

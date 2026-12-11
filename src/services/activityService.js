@@ -1,6 +1,15 @@
-import { doc, setDoc, getDoc } from 'firebase/firestore';
+import { doc, setDoc, getDoc, onSnapshot, runTransaction } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
-import { db, storage } from '../firebase';
+import { auth, db, storage } from '../firebase.js';
+import {
+  getActivityOwnerUid,
+  getActivityPermissionsForUser,
+  isActivityOwner,
+  isAuthorizedActivityAdmin,
+  recordActivityAuditLog,
+  validateAppendOnlyParticipantFormUpdate,
+  validateAppendOnlyQuestionsUpdate
+} from './activityPermissionService.js';
 
 /**
  * Generates a unique permanent activity ID
@@ -73,10 +82,29 @@ export const inlineCompressImage = async (file, maxWidth = 1200, quality = 0.8) 
  * Upload question paper (PDF/PNG/JPG) or question image to Firebase Storage at activities/{activityId}/questions/...
  * @param {string} activityId 
  * @param {File} file 
+ * @param {object|null} [user]
  * @returns {Promise<string>} Download URL or Data URL fallback
  */
-export const uploadActivityFile = async (activityId, file) => {
+export const uploadActivityFile = async (activityId, file, user = null) => {
   if (!file || !activityId) return null;
+
+  const activeUser = user || auth.currentUser;
+  if (activeUser?.uid) {
+    try {
+      const snap = await getDoc(doc(db, 'activities', activityId));
+      if (snap.exists()) {
+        const activity = { activityId, ...snap.data() };
+        const perms = getActivityPermissionsForUser(activity, activeUser.uid);
+        if (!perms.isOwner && !perms.permissions.questionGeneration) {
+          throw new Error('Unauthorized: Question Generation permission is required to upload question files.');
+        }
+      }
+    } catch (authErr) {
+      if (authErr.message?.startsWith('Unauthorized:')) {
+        throw authErr;
+      }
+    }
+  }
 
   // Pre-compress images to maximize speed and ensure small footprint
   let processedFile = file;
@@ -153,7 +181,6 @@ const normalizeTimePayload = (data) => {
     endTimeMs: endTimeMs && !isNaN(endTimeMs) ? endTimeMs : null
   };
 
-  // Also normalize individual part times if present
   if (Array.isArray(normalized.parts)) {
     normalized.parts = normalized.parts.map((p) => ({
       ...p,
@@ -178,15 +205,177 @@ const normalizeTimePayload = (data) => {
   return normalized;
 };
 
+const slimLargeDataUrls = (payload) => {
+  return JSON.parse(JSON.stringify(payload), (key, val) => {
+    if (typeof val === 'string' && val.startsWith('data:') && val.length > 200000 && (key === 'fileUrl' || key === 'paperFileUrl' || key === 'imageUrl')) {
+      return '';
+    }
+    return val;
+  });
+};
+
+const BASIC_INFO_KEYS = [
+  'purpose',
+  'institutionName',
+  'title',
+  'subject',
+  'totalMarks',
+  'startTime',
+  'endTime',
+  'startTimeMs',
+  'endTimeMs',
+  'adminTimezone',
+  'adminTimezoneOffset',
+  'partMode',
+  'partNavigationMode',
+  'isMultiPart',
+  'timeConfiguration',
+  'duration',
+  'password',
+  'participantLimit',
+  'autoGradeMCQ',
+  'enableNegativeMarking',
+  'negativeMarkValue',
+  'showPercentageScore'
+];
+
+const hasChangedJson = (a, b) => JSON.stringify(a ?? null) !== JSON.stringify(b ?? null);
+
 /**
- * Save activity draft to Firestore and localStorage
+ * Strips admin roster/ownership fields from arbitrary payload and preserves authoritative Firestore values.
+ */
+const preserveAuthoritativeAdminFields = (existing, candidate) => {
+  const ownerUid = getActivityOwnerUid(existing) || candidate.ownerUid || candidate.adminUid || '';
+  return {
+    ...candidate,
+    activityId: existing?.activityId || candidate.activityId,
+    ownerUid,
+    ownerEmail: existing?.ownerEmail || candidate.ownerEmail || '',
+    ownerName: existing?.ownerName || existing?.adminName || candidate.ownerName || candidate.adminName || '',
+    adminUid: existing?.adminUid || ownerUid,
+    adminName: existing?.adminName || existing?.ownerName || candidate.adminName || '',
+    adminUids: Array.isArray(existing?.adminUids) ? existing.adminUids : (Array.isArray(candidate.adminUids) ? candidate.adminUids : []),
+    admins: Array.isArray(existing?.admins) ? existing.admins : (Array.isArray(candidate.admins) ? candidate.admins : []),
+    adminPermissions: existing?.adminPermissions && typeof existing.adminPermissions === 'object'
+      ? existing.adminPermissions
+      : (candidate.adminPermissions && typeof candidate.adminPermissions === 'object' ? candidate.adminPermissions : {}),
+    createdAt: existing?.createdAt || candidate.createdAt,
+    shareUrl: existing?.shareUrl || candidate.shareUrl
+  };
+};
+
+/**
+ * Validates whether an Additional Admin's changes comply with their exact 4 permissions.
+ */
+export const validateAdminActivityMutation = (existingActivity, nextData, userUid) => {
+  if (!existingActivity) {
+    return { allowed: true, isOwner: true };
+  }
+
+  const permsInfo = getActivityPermissionsForUser(existingActivity, userUid);
+  if (!permsInfo.isAuthorized) {
+    return {
+      allowed: false,
+      error: 'Unauthorized: You do not have administrative access to this activity.'
+    };
+  }
+
+  if (permsInfo.isOwner) {
+    return { allowed: true, isOwner: true, permissions: permsInfo.permissions };
+  }
+
+  const perms = permsInfo.permissions;
+
+  // Prevent non-owner from modifying ownership or admin permissions
+  if (
+    (nextData.ownerUid && nextData.ownerUid !== getActivityOwnerUid(existingActivity)) ||
+    (nextData.adminUid && nextData.adminUid !== existingActivity.adminUid)
+  ) {
+    return {
+      allowed: false,
+      error: 'Unauthorized: Only the Primary Admin / Owner can manage activity ownership.'
+    };
+  }
+
+  // Check Basic Info config mutations
+  const basicInfoChanged = BASIC_INFO_KEYS.some((key) => {
+    if (nextData[key] === undefined) return false;
+    return hasChangedJson(existingActivity[key], nextData[key]);
+  });
+
+  if (basicInfoChanged && !perms.edit) {
+    return {
+      allowed: false,
+      error: 'Unauthorized: Edit permission is required to modify existing Basic Information or activity settings.'
+    };
+  }
+
+  // Check Questions mutations (parts / sections)
+  const partsChanged = nextData.parts !== undefined && hasChangedJson(existingActivity.parts || [], nextData.parts || []);
+  const sectionsChanged = nextData.sections !== undefined && hasChangedJson(existingActivity.sections || [], nextData.sections || []);
+
+  if (partsChanged || sectionsChanged) {
+    if (!perms.questionGeneration) {
+      return {
+        allowed: false,
+        error: 'Unauthorized: Question Generation permission is required to add or update questions.'
+      };
+    }
+    if (!perms.edit) {
+      const appendCheck = validateAppendOnlyQuestionsUpdate(
+        existingActivity,
+        nextData.parts !== undefined ? nextData.parts : existingActivity.parts,
+        nextData.sections !== undefined ? nextData.sections : existingActivity.sections
+      );
+      if (!appendCheck.valid) {
+        return {
+          allowed: false,
+          error: `Unauthorized: ${appendCheck.error}`
+        };
+      }
+    }
+  }
+
+  // Check Participant Form mutations
+  const formChanged =
+    nextData.participantForm !== undefined &&
+    hasChangedJson(existingActivity.participantForm || [], nextData.participantForm || []);
+
+  if (formChanged) {
+    if (!perms.participantFormGeneration) {
+      return {
+        allowed: false,
+        error: 'Unauthorized: Participant Form Generation permission is required to configure the participant form.'
+      };
+    }
+    if (!perms.edit) {
+      const formAppendCheck = validateAppendOnlyParticipantFormUpdate(
+        existingActivity.participantForm || [],
+        nextData.participantForm
+      );
+      if (!formAppendCheck.valid) {
+        return {
+          allowed: false,
+          error: `Unauthorized: ${formAppendCheck.error}`
+        };
+      }
+    }
+  }
+
+  return { allowed: true, isOwner: false, permissions: perms };
+};
+
+/**
+ * Save activity draft to Firestore and localStorage with backend permission validation.
  * @param {string} activityId 
  * @param {object} activityData 
+ * @param {object|null} [user]
  * @returns {Promise<object>} Saved payload
  */
-export const saveActivityDraft = async (activityId, activityData) => {
+export const saveActivityDraft = async (activityId, activityData, user = null) => {
   if (!activityId) throw new Error("Activity ID is required");
 
+  const activeUser = user || auth.currentUser;
   const now = new Date().toISOString();
   const normalizedData = normalizeTimePayload(activityData);
   const rawPayload = {
@@ -200,53 +389,366 @@ export const saveActivityDraft = async (activityId, activityData) => {
     rawPayload.createdAt = now;
   }
 
-  const payload = sanitizeFirestorePayload(rawPayload);
+  let payloadToReturn = sanitizeFirestorePayload(rawPayload);
 
-  // Cache locally
-  try {
-    localStorage.setItem(`quizora_activity_${activityId}`, JSON.stringify(payload));
-  } catch {
-    // Ignore quota issues
-  }
-
-  // Write to Firestore with permission resilience
   try {
     const docRef = doc(db, 'activities', activityId);
-    await setDoc(docRef, payload, { merge: true });
-    if (import.meta.env.DEV) {
-      console.log(`[Task Grade Firebase] Activity draft saved. Activity ID: ${activityId}, Password configured: ${Boolean(payload?.password && String(payload.password).trim().length > 0)}`);
+    const resultPayload = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(docRef);
+      if (snap.exists()) {
+        const existing = { activityId, ...snap.data() };
+        const actorUid = activeUser?.uid || activityData.adminUid;
+        const authCheck = validateAdminActivityMutation(existing, payloadToReturn, actorUid);
+        if (!authCheck.allowed) {
+          throw new Error(authCheck.error);
+        }
+
+        const merged = preserveAuthoritativeAdminFields(existing, {
+          ...existing,
+          ...payloadToReturn,
+          status: existing.status === 'published' ? 'published' : (payloadToReturn.status || existing.status || 'draft'),
+          lastModifiedByUid: actorUid || '',
+          lastModifiedByName: activeUser?.displayName || activeUser?.email || ''
+        });
+        const cleanMerged = sanitizeFirestorePayload(merged);
+        tx.set(docRef, cleanMerged, { merge: true });
+        return cleanMerged;
+      } else {
+        const ownerUid = activeUser?.uid || payloadToReturn.ownerUid || payloadToReturn.adminUid || '';
+        const newDoc = sanitizeFirestorePayload({
+          ...payloadToReturn,
+          ownerUid,
+          ownerEmail: payloadToReturn.ownerEmail || activeUser?.email || '',
+          ownerName: payloadToReturn.ownerName || payloadToReturn.adminName || activeUser?.displayName || '',
+          adminUid: payloadToReturn.adminUid || ownerUid,
+          adminUids: Array.isArray(payloadToReturn.adminUids) ? payloadToReturn.adminUids : [],
+          admins: Array.isArray(payloadToReturn.admins) ? payloadToReturn.admins : [],
+          adminPermissions: payloadToReturn.adminPermissions || {}
+        });
+        tx.set(docRef, newDoc, { merge: true });
+        return newDoc;
+      }
+    });
+
+    payloadToReturn = resultPayload;
+    if (import.meta.env?.DEV) {
+      console.log(`[Task Grade Firebase] Activity draft saved. Activity ID: ${activityId}`);
     }
   } catch (err) {
+    if (err.message?.startsWith('Unauthorized:')) {
+      throw err;
+    }
     console.warn("Firestore activity draft write notice:", err.message);
     if (err.message && err.message.includes('exceeds the maximum allowed size')) {
       try {
-        const slimmedPayload = JSON.parse(JSON.stringify(payload), (key, val) => {
-          if (typeof val === 'string' && val.startsWith('data:') && val.length > 200000 && (key === 'fileUrl' || key === 'paperFileUrl' || key === 'imageUrl')) {
-            return '';
-          }
-          return val;
-        });
+        const slimmedPayload = slimLargeDataUrls(payloadToReturn);
         const docRef = doc(db, 'activities', activityId);
         await setDoc(docRef, slimmedPayload, { merge: true });
-        if (import.meta.env.DEV) {
-          console.log(`[Task Grade] Activity draft persisted with slimmed payload: ${activityId}`);
-        }
+        payloadToReturn = slimmedPayload;
       } catch (retryErr) {
         console.warn("Firestore draft retry write notice:", retryErr.message);
       }
     }
   }
 
-  return payload;
+  try {
+    localStorage.setItem(`quizora_activity_${activityId}`, JSON.stringify(payloadToReturn));
+  } catch {
+    // Ignore quota issues
+  }
+
+  return payloadToReturn;
 };
 
 /**
- * Finalize activity document with permanent share URL
+ * Merges newly added questions onto existing saved parts/sections without altering existing saved questions.
+ */
+const mergeAppendOnlyQuestions = (existingActivity, incomingParts = [], incomingSections = []) => {
+  const mergePartList = (existingList = [], nextList = []) => {
+    const result = existingList.map((oldP, idx) => {
+      const matchingNew = nextList.find((p) => p?.id === oldP?.id) || nextList[idx] || {};
+      const oldQs = Array.isArray(oldP?.questions) ? oldP.questions : [];
+      const newQs = Array.isArray(matchingNew?.questions) ? matchingNew.questions : [];
+      const oldIds = new Set(oldQs.map((q) => String(q?.id || '')));
+      const appendedQs = newQs.filter((q) => q && !oldIds.has(String(q.id || '')));
+      return {
+        ...oldP,
+        questions: [...oldQs, ...appendedQs]
+      };
+    });
+    return result;
+  };
+
+  const mergedParts = mergePartList(existingActivity.parts || [], incomingParts);
+  const mergedSections = (existingActivity.sections || []).map((oldSec, sIdx) => {
+    const matchingNewSec = incomingSections.find((s) => s?.id === oldSec?.id) || incomingSections[sIdx] || {};
+    return {
+      ...oldSec,
+      parts: mergePartList(oldSec.parts || [], matchingNewSec.parts || [])
+    };
+  });
+
+  return { mergedParts, mergedSections };
+};
+
+/**
+ * Scoped, permission-checked API to save Questions (Step 2 / Step 3 setup).
+ * Enforces Question Generation permission and Edit permission for modifying/deleting saved questions.
+ */
+export const saveQuestionsForActivity = async (activityId, { parts, sections, partMode }, user) => {
+  if (!activityId) throw new Error('Activity ID is required.');
+  const activeUser = user || auth.currentUser;
+  if (!activeUser?.uid) throw new Error('Authentication required.');
+
+  const now = new Date().toISOString();
+  const docRef = doc(db, 'activities', activityId);
+
+  const saved = await runTransaction(db, async (tx) => {
+    const snap = await tx.get(docRef);
+    if (!snap.exists()) {
+      throw new Error('Activity not found.');
+    }
+
+    const existing = { activityId, ...snap.data() };
+    const perms = getActivityPermissionsForUser(existing, activeUser.uid);
+
+    if (!perms.isOwner && !perms.permissions.questionGeneration) {
+      throw new Error('Unauthorized: Question Generation permission is required to modify questions.');
+    }
+
+    let nextParts = Array.isArray(parts) ? parts : (existing.parts || []);
+    let nextSections = Array.isArray(sections) ? sections : (existing.sections || []);
+
+    if (!perms.isOwner && !perms.permissions.edit) {
+      const check = validateAppendOnlyQuestionsUpdate(existing, nextParts, nextSections);
+      if (!check.valid) {
+        throw new Error(`Unauthorized: ${check.error}`);
+      }
+      const merged = mergeAppendOnlyQuestions(existing, nextParts, nextSections);
+      nextParts = merged.mergedParts;
+      nextSections = merged.mergedSections;
+    }
+
+    const normalized = normalizeTimePayload({
+      parts: nextParts,
+      sections: nextSections,
+      partMode: perms.isOwner || perms.permissions.edit ? (partMode || existing.partMode || 'parts') : (existing.partMode || 'parts')
+    });
+
+    const updatePayload = sanitizeFirestorePayload({
+      parts: normalized.parts,
+      sections: normalized.sections,
+      partMode: normalized.partMode,
+      updatedAt: now,
+      lastModifiedByUid: activeUser.uid,
+      lastModifiedByName: activeUser.displayName || activeUser.email || 'Admin'
+    });
+
+    tx.update(docRef, updatePayload);
+    return {
+      ...existing,
+      ...updatePayload,
+      activityId
+    };
+  });
+
+  try {
+    localStorage.setItem(`quizora_activity_${activityId}`, JSON.stringify(saved));
+  } catch {
+    // Ignore
+  }
+
+  await recordActivityAuditLog(activityId, {
+    action: 'questions_saved',
+    actorUid: activeUser.uid,
+    actorName: activeUser.displayName || activeUser.email || 'Admin',
+    actorEmail: activeUser.email || '',
+    details: 'Updated activity questions'
+  });
+
+  return saved;
+};
+
+/**
+ * Scoped, permission-checked API to save Participant Form configuration.
+ * Enforces Participant Form Generation permission and Edit permission for modifying/deleting saved fields.
+ */
+export const saveParticipantFormForActivity = async (activityId, participantForm, user) => {
+  if (!activityId) throw new Error('Activity ID is required.');
+  const activeUser = user || auth.currentUser;
+  if (!activeUser?.uid) throw new Error('Authentication required.');
+
+  const now = new Date().toISOString();
+  const docRef = doc(db, 'activities', activityId);
+
+  const saved = await runTransaction(db, async (tx) => {
+    const snap = await tx.get(docRef);
+    if (!snap.exists()) {
+      throw new Error('Activity not found.');
+    }
+
+    const existing = { activityId, ...snap.data() };
+    const perms = getActivityPermissionsForUser(existing, activeUser.uid);
+
+    if (!perms.isOwner && !perms.permissions.participantFormGeneration) {
+      throw new Error('Unauthorized: Participant Form Generation permission is required to configure the participant form.');
+    }
+
+    const incomingFields = Array.isArray(participantForm) ? participantForm : [];
+    let finalFields = incomingFields;
+
+    if (!perms.isOwner && !perms.permissions.edit) {
+      const check = validateAppendOnlyParticipantFormUpdate(existing.participantForm || [], incomingFields);
+      if (!check.valid) {
+        throw new Error(`Unauthorized: ${check.error}`);
+      }
+      const existingFields = Array.isArray(existing.participantForm) ? existing.participantForm : [];
+      const existingIds = new Set(existingFields.map((f) => String(f?.id || '')));
+      const appended = incomingFields.filter((f) => f && !existingIds.has(String(f.id || '')));
+      finalFields = [...existingFields, ...appended];
+    }
+
+    const updatePayload = sanitizeFirestorePayload({
+      participantForm: finalFields,
+      updatedAt: now,
+      lastModifiedByUid: activeUser.uid,
+      lastModifiedByName: activeUser.displayName || activeUser.email || 'Admin'
+    });
+
+    tx.update(docRef, updatePayload);
+    return {
+      ...existing,
+      ...updatePayload,
+      activityId
+    };
+  });
+
+  try {
+    localStorage.setItem(`quizora_activity_${activityId}`, JSON.stringify(saved));
+  } catch {
+    // Ignore
+  }
+
+  await recordActivityAuditLog(activityId, {
+    action: 'participant_form_saved',
+    actorUid: activeUser.uid,
+    actorName: activeUser.displayName || activeUser.email || 'Admin',
+    actorEmail: activeUser.email || '',
+    details: 'Updated participant details form'
+  });
+
+  return saved;
+};
+
+/**
+ * Scoped, permission-checked API to save Basic Information configuration.
+ * Requires Owner or Edit permission. Preserves existing questions if caller lacks Question Generation.
+ */
+export const saveBasicInfoForActivity = async (activityId, basicInfoData, user) => {
+  if (!activityId) throw new Error('Activity ID is required.');
+  const activeUser = user || auth.currentUser;
+  if (!activeUser?.uid) throw new Error('Authentication required.');
+
+  const now = new Date().toISOString();
+  const docRef = doc(db, 'activities', activityId);
+
+  const saved = await runTransaction(db, async (tx) => {
+    const snap = await tx.get(docRef);
+    if (!snap.exists()) {
+      throw new Error('Activity not found.');
+    }
+
+    const existing = { activityId, ...snap.data() };
+    const perms = getActivityPermissionsForUser(existing, activeUser.uid);
+
+    if (!perms.isOwner && !perms.permissions.edit) {
+      throw new Error('Unauthorized: Edit permission is required to modify Basic Information.');
+    }
+
+    const normalized = normalizeTimePayload(basicInfoData);
+    const updateFields = {};
+    BASIC_INFO_KEYS.forEach((key) => {
+      if (normalized[key] !== undefined) {
+        updateFields[key] = normalized[key];
+      }
+    });
+
+    // Preserve parts/sections metadata updates without wiping questions
+    if (Array.isArray(normalized.parts)) {
+      const existingPartsMap = new Map((existing.parts || []).map((p) => [p?.id, p]));
+      updateFields.parts = normalized.parts.map((p) => {
+        const oldP = existingPartsMap.get(p?.id);
+        return {
+          ...p,
+          questions: oldP?.questions || p?.questions || []
+        };
+      });
+    }
+    if (Array.isArray(normalized.sections)) {
+      const existingSecMap = new Map((existing.sections || []).map((s) => [s?.id, s]));
+      updateFields.sections = normalized.sections.map((s) => {
+        const oldSec = existingSecMap.get(s?.id);
+        const oldPartMap = new Map((oldSec?.parts || []).map((p) => [p?.id, p]));
+        return {
+          ...s,
+          parts: (s.parts || []).map((p) => {
+            const oldP = oldPartMap.get(p?.id);
+            return {
+              ...p,
+              questions: oldP?.questions || p?.questions || []
+            };
+          })
+        };
+      });
+    }
+
+    // Only Owner can update adminName display field
+    if (perms.isOwner && basicInfoData.adminName !== undefined) {
+      updateFields.adminName = basicInfoData.adminName;
+      updateFields.ownerName = basicInfoData.adminName;
+    }
+
+    const cleanUpdate = sanitizeFirestorePayload({
+      ...updateFields,
+      updatedAt: now,
+      lastModifiedByUid: activeUser.uid,
+      lastModifiedByName: activeUser.displayName || activeUser.email || 'Admin'
+    });
+
+    tx.update(docRef, cleanUpdate);
+    return {
+      ...existing,
+      ...cleanUpdate,
+      activityId
+    };
+  });
+
+  try {
+    localStorage.setItem(`quizora_activity_${activityId}`, JSON.stringify(saved));
+  } catch {
+    // Ignore
+  }
+
+  await recordActivityAuditLog(activityId, {
+    action: 'basic_info_updated',
+    actorUid: activeUser.uid,
+    actorName: activeUser.displayName || activeUser.email || 'Admin',
+    actorEmail: activeUser.email || '',
+    details: 'Updated activity basic information and schedule'
+  });
+
+  return saved;
+};
+
+/**
+ * Finalize activity document with permanent share URL (Owner only).
  * @param {string} activityId 
  * @param {object} fullPayload 
+ * @param {object|null} [user]
  * @returns {Promise<object>} Published payload with permanent URL
  */
-export const publishActivity = async (activityId, fullPayload) => {
+export const publishActivity = async (activityId, fullPayload, user = null) => {
+  const activeUser = user || auth.currentUser;
   const origin = window.location.origin;
   const permanentUrl = `${origin}/activity/${activityId}`;
   const now = new Date().toISOString();
@@ -260,35 +762,60 @@ export const publishActivity = async (activityId, fullPayload) => {
     updatedAt: now
   };
 
-  const finalPayload = sanitizeFirestorePayload(rawPayload);
-
-  try {
-    localStorage.setItem(`quizora_activity_${activityId}`, JSON.stringify(finalPayload));
-  } catch {
-    // Ignore quota issues
-  }
+  let finalPayload = sanitizeFirestorePayload(rawPayload);
 
   try {
     const docRef = doc(db, 'activities', activityId);
-    await setDoc(docRef, finalPayload, { merge: true });
-    if (import.meta.env.DEV) {
-      console.log(`[Task Grade Firebase] Activity published. Activity ID: ${activityId}, Password configured: ${Boolean(finalPayload?.password && String(finalPayload.password).trim().length > 0)}`);
+    finalPayload = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(docRef);
+      if (snap.exists()) {
+        const existing = { activityId, ...snap.data() };
+        const actorUid = activeUser?.uid || fullPayload.adminUid;
+        if (!isActivityOwner(existing, actorUid)) {
+          throw new Error('Unauthorized: Only the Primary Admin / Owner can publish this activity.');
+        }
+
+        const merged = preserveAuthoritativeAdminFields(existing, {
+          ...existing,
+          ...finalPayload,
+          shareUrl: existing.shareUrl || permanentUrl,
+          status: 'published',
+          updatedAt: now
+        });
+        const cleanMerged = sanitizeFirestorePayload(merged);
+        tx.set(docRef, cleanMerged, { merge: true });
+        return cleanMerged;
+      } else {
+        const ownerUid = activeUser?.uid || finalPayload.ownerUid || finalPayload.adminUid || '';
+        const newDoc = sanitizeFirestorePayload({
+          ...finalPayload,
+          ownerUid,
+          ownerEmail: finalPayload.ownerEmail || activeUser?.email || '',
+          ownerName: finalPayload.ownerName || finalPayload.adminName || activeUser?.displayName || '',
+          adminUid: finalPayload.adminUid || ownerUid,
+          adminUids: Array.isArray(finalPayload.adminUids) ? finalPayload.adminUids : [],
+          admins: Array.isArray(finalPayload.admins) ? finalPayload.admins : [],
+          adminPermissions: finalPayload.adminPermissions || {}
+        });
+        tx.set(docRef, newDoc, { merge: true });
+        return newDoc;
+      }
+    });
+
+    if (import.meta.env?.DEV) {
+      console.log(`[Task Grade Firebase] Activity published. Activity ID: ${activityId}`);
     }
   } catch (err) {
+    if (err.message?.startsWith('Unauthorized:')) {
+      throw err;
+    }
     console.warn("Firestore activity publish write notice:", err.message);
     if (err.message && err.message.includes('exceeds the maximum allowed size')) {
       try {
-        const slimmedPayload = JSON.parse(JSON.stringify(finalPayload), (key, val) => {
-          if (typeof val === 'string' && val.startsWith('data:') && val.length > 200000 && (key === 'fileUrl' || key === 'paperFileUrl' || key === 'imageUrl')) {
-            return '';
-          }
-          return val;
-        });
+        const slimmedPayload = slimLargeDataUrls(finalPayload);
         const docRef = doc(db, 'activities', activityId);
         await setDoc(docRef, slimmedPayload, { merge: true });
-        if (import.meta.env.DEV) {
-          console.log(`[Task Grade] Activity successfully published with slimmed payload to Firestore: ${activityId}`);
-        }
+        finalPayload = slimmedPayload;
       } catch (retryErr) {
         console.error("Firestore publish retry failed:", retryErr.message);
         throw new Error("Activity contains documents that are too large for Firestore. Please upload smaller PDFs/images under 1MB.", { cause: retryErr });
@@ -296,28 +823,30 @@ export const publishActivity = async (activityId, fullPayload) => {
     }
   }
 
+  try {
+    localStorage.setItem(`quizora_activity_${activityId}`, JSON.stringify(finalPayload));
+  } catch {
+    // Ignore quota issues
+  }
+
   return finalPayload;
 };
 
 /**
  * Updates an existing activity in-place while strictly preserving its original ID,
- * permanent share URL, creation metadata, and participant submissions.
+ * permanent share URL, creation metadata, participant submissions, and enforcing
+ * per-activity Owner & 4-permission backend authorization.
  * @param {string} activityId 
  * @param {object} updatedData 
  * @param {object} user 
- * @param {object|null} profileData 
  * @returns {Promise<object>} Updated payload
  */
-export const updateExistingActivity = async (activityId, updatedData, user, profileData = null) => {
+export const updateExistingActivity = async (activityId, updatedData, user) => {
   if (!activityId) throw new Error("Activity ID is required for updating.");
 
-  // 1. Authorization verification
-  if (user && updatedData.adminUid && updatedData.adminUid !== user.uid) {
-    // Check if user has admin permission or role override
-    const isSuperOrMain = profileData?.isMainAdmin || profileData?.isAdmin || profileData?.role === 'admin' || profileData?.role === 'main_admin';
-    if (!isSuperOrMain) {
-      throw new Error("Unauthorized: You can only edit activities that you created.");
-    }
+  const activeUser = user || auth.currentUser;
+  if (!activeUser?.uid) {
+    throw new Error("Unauthorized: Authentication is required to update an activity.");
   }
 
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
@@ -325,56 +854,110 @@ export const updateExistingActivity = async (activityId, updatedData, user, prof
   const now = new Date().toISOString();
   const normalizedData = normalizeTimePayload(updatedData);
 
-  // Preserve core immutable attributes
-  const rawPayload = {
+  let finalPayload = sanitizeFirestorePayload({
     ...normalizedData,
     activityId,
     shareUrl: permanentUrl,
     updatedAt: now
-  };
+  });
 
-  // Ensure createdAt is never overwritten with newer timestamp
-  if (updatedData.createdAt) {
-    rawPayload.createdAt = updatedData.createdAt;
-  }
-  if (updatedData.adminUid) {
-    rawPayload.adminUid = updatedData.adminUid;
-  }
-  if (updatedData.adminName) {
-    rawPayload.adminName = updatedData.adminName;
-  }
-
-  const finalPayload = sanitizeFirestorePayload(rawPayload);
-
-  // Update local cache
-  try {
-    localStorage.setItem(`quizora_activity_${activityId}`, JSON.stringify(finalPayload));
-  } catch {
-    // Ignore quota issues
-  }
-
-  // Persist to Firestore with merge: true to protect existing fields and subcollections
   try {
     const docRef = doc(db, 'activities', activityId);
-    await setDoc(docRef, finalPayload, { merge: true });
-    if (import.meta.env.DEV) {
-      console.log(`[Task Grade Firebase] Activity updated. Activity ID: ${activityId}, Password configured: ${Boolean(finalPayload?.password && String(finalPayload.password).trim().length > 0)}`);
+    finalPayload = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(docRef);
+      if (snap.exists()) {
+        const existing = { activityId, ...snap.data() };
+        const authCheck = validateAdminActivityMutation(existing, finalPayload, activeUser.uid);
+        if (!authCheck.allowed) {
+          throw new Error(authCheck.error);
+        }
+
+        const isOwner = authCheck.isOwner;
+        let nextDoc;
+
+        if (isOwner) {
+          nextDoc = preserveAuthoritativeAdminFields(existing, {
+            ...existing,
+            ...finalPayload,
+            adminName: updatedData.adminName || existing.adminName,
+            ownerName: updatedData.adminName || existing.ownerName || existing.adminName
+          });
+        } else {
+          // For additional admins, merge ONLY fields they are permitted to modify onto authoritative doc
+          const perms = authCheck.permissions;
+          const partialUpdates = {
+            updatedAt: now,
+            lastModifiedByUid: activeUser.uid,
+            lastModifiedByName: activeUser.displayName || activeUser.email || 'Admin'
+          };
+
+          if (perms.edit) {
+            BASIC_INFO_KEYS.forEach((key) => {
+              if (finalPayload[key] !== undefined) {
+                partialUpdates[key] = finalPayload[key];
+              }
+            });
+          }
+
+          if (perms.questionGeneration) {
+            if (perms.edit) {
+              if (finalPayload.parts !== undefined) partialUpdates.parts = finalPayload.parts;
+              if (finalPayload.sections !== undefined) partialUpdates.sections = finalPayload.sections;
+            } else {
+              const merged = mergeAppendOnlyQuestions(existing, finalPayload.parts || [], finalPayload.sections || []);
+              partialUpdates.parts = merged.mergedParts;
+              partialUpdates.sections = merged.mergedSections;
+            }
+          }
+
+          if (perms.participantFormGeneration) {
+            if (perms.edit) {
+              if (finalPayload.participantForm !== undefined) {
+                partialUpdates.participantForm = finalPayload.participantForm;
+              }
+            } else if (finalPayload.participantForm !== undefined) {
+              const existingFields = Array.isArray(existing.participantForm) ? existing.participantForm : [];
+              const existingIds = new Set(existingFields.map((f) => String(f?.id || '')));
+              const appended = (finalPayload.participantForm || []).filter((f) => f && !existingIds.has(String(f.id || '')));
+              partialUpdates.participantForm = [...existingFields, ...appended];
+            }
+          }
+
+          nextDoc = {
+            ...existing,
+            ...partialUpdates,
+            activityId
+          };
+        }
+
+        const cleanNext = sanitizeFirestorePayload(nextDoc);
+        tx.set(docRef, cleanNext, { merge: true });
+        return cleanNext;
+      } else {
+        // Fallback if doc only existed locally
+        if (!isAuthorizedActivityAdmin(updatedData, activeUser.uid)) {
+          throw new Error('Unauthorized: You do not have permission to modify this activity.');
+        }
+        const cleanDoc = sanitizeFirestorePayload(finalPayload);
+        tx.set(docRef, cleanDoc, { merge: true });
+        return cleanDoc;
+      }
+    });
+
+    if (import.meta.env?.DEV) {
+      console.log(`[Task Grade Firebase] Activity updated. Activity ID: ${activityId}`);
     }
   } catch (err) {
+    if (err.message?.startsWith('Unauthorized:')) {
+      throw err;
+    }
     console.warn("Firestore activity update notice:", err.message);
     if (err.message && err.message.includes('exceeds the maximum allowed size')) {
       try {
-        const slimmedPayload = JSON.parse(JSON.stringify(finalPayload), (key, val) => {
-          if (typeof val === 'string' && val.startsWith('data:') && val.length > 200000 && (key === 'fileUrl' || key === 'paperFileUrl' || key === 'imageUrl')) {
-            return '';
-          }
-          return val;
-        });
+        const slimmedPayload = slimLargeDataUrls(finalPayload);
         const docRef = doc(db, 'activities', activityId);
         await setDoc(docRef, slimmedPayload, { merge: true });
-        if (import.meta.env.DEV) {
-          console.log(`[Task Grade] Activity updated with slimmed payload: ${activityId}`);
-        }
+        finalPayload = slimmedPayload;
       } catch (retryErr) {
         console.error("Firestore update retry failed:", retryErr.message);
         throw new Error("Activity contains documents that are too large for Firestore. Please upload smaller PDFs/images under 1MB.", { cause: retryErr });
@@ -382,6 +965,12 @@ export const updateExistingActivity = async (activityId, updatedData, user, prof
     } else {
       throw err;
     }
+  }
+
+  try {
+    localStorage.setItem(`quizora_activity_${activityId}`, JSON.stringify(finalPayload));
+  } catch {
+    // Ignore quota issues
   }
 
   return finalPayload;
@@ -395,7 +984,6 @@ export const updateExistingActivity = async (activityId, updatedData, user, prof
 export const getActivityById = async (activityId) => {
   if (!activityId) return null;
 
-  // Check local cache
   let localData = null;
   try {
     const raw = localStorage.getItem(`quizora_activity_${activityId}`);
@@ -423,3 +1011,39 @@ export const getActivityById = async (activityId) => {
   }
 };
 
+/**
+ * Real-time subscription to a single activity document so permission updates and
+ * multi-admin changes take effect immediately across all connected admins.
+ * @param {string} activityId
+ * @param {function(object|null): void} callback
+ * @returns {function(): void} unsubscribe
+ */
+export const subscribeActivityById = (activityId, callback) => {
+  if (!activityId || typeof callback !== 'function') return () => {};
+
+  try {
+    const docRef = doc(db, 'activities', activityId);
+    return onSnapshot(
+      docRef,
+      (snap) => {
+        if (snap.exists()) {
+          const freshData = { activityId, ...snap.data() };
+          try {
+            localStorage.setItem(`quizora_activity_${activityId}`, JSON.stringify(freshData));
+          } catch {
+            // Ignore quota
+          }
+          callback(freshData);
+        } else {
+          callback(null);
+        }
+      },
+      (err) => {
+        console.warn('subscribeActivityById notice:', err.message);
+      }
+    );
+  } catch (err) {
+    console.warn('subscribeActivityById setup error:', err.message);
+    return () => {};
+  }
+};

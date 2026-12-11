@@ -1,10 +1,43 @@
-import { doc, setDoc, getDocs, collection, query, where } from 'firebase/firestore';
-import { db } from '../firebase.js';
+import { doc, getDoc, setDoc, getDocs, collection, query, where } from 'firebase/firestore';
+import { auth, db } from '../firebase.js';
 import {
   normalizeActivityQuestions,
   isQuestionAnswered
 } from '../utils/questionUtils.js';
+import {
+  ACTIVITY_PERMISSIONS,
+  hasActivityPermission,
+  recordActivityAuditLog
+} from './activityPermissionService.js';
 import { sortNewestFirst } from '../utils/timeUtils.js';
+
+/**
+ * Verifies Evaluation permission against the authoritative Firestore activity document.
+ */
+const assertEvaluationAuthorization = async (activityId, fallbackActivity, actorUid) => {
+  const uid = actorUid || auth.currentUser?.uid;
+  if (!uid) {
+    throw new Error('Unauthorized: Authentication is required to evaluate submissions.');
+  }
+
+  let authoritativeActivity = fallbackActivity;
+  if (activityId) {
+    try {
+      const actSnap = await getDoc(doc(db, 'activities', activityId));
+      if (actSnap.exists()) {
+        authoritativeActivity = { activityId, ...actSnap.data() };
+      }
+    } catch (err) {
+      console.warn('Evaluation permission lookup notice:', err.message);
+    }
+  }
+
+  if (authoritativeActivity && !hasActivityPermission(authoritativeActivity, uid, ACTIVITY_PERMISSIONS.EVALUATION)) {
+    throw new Error('Unauthorized: You do not have Evaluation permission for this activity.');
+  }
+
+  return authoritativeActivity;
+};
 
 /**
  * Normalizes the evaluation status of a submission
@@ -18,7 +51,6 @@ export const getSubmissionEvaluationStatus = (submission, activity = null) => {
   if (submission.status === 'Checked' || submission.status === 'Graded') return 'completed';
   if (submission.status === 'Partially Checked' || submission.status === 'In Review') return 'partially_checked';
 
-  // If questions are present, check questionGrades
   if (activity) {
     const normalized = normalizeActivityQuestions(activity);
     let targetQuestions = normalized.allQuestions;
@@ -123,7 +155,7 @@ export const getEvaluationStats = (activity, submissions = []) => {
  */
 export const validateQuestionMarks = (rawMarks, question, activity = {}) => {
   if (rawMarks === '' || rawMarks === null || rawMarks === undefined) {
-    return { valid: true, numericMarks: null }; // Pending / not entered
+    return { valid: true, numericMarks: null };
   }
 
   const num = parseFloat(rawMarks);
@@ -194,16 +226,13 @@ export const calculateSubmissionEvaluation = (activity, submission, currentGrade
     let isAutoGraded = false;
     let feedback = currentGrade.feedback || '';
 
-    // A. AUTO-GRADE ENABLED for MCQ
     if (isAutoGradeEnabled && q.type === 'mcq') {
       if (hasManualEntry && currentGrade.isManuallyOverridden) {
-        // Evaluator manually overrode the auto-grade
         awarded = parseFloat(currentGrade.marksAwarded);
         evalStatus = 'evaluated';
         isAutoGraded = false;
         evaluatedCount++;
       } else {
-        // Automatic MCQ calculation
         isAutoGraded = true;
         evalStatus = 'evaluated';
         evaluatedCount++;
@@ -231,19 +260,16 @@ export const calculateSubmissionEvaluation = (activity, submission, currentGrade
         }
       }
     } else {
-      // B. MANUAL EVALUATION REQUIRED (Written, Upload, or MCQ with Auto-Grade disabled)
       if (hasManualEntry) {
         awarded = parseFloat(currentGrade.marksAwarded);
         evalStatus = 'evaluated';
         evaluatedCount++;
       } else {
-        // Pending evaluation
         evalStatus = 'pending';
         awarded = null;
       }
     }
 
-    // Tally marks if evaluated
     if (evalStatus === 'evaluated' && awarded !== null) {
       totalObtainedMarks += awarded;
 
@@ -269,7 +295,6 @@ export const calculateSubmissionEvaluation = (activity, submission, currentGrade
     };
   });
 
-  // Calculate Part-wise and Section-wise scores
   if (normalized.isSectionBased && Array.isArray(normalized.sections)) {
     normalized.sections.forEach((sec) => {
       let secMax = 0;
@@ -328,7 +353,6 @@ export const calculateSubmissionEvaluation = (activity, submission, currentGrade
     });
   }
 
-  // If the submission is associated with a specific Section / Group, scope overall marks to that section
   let finalTotalMaxMarks = totalMaxMarks;
   let finalTotalObtained = totalObtainedMarks;
   let finalTotalQuestions = normalized.allQuestions.length;
@@ -405,7 +429,8 @@ export const calculateSubmissionEvaluation = (activity, submission, currentGrade
 };
 
 /**
- * Saves evaluation progress (draft or complete) and maintains audit history
+ * Saves evaluation progress (draft or complete) and maintains audit history.
+ * Strictly validates Evaluation permission against the authoritative activity record.
  * @param {string} submissionId 
  * @param {object} params
  * @returns {Promise<object>} Updated submission
@@ -420,19 +445,25 @@ export const saveEvaluation = async (submissionId, {
 }) => {
   if (!submissionId) throw new Error("Submission ID is required");
 
+  const targetActivityId = activity?.activityId || submission?.activityId;
+  const authoritativeActivity = await assertEvaluationAuthorization(targetActivityId, activity, evaluator?.uid);
+  const evalActivity = authoritativeActivity || activity;
+
   const now = new Date().toISOString();
-  const evaluationResult = calculateSubmissionEvaluation(activity, submission, grades);
+  const evaluationResult = calculateSubmissionEvaluation(evalActivity, submission, grades);
 
   if (isPublishing && !evaluationResult.isComplete) {
     const pendingQuestions = evaluationResult.totalQuestions - evaluationResult.evaluatedCount;
     throw new Error(`Cannot publish result: ${pendingQuestions} question(s) are still pending evaluation.`);
   }
 
+  const actorUid = evaluator.uid || auth.currentUser?.uid || submission.adminUid || '';
+  const actorName = evaluator.name || evaluator.fullName || evaluator.email || 'Admin';
+
   const previousScore = submission.score;
   const previousStatus = submission.evaluationStatus || 'pending';
   const newEvalStatus = evaluationResult.isComplete ? 'completed' : (evaluationResult.evaluatedCount > 0 ? 'partially_checked' : 'pending');
 
-  // Prepare questionGrades to persist
   const persistentQuestionGrades = {};
   Object.entries(evaluationResult.questionGrades).forEach(([qId, qData]) => {
     persistentQuestionGrades[qId] = {
@@ -442,11 +473,10 @@ export const saveEvaluation = async (submissionId, {
       isAutoGraded: qData.isAutoGraded || false,
       evalStatus: qData.evalStatus,
       evaluatedAt: qData.evaluatedAt || now,
-      evaluatorUid: evaluator.uid || submission.adminUid || ''
+      evaluatorUid: actorUid
     };
   });
 
-  // Build audit record (Phase 8)
   const auditAction = isPublishing
     ? (submission.isPublished ? 'republished_with_updates' : 'result_published')
     : (evaluationResult.isComplete ? 'evaluation_completed' : 'evaluation_draft_saved');
@@ -454,8 +484,8 @@ export const saveEvaluation = async (submissionId, {
   const auditEntry = {
     auditId: `audit_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
     timestamp: now,
-    evaluatorUid: evaluator.uid || submission.adminUid || '',
-    evaluatorName: evaluator.name || evaluator.fullName || evaluator.email || 'Admin',
+    evaluatorUid: actorUid,
+    evaluatorName: actorName,
     action: auditAction,
     previousScore: previousScore !== undefined ? previousScore : null,
     newScore: evaluationResult.totalObtainedMarks,
@@ -470,8 +500,8 @@ export const saveEvaluation = async (submissionId, {
   const updatedPayload = {
     ...submission,
     submissionId,
-    activityId: activity.activityId || submission.activityId,
-    adminUid: activity.adminUid || submission.adminUid,
+    activityId: evalActivity.activityId || submission.activityId,
+    adminUid: evalActivity.adminUid || submission.adminUid,
     questionGrades: persistentQuestionGrades,
     overallRemark: overallRemark || submission.overallRemark || '',
     score: evaluationResult.totalObtainedMarks,
@@ -489,24 +519,23 @@ export const saveEvaluation = async (submissionId, {
     isPublished: isPublishing ? true : Boolean(submission.isPublished),
     publicationStatus: isPublishing ? 'published' : (submission.isPublished ? 'published' : 'unpublished'),
     publishedAt: isPublishing ? (submission.publishedAt || now) : submission.publishedAt || null,
-    publishedBy: isPublishing ? (evaluator.name || evaluator.fullName || evaluator.email || 'Admin') : submission.publishedBy || null,
+    publishedBy: isPublishing ? actorName : submission.publishedBy || null,
     lastEvaluatedAt: now,
-    lastEvaluatedBy: evaluator.name || evaluator.fullName || evaluator.email || 'Admin',
+    lastEvaluatedBy: actorName,
+    lastEvaluatedByUid: actorUid,
     evaluationHistory: updatedHistory
   };
 
-  // 1. Cache to local storage
   try {
     localStorage.setItem(`quizora_sub_${submissionId}`, JSON.stringify(updatedPayload));
   } catch {
     // Ignore quota issues
   }
 
-  // 2. Persist to Firestore
   try {
     const docRef = doc(db, 'submissions', submissionId);
     await setDoc(docRef, updatedPayload, { merge: true });
-    if (import.meta.env.DEV) {
+    if (import.meta.env?.DEV) {
       console.log(`[Task Grade Evaluation] Successfully persisted submission ${submissionId}. Status: ${newEvalStatus}, Published: ${updatedPayload.isPublished}`);
     }
   } catch (err) {
@@ -514,11 +543,21 @@ export const saveEvaluation = async (submissionId, {
     throw new Error(`Failed to save evaluation to Firestore: ${err.message}`, { cause: err });
   }
 
+  if (targetActivityId) {
+    await recordActivityAuditLog(targetActivityId, {
+      action: auditAction,
+      actorUid,
+      actorName,
+      actorEmail: evaluator.email || '',
+      details: `${actorName} ${auditAction.replace(/_/g, ' ')} for submission ${submissionId} (${evaluationResult.totalObtainedMarks}/${evaluationResult.totalMaxMarks})`
+    });
+  }
+
   return updatedPayload;
 };
 
 /**
- * Unpublishes a submission result
+ * Unpublishes a submission result (requires Evaluation permission).
  * @param {string} submissionId 
  * @param {object} evaluator 
  * @returns {Promise<object>}
@@ -534,12 +573,25 @@ export const unpublishSubmissionResult = async (submissionId, evaluator = {}) =>
     // Ignore
   }
 
+  if (!submission) {
+    const subSnap = await getDoc(doc(db, 'submissions', submissionId));
+    if (subSnap.exists()) {
+      submission = { submissionId, ...subSnap.data() };
+    }
+  }
+
+  const targetActivityId = submission?.activityId;
+  await assertEvaluationAuthorization(targetActivityId, null, evaluator?.uid);
+
+  const actorUid = evaluator.uid || auth.currentUser?.uid || '';
+  const actorName = evaluator.name || evaluator.fullName || evaluator.email || 'Admin';
+
   const now = new Date().toISOString();
   const auditEntry = {
     auditId: `audit_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
     timestamp: now,
-    evaluatorUid: evaluator.uid || '',
-    evaluatorName: evaluator.name || evaluator.fullName || evaluator.email || 'Admin',
+    evaluatorUid: actorUid,
+    evaluatorName: actorName,
     action: 'result_unpublished',
     isPublished: false
   };
@@ -570,13 +622,22 @@ export const unpublishSubmissionResult = async (submissionId, evaluator = {}) =>
     throw err;
   }
 
+  if (targetActivityId) {
+    await recordActivityAuditLog(targetActivityId, {
+      action: 'result_unpublished',
+      actorUid,
+      actorName,
+      actorEmail: evaluator.email || '',
+      details: `${actorName} unpublished result for submission ${submissionId}`
+    });
+  }
+
   return updatedPayload;
 };
 
 /**
  * Fetches all student submissions for a specific participant user
  * @param {string} userUid 
- * @param {string} [email] 
  * @returns {Promise<Array>}
  */
 export const getStudentHistorySubmissions = async (userUid) => {
@@ -584,7 +645,6 @@ export const getStudentHistorySubmissions = async (userUid) => {
 
   const submissionMap = new Map();
 
-  // 1. Query Firestore for genuine submissions strictly belonging to authenticated userUid
   try {
     const q = query(collection(db, 'submissions'), where('userUid', '==', userUid));
     const snap = await getDocs(q);
@@ -601,7 +661,6 @@ export const getStudentHistorySubmissions = async (userUid) => {
     console.warn("Firestore getStudentHistorySubmissions notice:", err.message);
   }
 
-  // 2. Check local storage cache strictly for this userUid
   const localKeys = Object.keys(localStorage).filter((k) => k.startsWith('quizora_sub_'));
   localKeys.forEach((key) => {
     try {

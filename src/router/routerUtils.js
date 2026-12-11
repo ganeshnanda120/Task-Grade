@@ -69,9 +69,10 @@ export const getSafeRedirectUrl = (rawTarget) => {
   // Extract path without query/hash for validation
   const [pathname] = trimmed.split(/[?#]/);
 
-  // Allow internal activity links or dashboard/profile/admin routes
+  // Allow internal activity links, admin invitation links, or dashboard/profile/admin routes
   if (
     pathname.startsWith('/activity/') ||
+    pathname.startsWith('/invite/admin/') ||
     pathname.startsWith('/dashboard') ||
     pathname.startsWith('/admin') ||
     pathname.startsWith('/profile')

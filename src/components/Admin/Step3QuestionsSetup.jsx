@@ -2,16 +2,22 @@ import { useState, useEffect } from 'react';
 import MCQEditorPage from './MCQEditorPage';
 import WrittenEditorPage from './WrittenEditorPage';
 import UploadEditorPage from './UploadEditorPage';
-import { saveActivityDraft } from '../../services/activityService';
+import { saveActivityDraft, saveQuestionsForActivity } from '../../services/activityService';
 
 export default function Step3QuestionsSetup({
   activityId,
+  user,
   formData,
   updateFormData,
   onNext,
   onBack,
   onResetQuestions,
-  saving
+  saving,
+  isOwner = true,
+  canEditExisting = true,
+  canAccessParticipantForm = true,
+  savedQuestionIds = new Set(),
+  onActivityUpdated
 }) {
   const partMode = formData.partMode || 'parts'; // 'parts' | 'sections'
 
@@ -70,6 +76,11 @@ export default function Step3QuestionsSetup({
   };
 
   const openEditor = (pIdx, type, questionToEdit = null, qIdx = null, sIdx = null) => {
+    if (questionToEdit && !canEditExisting && savedQuestionIds.has(String(questionToEdit.id))) {
+      setError('Edit permission is required to modify existing saved questions.');
+      return;
+    }
+
     resetQuestionForm();
     setTypeSelectorTarget(null);
     setEditingSecIdx(sIdx);
@@ -82,6 +93,32 @@ export default function Step3QuestionsSetup({
 
     // Push history state so Android Back returns from sub-editor to questions list
     window.history.pushState({ wizardStep: 2, subEditor: type, wizardOpen: true }, '', window.location.href);
+  };
+
+  const persistQuestionsUpdate = async (updatedPayload) => {
+    if (!activityId) return;
+    try {
+      let saved;
+      try {
+        saved = await saveQuestionsForActivity(activityId, {
+          parts: updatedPayload.parts,
+          sections: updatedPayload.sections,
+          partMode: updatedPayload.partMode
+        }, user);
+      } catch (qErr) {
+        if (isOwner && qErr.message === 'Activity not found.') {
+          saved = await saveActivityDraft(activityId, updatedPayload, user);
+        } else {
+          throw qErr;
+        }
+      }
+      if (saved && onActivityUpdated) {
+        onActivityUpdated(saved);
+      }
+    } catch (err) {
+      console.warn('Draft/Questions auto-save warning:', err);
+      setError(err.message || 'Could not save question changes.');
+    }
   };
 
   // Dedicated Save Handler for Full-Screen Editors (MCQ, Written, Upload)
@@ -112,9 +149,7 @@ export default function Step3QuestionsSetup({
 
       const updatedPayload = { ...formData, sections: updatedSections };
       updateFormData({ sections: updatedSections });
-      if (activityId) {
-        saveActivityDraft(activityId, updatedPayload).catch((err) => console.warn('Draft auto-save warning:', err));
-      }
+      persistQuestionsUpdate(updatedPayload);
     } else {
       const updatedParts = [...parts];
       const targetPart = updatedParts[editingPartIndex] || { id: `part_${editingPartIndex + 1}`, title: `Part ${editingPartIndex + 1}`, questions: [] };
@@ -133,9 +168,7 @@ export default function Step3QuestionsSetup({
 
       const updatedPayload = { ...formData, parts: updatedParts };
       updateFormData({ parts: updatedParts });
-      if (activityId) {
-        saveActivityDraft(activityId, updatedPayload).catch((err) => console.warn('Draft auto-save warning:', err));
-      }
+      persistQuestionsUpdate(updatedPayload);
     }
 
     if (addMore) {
@@ -151,7 +184,12 @@ export default function Step3QuestionsSetup({
   // Delete Question handler
   const confirmDeleteQuestion = () => {
     if (!deletingTarget) return;
-    const { secIdx, partIndex, qIdx } = deletingTarget;
+    const { secIdx, partIndex, qIdx, question } = deletingTarget;
+    if (!canEditExisting && question?.id && savedQuestionIds.has(String(question.id))) {
+      setError('Edit permission is required to delete existing saved questions.');
+      setDeletingTarget(null);
+      return;
+    }
 
     if (partMode === 'sections' && secIdx !== undefined && secIdx !== null) {
       const updatedSections = [...sections];
@@ -170,9 +208,7 @@ export default function Step3QuestionsSetup({
 
       const updatedPayload = { ...formData, sections: updatedSections };
       updateFormData({ sections: updatedSections });
-      if (activityId) {
-        saveActivityDraft(activityId, updatedPayload).catch((err) => console.warn('Draft auto-save warning:', err));
-      }
+      persistQuestionsUpdate(updatedPayload);
     } else {
       const updatedParts = [...parts];
       const partQuestions = (updatedParts[partIndex]?.questions || []).filter((_, idx) => idx !== qIdx);
@@ -184,9 +220,7 @@ export default function Step3QuestionsSetup({
 
       const updatedPayload = { ...formData, parts: updatedParts };
       updateFormData({ parts: updatedParts });
-      if (activityId) {
-        saveActivityDraft(activityId, updatedPayload).catch((err) => console.warn('Draft auto-save warning:', err));
-      }
+      persistQuestionsUpdate(updatedPayload);
     }
 
     setDeletingTarget(null);
@@ -194,6 +228,11 @@ export default function Step3QuestionsSetup({
 
   // Reorder Question handler
   const handleReorderQuestion = (pIdx, qIdx, direction, sIdx = null) => {
+    if (!canEditExisting) {
+      setError('Edit permission is required to reorder existing saved questions.');
+      return;
+    }
+
     if (partMode === 'sections' && sIdx !== null && sIdx !== undefined) {
       const updatedSections = [...sections];
       const secParts = [...(updatedSections[sIdx]?.parts || [])];
@@ -218,9 +257,7 @@ export default function Step3QuestionsSetup({
 
       const updatedPayload = { ...formData, sections: updatedSections };
       updateFormData({ sections: updatedSections });
-      if (activityId) {
-        saveActivityDraft(activityId, updatedPayload).catch((err) => console.warn('Draft auto-save warning:', err));
-      }
+      persistQuestionsUpdate(updatedPayload);
     } else {
       const updatedParts = [...parts];
       const qList = [...(updatedParts[pIdx]?.questions || [])];
@@ -239,9 +276,7 @@ export default function Step3QuestionsSetup({
 
       const updatedPayload = { ...formData, parts: updatedParts };
       updateFormData({ parts: updatedParts });
-      if (activityId) {
-        saveActivityDraft(activityId, updatedPayload).catch((err) => console.warn('Draft auto-save warning:', err));
-      }
+      persistQuestionsUpdate(updatedPayload);
     }
   };
 
@@ -254,6 +289,12 @@ export default function Step3QuestionsSetup({
   // Validation before proceed
   const handleCompleteAllQuestions = () => {
     setError('');
+
+    // Additional Admins saving only questions (without Participant Form permission) can save added questions directly
+    if (!isOwner && !canAccessParticipantForm) {
+      onNext();
+      return;
+    }
 
     if (partMode === 'sections') {
       if (sections.length === 0) {
@@ -391,6 +432,14 @@ export default function Step3QuestionsSetup({
           <span>Preview Questions</span>
         </button>
       </div>
+
+      {!canEditExisting && (
+        <div className="alert alert-info mb-4" role="status">
+          <span>
+            <strong>Question Generation Mode (Edit OFF):</strong> You can generate and add new questions to this activity. Existing saved questions are locked and cannot be edited, reordered, or deleted.
+          </span>
+        </div>
+      )}
 
       {error && (
         <div className="alert alert-error mb-4">
@@ -543,50 +592,61 @@ export default function Step3QuestionsSetup({
 
                                   {/* EDIT / DELETE ACTIONS ON RIGHT SIDE */}
                                   <div className="q-card-actions-right">
-                                    {qList.length > 1 && (
-                                      <div className="q-reorder-btns">
+                                    {(!canEditExisting && savedQuestionIds.has(String(q.id))) ? (
+                                      <span
+                                        className="locked-saved-pill"
+                                        title="Edit permission is required to modify or delete existing saved questions"
+                                      >
+                                        🔒 Saved
+                                      </span>
+                                    ) : (
+                                      <>
+                                        {qList.length > 1 && canEditExisting && (
+                                          <div className="q-reorder-btns">
+                                            <button
+                                              type="button"
+                                              className="btn-reorder"
+                                              onClick={() => handleReorderQuestion(pIdx, qIdx, 'up', sIdx)}
+                                              disabled={qIdx === 0}
+                                              title="Move Up"
+                                            >
+                                              ▲
+                                            </button>
+                                            <button
+                                              type="button"
+                                              className="btn-reorder"
+                                              onClick={() => handleReorderQuestion(pIdx, qIdx, 'down', sIdx)}
+                                              disabled={qIdx === qList.length - 1}
+                                              title="Move Down"
+                                            >
+                                              ▼
+                                            </button>
+                                          </div>
+                                        )}
                                         <button
                                           type="button"
-                                          className="btn-reorder"
-                                          onClick={() => handleReorderQuestion(pIdx, qIdx, 'up', sIdx)}
-                                          disabled={qIdx === 0}
-                                          title="Move Up"
+                                          className="btn-q-action edit"
+                                          onClick={() => openEditor(pIdx, q.type, q, qIdx, sIdx)}
+                                          title="Edit Question"
                                         >
-                                          ▲
+                                          ✏️ Edit
                                         </button>
                                         <button
                                           type="button"
-                                          className="btn-reorder"
-                                          onClick={() => handleReorderQuestion(pIdx, qIdx, 'down', sIdx)}
-                                          disabled={qIdx === qList.length - 1}
-                                          title="Move Down"
+                                          className="btn-q-action delete"
+                                          onClick={() => setDeletingTarget({ secIdx: sIdx, partIndex: pIdx, qIdx, question: q })}
+                                          title="Delete Question"
                                         >
-                                          ▼
+                                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="15" height="15" style={{ marginRight: '4px' }}>
+                                            <polyline points="3 6 5 6 21 6"/>
+                                            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+                                            <line x1="10" y1="11" x2="10" y2="17"/>
+                                            <line x1="14" y1="11" x2="14" y2="17"/>
+                                          </svg>
+                                          <span>Delete</span>
                                         </button>
-                                      </div>
+                                      </>
                                     )}
-                                    <button
-                                      type="button"
-                                      className="btn-q-action edit"
-                                      onClick={() => openEditor(pIdx, q.type, q, qIdx, sIdx)}
-                                      title="Edit Question"
-                                    >
-                                      ✏️ Edit
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="btn-q-action delete"
-                                      onClick={() => setDeletingTarget({ secIdx: sIdx, partIndex: pIdx, qIdx, question: q })}
-                                      title="Delete Question"
-                                    >
-                                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="15" height="15" style={{ marginRight: '4px' }}>
-                                        <polyline points="3 6 5 6 21 6"/>
-                                        <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
-                                        <line x1="10" y1="11" x2="10" y2="17"/>
-                                        <line x1="14" y1="11" x2="14" y2="17"/>
-                                      </svg>
-                                      <span>Delete</span>
-                                    </button>
                                   </div>
                                 </div>
                               ))}
@@ -718,50 +778,61 @@ export default function Step3QuestionsSetup({
 
                           {/* EDIT / DELETE ACTIONS ON RIGHT SIDE */}
                           <div className="q-card-actions-right">
-                            {qList.length > 1 && (
-                              <div className="q-reorder-btns">
+                            {(!canEditExisting && savedQuestionIds.has(String(q.id))) ? (
+                              <span
+                                className="locked-saved-pill"
+                                title="Edit permission is required to modify or delete existing saved questions"
+                              >
+                                🔒 Saved
+                              </span>
+                            ) : (
+                              <>
+                                {qList.length > 1 && canEditExisting && (
+                                  <div className="q-reorder-btns">
+                                    <button
+                                      type="button"
+                                      className="btn-reorder"
+                                      onClick={() => handleReorderQuestion(pIdx, qIdx, 'up')}
+                                      disabled={qIdx === 0}
+                                      title="Move Up"
+                                    >
+                                      ▲
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn-reorder"
+                                      onClick={() => handleReorderQuestion(pIdx, qIdx, 'down')}
+                                      disabled={qIdx === qList.length - 1}
+                                      title="Move Down"
+                                    >
+                                      ▼
+                                    </button>
+                                  </div>
+                                )}
                                 <button
                                   type="button"
-                                  className="btn-reorder"
-                                  onClick={() => handleReorderQuestion(pIdx, qIdx, 'up')}
-                                  disabled={qIdx === 0}
-                                  title="Move Up"
+                                  className="btn-q-action edit"
+                                  onClick={() => openEditor(pIdx, q.type, q, qIdx)}
+                                  title="Edit Question"
                                 >
-                                  ▲
+                                  ✏️ Edit
                                 </button>
                                 <button
                                   type="button"
-                                  className="btn-reorder"
-                                  onClick={() => handleReorderQuestion(pIdx, qIdx, 'down')}
-                                  disabled={qIdx === qList.length - 1}
-                                  title="Move Down"
+                                  className="btn-q-action delete"
+                                  onClick={() => setDeletingTarget({ secIdx: undefined, partIndex: pIdx, qIdx, question: q })}
+                                  title="Delete Question"
                                 >
-                                  ▼
+                                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="15" height="15" style={{ marginRight: '4px' }}>
+                                    <polyline points="3 6 5 6 21 6"/>
+                                    <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+                                    <line x1="10" y1="11" x2="10" y2="17"/>
+                                    <line x1="14" y1="11" x2="14" y2="17"/>
+                                  </svg>
+                                  <span>Delete</span>
                                 </button>
-                              </div>
+                              </>
                             )}
-                            <button
-                              type="button"
-                              className="btn-q-action edit"
-                              onClick={() => openEditor(pIdx, q.type, q, qIdx)}
-                              title="Edit Question"
-                            >
-                              ✏️ Edit
-                            </button>
-                            <button
-                              type="button"
-                              className="btn-q-action delete"
-                              onClick={() => setDeletingTarget({ secIdx: undefined, partIndex: pIdx, qIdx, question: q })}
-                              title="Delete Question"
-                            >
-                              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="15" height="15" style={{ marginRight: '4px' }}>
-                                <polyline points="3 6 5 6 21 6"/>
-                                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
-                                <line x1="10" y1="11" x2="10" y2="17"/>
-                                <line x1="14" y1="11" x2="14" y2="17"/>
-                              </svg>
-                              <span>Delete</span>
-                            </button>
                           </div>
                         </div>
                       ))}
@@ -815,10 +886,10 @@ export default function Step3QuestionsSetup({
         <button
           type="button"
           className="btn btn-secondary"
-          onClick={() => setShowCancelModal(true)}
+          onClick={() => (isOwner ? setShowCancelModal(true) : (onBack && onBack()))}
           disabled={saving}
         >
-          Cancel
+          {isOwner ? 'Cancel' : 'Back'}
         </button>
         <button
           type="button"
@@ -826,7 +897,13 @@ export default function Step3QuestionsSetup({
           onClick={handleCompleteAllQuestions}
           disabled={saving}
         >
-          <span>NEXT: PARTICIPANT FORM &rarr;</span>
+          <span>
+            {saving
+              ? 'Saving...'
+              : (isOwner || canAccessParticipantForm)
+              ? 'NEXT: PARTICIPANT FORM \u2192'
+              : 'Save Questions'}
+          </span>
         </button>
       </div>
 

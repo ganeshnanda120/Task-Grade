@@ -295,6 +295,9 @@ export const saveUserProfile = async (uid, profileData, imageFile = null, fallba
   if (profileData.permissions) {
     userPayload.permissions = profileData.permissions;
   }
+  if (Array.isArray(profileData.collaboratingActivityIds)) {
+    userPayload.collaboratingActivityIds = profileData.collaboratingActivityIds;
+  }
 
   if (profileData.createdAt || profileData.created_at) {
     userPayload.createdAt = profileData.createdAt || profileData.created_at;
