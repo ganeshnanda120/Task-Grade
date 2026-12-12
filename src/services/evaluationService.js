@@ -1,4 +1,4 @@
-import { doc, getDoc, setDoc, getDocs, collection, query, where } from 'firebase/firestore';
+import { doc, getDoc, setDoc, deleteDoc, getDocs, collection, query, where } from 'firebase/firestore';
 import { auth, db } from '../firebase.js';
 import {
   normalizeActivityQuestions,
@@ -48,7 +48,10 @@ const assertEvaluationAuthorization = async (activityId, fallbackActivity, actor
 export const getSubmissionEvaluationStatus = (submission, activity = null) => {
   if (!submission) return 'pending';
   if (submission.evaluationStatus) return submission.evaluationStatus;
-  if (submission.status === 'Checked' || submission.status === 'Graded') return 'completed';
+  const hasGrades = submission.questionGrades && Object.keys(submission.questionGrades).length > 0;
+  if ((submission.status === 'Checked' || submission.status === 'Graded') && (activity?.autoGradeMCQ !== false || hasGrades)) {
+    return 'completed';
+  }
   if (submission.status === 'Partially Checked' || submission.status === 'In Review') return 'partially_checked';
 
   if (activity) {
@@ -554,6 +557,175 @@ export const saveEvaluation = async (submissionId, {
   }
 
   return updatedPayload;
+};
+
+/**
+ * Publishes an already-evaluated submission directly from the Submissions list.
+ */
+export const quickPublishSubmissionResult = async (submissionId, evaluator = {}) => {
+  if (!submissionId) throw new Error('Submission ID is required');
+
+  let submission = null;
+  try {
+    const raw = localStorage.getItem(`quizora_sub_${submissionId}`);
+    if (raw) submission = JSON.parse(raw);
+  } catch {
+    // Ignore
+  }
+
+  if (!submission) {
+    const subSnap = await getDoc(doc(db, 'submissions', submissionId));
+    if (subSnap.exists()) submission = subSnap.data();
+  }
+  if (!submission) throw new Error('Submission not found.');
+
+  await assertEvaluationAuthorization(submission.activityId, submission.activity, evaluator?.uid);
+
+  const now = new Date().toISOString();
+  const actorName = evaluator.name || auth.currentUser?.displayName || 'Admin';
+  const updatedPayload = {
+    ...submission,
+    isPublished: true,
+    publicationStatus: 'published',
+    publishedAt: submission.publishedAt || now,
+    publishedBy: actorName
+  };
+
+  try {
+    localStorage.setItem(`quizora_sub_${submissionId}`, JSON.stringify(updatedPayload));
+  } catch {
+    // Ignore
+  }
+
+  await setDoc(doc(db, 'submissions', submissionId), {
+    isPublished: true,
+    publicationStatus: 'published',
+    publishedAt: updatedPayload.publishedAt,
+    publishedBy: actorName
+  }, { merge: true });
+
+  return updatedPayload;
+};
+
+/**
+ * Soft-deletes a submission into 30-day Admin Trash.
+ */
+export const softDeleteSubmission = async (submissionId, evaluator = {}) => {
+  if (!submissionId) throw new Error('Submission ID is required');
+
+  let submission = null;
+  try {
+    const raw = localStorage.getItem(`quizora_sub_${submissionId}`);
+    if (raw) submission = JSON.parse(raw);
+  } catch {
+    // Ignore
+  }
+
+  if (!submission) {
+    const subSnap = await getDoc(doc(db, 'submissions', submissionId));
+    if (subSnap.exists()) submission = subSnap.data();
+  }
+  if (!submission) throw new Error('Submission not found.');
+
+  await assertEvaluationAuthorization(submission.activityId, submission.activity, evaluator?.uid);
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const expiresMs = nowMs + 30 * 24 * 60 * 60 * 1000;
+  const deleteMeta = {
+    deletedByAdmin: true,
+    deletedAt: nowIso,
+    deletedAtMs: nowMs,
+    deleteExpiresAtMs: expiresMs,
+    deletedByUid: evaluator.uid || auth.currentUser?.uid || '',
+    deletedByName: evaluator.name || auth.currentUser?.displayName || 'Admin'
+  };
+
+  const updatedPayload = { ...submission, ...deleteMeta };
+  try {
+    localStorage.setItem(`quizora_sub_${submissionId}`, JSON.stringify(updatedPayload));
+  } catch {
+    // Ignore
+  }
+
+  await setDoc(doc(db, 'submissions', submissionId), deleteMeta, { merge: true });
+  return updatedPayload;
+};
+
+/**
+ * Restores a soft-deleted submission from Admin Trash.
+ */
+export const restoreDeletedSubmission = async (submissionId, evaluator = {}) => {
+  if (!submissionId) throw new Error('Submission ID is required');
+
+  let submission = null;
+  try {
+    const raw = localStorage.getItem(`quizora_sub_${submissionId}`);
+    if (raw) submission = JSON.parse(raw);
+  } catch {
+    // Ignore
+  }
+
+  if (!submission) {
+    const subSnap = await getDoc(doc(db, 'submissions', submissionId));
+    if (subSnap.exists()) submission = subSnap.data();
+  }
+  if (!submission) throw new Error('Submission not found.');
+
+  await assertEvaluationAuthorization(submission.activityId, submission.activity, evaluator?.uid);
+
+  const restoreMeta = {
+    deletedByAdmin: false,
+    deletedAt: null,
+    deletedAtMs: null,
+    deleteExpiresAtMs: null
+  };
+
+  const updatedPayload = { ...submission, ...restoreMeta };
+  try {
+    localStorage.setItem(`quizora_sub_${submissionId}`, JSON.stringify(updatedPayload));
+  } catch {
+    // Ignore
+  }
+
+  await setDoc(doc(db, 'submissions', submissionId), restoreMeta, { merge: true });
+  return updatedPayload;
+};
+
+/**
+ * Permanently deletes a submission from Trash.
+ */
+export const permanentlyDeleteSubmission = async (submissionId, evaluator = {}) => {
+  if (!submissionId) throw new Error('Submission ID is required');
+
+  let submission = null;
+  try {
+    const raw = localStorage.getItem(`quizora_sub_${submissionId}`);
+    if (raw) submission = JSON.parse(raw);
+  } catch {
+    // Ignore
+  }
+
+  if (!submission) {
+    const subSnap = await getDoc(doc(db, 'submissions', submissionId));
+    if (subSnap.exists()) submission = subSnap.data();
+  }
+
+  if (submission) {
+    await assertEvaluationAuthorization(submission.activityId, submission.activity, evaluator?.uid);
+  }
+
+  try {
+    localStorage.removeItem(`quizora_sub_${submissionId}`);
+  } catch {
+    // Ignore
+  }
+
+  try {
+    await deleteDoc(doc(db, 'submissions', submissionId));
+  } catch (err) {
+    console.warn('Permanent submission delete notice:', err.message);
+  }
 };
 
 /**

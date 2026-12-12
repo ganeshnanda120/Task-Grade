@@ -15,7 +15,9 @@ export default function StudentAttendancePaper({
   selectedSectionId = null,
   selectedSectionName = null,
   onSubmit,
-  onExpire
+  onExpire,
+  isAdminPreview = false,
+  onExitPreview = null
 }) {
   const enableNegativeMarking = !!activity?.enableNegativeMarking;
 
@@ -204,6 +206,7 @@ export default function StudentAttendancePaper({
 
   // Auto-expire handler
   const handleAutoExpireSubmit = useCallback(async () => {
+    if (isAdminPreview) return;
     try {
       if (onSubmit) {
         await onSubmit(answers, true);
@@ -595,6 +598,10 @@ export default function StudentAttendancePaper({
   };
 
   const handleConfirmSubmit = async () => {
+    if (isAdminPreview) {
+      if (onExitPreview) onExitPreview();
+      return;
+    }
     setSubmissionValidationError('');
 
     // Check if any required Upload question is unanswered (neither file uploaded nor written description provided)
@@ -680,7 +687,22 @@ export default function StudentAttendancePaper({
 
           {/* Right: Live Countdown Timer & Answered Count */}
           <div className="student-appbar-right flex-align-center gap-3">
-            {activeTimerDisplay !== null && (
+            {isAdminPreview && (
+              <>
+                <span className="badge-coadmin-pill" style={{ whiteSpace: 'nowrap' }}>
+                  Admin Question Preview
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  style={{ whiteSpace: 'nowrap' }}
+                  onClick={() => (onExitPreview ? onExitPreview() : window.history.back())}
+                >
+                  Exit Preview
+                </button>
+              </>
+            )}
+            {!isAdminPreview && activeTimerDisplay !== null && (
               <div className={`student-timer-pill flex-align-center gap-2 ${isTimerCritical ? 'timer-critical' : ''}`}>
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
                   <circle cx="12" cy="12" r="10" />
@@ -1409,6 +1431,14 @@ export default function StudentAttendancePaper({
                       onClick={handleNextQuestion}
                     >
                       Next Question &rarr;
+                    </button>
+                  ) : isAdminPreview && isFinalPart ? (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-md font-bold"
+                      onClick={() => (onExitPreview ? onExitPreview() : window.history.back())}
+                    >
+                      Exit Preview
                     </button>
                   ) : (
                     <button

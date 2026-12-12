@@ -9,7 +9,8 @@ export const ACTIVITY_PERMISSIONS = {
   QUESTION_GENERATION: 'questionGeneration',
   PARTICIPANT_FORM_GENERATION: 'participantFormGeneration',
   EVALUATION: 'evaluation',
-  EDIT: 'edit'
+  EDIT: 'edit',
+  PREVIEW: 'preview'
 };
 
 export const ACTIVITY_PERMISSION_LIST = [
@@ -17,13 +18,13 @@ export const ACTIVITY_PERMISSION_LIST = [
     key: ACTIVITY_PERMISSIONS.QUESTION_GENERATION,
     label: 'Question Generation',
     shortLabel: 'Questions',
-    description: 'Access the Questions section, generate and add new questions (editing existing saved questions requires Edit permission).'
+    description: 'Access the Questions section, generate and add new questions (active until Share Link step is completed).'
   },
   {
     key: ACTIVITY_PERMISSIONS.PARTICIPANT_FORM_GENERATION,
     label: 'Participant Form Generation',
     shortLabel: 'Participant Form',
-    description: 'Access the Participant Form section and add or configure participant fields (editing existing saved fields requires Edit permission).'
+    description: 'Access the Participant Form section and add or configure participant fields (active until Share Link step is completed).'
   },
   {
     key: ACTIVITY_PERMISSIONS.EVALUATION,
@@ -35,7 +36,13 @@ export const ACTIVITY_PERMISSION_LIST = [
     key: ACTIVITY_PERMISSIONS.EDIT,
     label: 'Edit',
     shortLabel: 'Edit',
-    description: 'Edit existing saved activity content and configurations within authorized sections. Without this, existing saved content cannot be modified.'
+    description: 'Edit existing saved activity content and configurations within authorized sections (active until the activity deadline finishes).'
+  },
+  {
+    key: ACTIVITY_PERMISSIONS.PREVIEW,
+    label: 'Preview',
+    shortLabel: 'Preview',
+    description: 'View and preview activity questions directly without going through the participant start or form screens.'
   }
 ];
 
@@ -43,21 +50,23 @@ export const DEFAULT_ADMIN_PERMISSIONS = {
   questionGeneration: false,
   participantFormGeneration: false,
   evaluation: false,
-  edit: false
+  edit: false,
+  preview: false
 };
 
 export const FULL_OWNER_PERMISSIONS = {
   questionGeneration: true,
   participantFormGeneration: true,
   evaluation: true,
-  edit: true
+  edit: true,
+  preview: true
 };
 
 /**
- * Normalizes any permission input object into the exact 4 strict boolean flags.
+ * Normalizes any permission input object into the exact 5 strict boolean flags.
  * Rejects any role presets or unknown keys.
  * @param {object|null|undefined} raw
- * @returns {{ questionGeneration: boolean, participantFormGeneration: boolean, evaluation: boolean, edit: boolean }}
+ * @returns {{ questionGeneration: boolean, participantFormGeneration: boolean, evaluation: boolean, edit: boolean, preview: boolean }}
  */
 export const normalizeAdminPermissions = (raw = {}) => {
   if (!raw || typeof raw !== 'object') {
@@ -67,12 +76,36 @@ export const normalizeAdminPermissions = (raw = {}) => {
     questionGeneration: raw.questionGeneration === true,
     participantFormGeneration: raw.participantFormGeneration === true,
     evaluation: raw.evaluation === true,
-    edit: raw.edit === true
+    edit: raw.edit === true,
+    preview: raw.preview === true
   };
 };
 
 /**
- * Checks whether at least one of the four permissions is enabled.
+ * Applies automatic permission lifecycle rules for secondary admins:
+ * - questionGeneration & participantFormGeneration conclude once the activity is published (Share Link step done)
+ * - edit concludes once the activity deadline (endTime) finishes
+ * - evaluation & preview remain active until the activity is deleted or admin access is revoked
+ */
+export const applyPermissionLifecycle = (activity, rawPermissions) => {
+  const norm = normalizeAdminPermissions(rawPermissions);
+  if (!activity || typeof activity !== 'object') return norm;
+
+  const isPublished = activity.status === 'published';
+  const endMs = activity.endTime ? new Date(activity.endTime).getTime() : NaN;
+  const isDeadlinePassed = Number.isFinite(endMs) && Date.now() > endMs;
+
+  return {
+    questionGeneration: norm.questionGeneration && !isPublished,
+    participantFormGeneration: norm.participantFormGeneration && !isPublished,
+    evaluation: norm.evaluation,
+    edit: norm.edit && !isDeadlinePassed,
+    preview: norm.preview
+  };
+};
+
+/**
+ * Checks whether at least one of the five permissions is enabled.
  * @param {object} perms
  * @returns {boolean}
  */
@@ -82,7 +115,8 @@ export const hasAnyPermissionEnabled = (perms) => {
     normalized.questionGeneration ||
     normalized.participantFormGeneration ||
     normalized.evaluation ||
-    normalized.edit
+    normalized.edit ||
+    normalized.preview
   );
 };
 
@@ -196,12 +230,12 @@ export const getActivityPermissionsForUser = (activity, userUid) => {
     };
   }
 
-  const normalized = normalizeAdminPermissions(rawPerms);
+  const effectivePermissions = applyPermissionLifecycle(activity, rawPerms);
   return {
     isOwner: false,
     isAdditionalAdmin: true,
     isAuthorized: true,
-    permissions: normalized
+    permissions: effectivePermissions
   };
 };
 
@@ -346,7 +380,10 @@ export const getActivityAdminsRoster = (activity) => {
     activity.admins.forEach((adm) => {
       if (!adm || !adm.uid || seenUids.has(adm.uid) || adm.status === 'revoked') return;
       seenUids.add(adm.uid);
-      const effectivePerms = permsMap[adm.uid] || adm.permissions || DEFAULT_ADMIN_PERMISSIONS;
+      const effectivePerms = applyPermissionLifecycle(
+        activity,
+        permsMap[adm.uid] || adm.permissions || DEFAULT_ADMIN_PERMISSIONS
+      );
       roster.push({
         uid: adm.uid,
         name: adm.name || adm.fullName || adm.email || 'Additional Admin',

@@ -87,7 +87,9 @@ export default function CreateActivityWizard({
               }
             ],
         sections: Array.isArray(initialActivity.sections) ? initialActivity.sections : [],
-        timeConfiguration: initialActivity.timeConfiguration || 'start_on_begin',
+        timeConfiguration: (initialActivity.timeConfiguration === 'individual_question' || initialActivity.timeConfiguration === 'no_limit')
+          ? initialActivity.timeConfiguration
+          : 'no_limit',
         duration: initialActivity.duration || { months: 0, hours: 1, minutes: 0, seconds: 0 },
         password: initialActivity.password || '',
         participantLimit: initialActivity.participantLimit ?? '',
@@ -137,7 +139,7 @@ export default function CreateActivityWizard({
         }
       ],
       sections: [],
-      timeConfiguration: 'start_on_begin',
+      timeConfiguration: 'no_limit',
       duration: { months: 0, hours: 1, minutes: 0, seconds: 0 },
       password: '',
       participantLimit: '',

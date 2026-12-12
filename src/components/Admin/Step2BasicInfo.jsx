@@ -2,8 +2,6 @@ import { useState } from 'react';
 import AdminNamesSection from './AdminNamesSection';
 
 const TIME_CONFIG_OPTIONS = [
-  { id: 'start_on_begin', label: 'Start when user begins' },
-  { id: 'start_on_share', label: 'Start immediately when link is shared' },
   { id: 'individual_question', label: 'Individual question time' },
   { id: 'no_limit', label: 'No time limit until final date' }
 ];
@@ -1547,13 +1545,13 @@ export default function Step2BasicInfo({
           {/* Number of Participants */}
           <div className="form-group access-control-input-group mb-0">
             <label className="form-label access-control-label-nowrap" htmlFor="participantLimit">
-              <span>Number of Participants</span> <span className="optional-tag">(Optional, empty = unlimited)</span>
+              <span>Number of Participants</span> <span className="optional-tag">(Optional, empty = 100)</span>
             </label>
             <input
               type="number"
               id="participantLimit"
               className="form-input access-control-input"
-              placeholder="e.g. 50"
+              placeholder="100"
               min="1"
               value={formData.participantLimit || ''}
               onChange={(e) => handleInputChange('participantLimit', e.target.value)}

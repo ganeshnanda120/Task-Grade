@@ -56,7 +56,7 @@ export const uploadStudentAnswerFile = async (activityId, file) => {
  * @returns {object}
  */
 export const calculateMcqAutoGrades = (activity, answersMap = {}, targetQuestions = null) => {
-  const isAutoGrade = activity?.autoGradeMCQ !== false;
+  const isAutoGrade = activity?.autoGradeMCQ === true;
   const isNegativeMarking = !!activity?.enableNegativeMarking;
   const defaultNeg = parseFloat(activity?.negativeMarkValue || '0.25') || 0;
 
@@ -81,6 +81,11 @@ export const calculateMcqAutoGrades = (activity, answersMap = {}, targetQuestion
     const studentAns = answersMap[q.id];
     const correctIndices = q.correctIndices || (q.correctOptionIndex !== undefined ? [q.correctOptionIndex] : [0]);
 
+    if (!isAutoGrade) {
+      // Manual grading designated by admin
+      return;
+    }
+
     if (studentAns === undefined || studentAns === null || studentAns === '' || (Array.isArray(studentAns) && studentAns.length === 0)) {
       unansweredCount++;
       autoMcqMarks[q.id] = 0;
@@ -89,11 +94,6 @@ export const calculateMcqAutoGrades = (activity, answersMap = {}, targetQuestion
         feedback: 'Unanswered',
         isAutoGraded: true
       };
-      return;
-    }
-
-    if (!isAutoGrade) {
-      // Manual grading designated by admin
       return;
     }
 
@@ -179,8 +179,10 @@ export const submitStudentActivity = async (activityId, submissionPayload) => {
   // Calculate MCQ grades if autoGradeMCQ is on against isolated target questions
   const mcqGrading = calculateMcqAutoGrades(submissionPayload.activity, submissionPayload.answers, targetQuestions);
 
-  // Check if evaluated questions have manual questions
+  // Check if evaluated questions require manual grading (non-MCQ questions or autoGradeMCQ is OFF)
+  const isAutoGradeMcq = submissionPayload.activity?.autoGradeMCQ === true;
   const hasManualQuestions = targetQuestions.some((q) => q && q.type !== 'mcq');
+  const requiresManualEvaluation = hasManualQuestions || !isAutoGradeMcq;
 
   // Accurately calculate total unanswered count across target question types (MCQ, written, upload)
   const totalUnanswered = targetQuestions.filter((q) => !isQuestionAnswered(q, submissionPayload.answers)).length;
@@ -195,7 +197,7 @@ export const submitStudentActivity = async (activityId, submissionPayload) => {
     activityId,
     adminUid: submissionPayload.activity?.adminUid || '',
     submittedAt: now,
-    status: hasManualQuestions ? 'Submitted' : 'Checked',
+    status: requiresManualEvaluation ? 'Submitted' : 'Checked',
     autoMcqMarks: mcqGrading.autoMcqMarks,
     questionGrades: mcqGrading.questionGrades,
     score: mcqGrading.totalMcqObtained,

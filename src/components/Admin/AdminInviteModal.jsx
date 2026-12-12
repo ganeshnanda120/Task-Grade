@@ -6,13 +6,6 @@ import {
 } from '../../services/activityPermissionService';
 import { createAdminInvitation } from '../../services/invitationService';
 
-const EXPIRATION_OPTIONS = [
-  { hours: 24, label: '24 Hours' },
-  { hours: 48, label: '48 Hours' },
-  { hours: 168, label: '7 Days (Default)' },
-  { hours: 336, label: '14 Days' }
-];
-
 export default function AdminInviteModal({
   activityId,
   activityData,
@@ -22,7 +15,6 @@ export default function AdminInviteModal({
   onInviteCreated
 }) {
   const [invitedName, setInvitedName] = useState('');
-  const [expiresInHours, setExpiresInHours] = useState(168);
   const [permissions, setPermissions] = useState({ ...DEFAULT_ADMIN_PERMISSIONS });
 
   const [generating, setGenerating] = useState(false);
@@ -53,7 +45,7 @@ export default function AdminInviteModal({
     }
 
     if (!hasAnyPermissionEnabled(permissions)) {
-      setError('Please turn ON at least one of the four permissions before generating an invitation link.');
+      setError('Please turn ON at least one permission before generating an invitation link.');
       return;
     }
 
@@ -65,8 +57,7 @@ export default function AdminInviteModal({
         ownerUser: user,
         ownerProfile: profileData,
         invitedName: invitedName.trim(),
-        permissions,
-        expiresInHours
+        permissions
       });
 
       setGeneratedResult(result);
@@ -172,7 +163,7 @@ export default function AdminInviteModal({
                   </button>
                 </div>
                 <span className="field-hint text-xs text-muted mt-1 block">
-                  Expires on {new Date(generatedResult.invitation.expiresAt).toLocaleString()} • Single-use token
+                  Active according to the assigned permission lifecycle
                 </span>
               </div>
 
@@ -214,53 +205,34 @@ export default function AdminInviteModal({
             </div>
           ) : (
             <div className="admin-invite-form">
-              <div className="form-grid-2">
-                <div className="form-group">
-                  <label className="form-label" htmlFor="invite-admin-name">
-                    Admin Name <span className="req-star">*</span>
-                  </label>
-                  <input
-                    type="text"
-                    id="invite-admin-name"
-                    className="form-input"
-                    placeholder="e.g. Prof. Maya Patel"
-                    value={invitedName}
-                    onChange={(e) => {
-                      setError('');
-                      setInvitedName(e.target.value);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        handleGenerate();
-                      }
-                    }}
-                    disabled={generating}
-                    required
-                    autoFocus
-                  />
-                </div>
-
-                <div className="form-group">
-                  <label className="form-label" htmlFor="invite-expiry">
-                    Invitation Expiration
-                  </label>
-                  <select
-                    id="invite-expiry"
-                    className="form-input select-input"
-                    value={expiresInHours}
-                    onChange={(e) => setExpiresInHours(Number(e.target.value))}
-                    disabled={generating}
-                  >
-                    {EXPIRATION_OPTIONS.map((opt) => (
-                      <option key={opt.hours} value={opt.hours}>{opt.label}</option>
-                    ))}
-                  </select>
-                </div>
+              <div className="form-group mb-4">
+                <label className="form-label" htmlFor="invite-admin-name">
+                  Admin Name <span className="req-star">*</span>
+                </label>
+                <input
+                  type="text"
+                  id="invite-admin-name"
+                  className="form-input"
+                  placeholder="e.g. Prof. Maya Patel"
+                  value={invitedName}
+                  onChange={(e) => {
+                    setError('');
+                    setInvitedName(e.target.value);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      handleGenerate();
+                    }
+                  }}
+                  disabled={generating}
+                  required
+                  autoFocus
+                />
               </div>
 
-              {/* 4 Independent Permissions (Headings Only) */}
+              {/* Independent Permissions */}
               <div className="invite-permissions-box">
                 <div className="mb-3">
                   <h4 className="text-sm font-bold text-dark m-0">

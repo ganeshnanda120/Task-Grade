@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useMemo } from 'react';
 import { collection, query, where, getDocs } from 'firebase/firestore';
 import { db } from '../../firebase';
 import { getActivityById } from '../../services/activityService';
+import { isActivityOwner, hasActivityPermission } from '../../services/activityPermissionService';
 import { submitStudentActivity } from '../../services/submissionService';
 import { syncServerTime, getSynchronizedTime, parseActivityTime } from '../../services/timeSyncService';
 import { normalizeActivityQuestions } from '../../utils/questionUtils';
@@ -18,6 +19,17 @@ export default function StudentActivityScreen({
   const [activity, setActivity] = useState(null);
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
+  const [limitReached, setLimitReached] = useState(null);
+
+  const isPreviewQuery = useMemo(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('preview') === '1';
+  }, []);
+
+  const isAuthorizedAdminPreview = useMemo(() => {
+    if (!isPreviewQuery || !activity || !user?.uid) return false;
+    return isActivityOwner(activity, user.uid) || hasActivityPermission(activity, user.uid, 'preview');
+  }, [isPreviewQuery, activity, user?.uid]);
 
   // Password verification state (strictly required each time participant joins or restarts)
   const [verifiedActivityId, setVerifiedActivityId] = useState(null);
@@ -42,7 +54,7 @@ export default function StudentActivityScreen({
     return Boolean(activity.password && String(activity.password).trim().length > 0);
   }, [activity]);
 
-  const requiresPasswordVerification = hasPasswordProtection && !isPasswordVerified;
+  const requiresPasswordVerification = hasPasswordProtection && !isPasswordVerified && !isAuthorizedAdminPreview;
 
   const normalizedData = useMemo(() => normalizeActivityQuestions(activity), [activity]);
 
@@ -145,39 +157,88 @@ export default function StudentActivityScreen({
           setActivity(data);
           setNotFound(false);
 
-          // Check if this participant has already submitted this activity
-          try {
-            let foundExistingSub = null;
-            if (user?.uid) {
-              const q = query(
-                collection(db, 'submissions'),
-                where('activityId', '==', activityId),
-                where('userUid', '==', user.uid)
-              );
-              const snap = await getDocs(q);
-              if (!snap.empty) {
-                const subDoc = snap.docs[0];
-                foundExistingSub = { ...subDoc.data(), submissionId: subDoc.id };
-              }
-            }
+          const canPreviewDirectly =
+            isPreviewQuery &&
+            user?.uid &&
+            (isActivityOwner(data, user.uid) || hasActivityPermission(data, user.uid, 'preview'));
 
-            if (!foundExistingSub) {
-              const localKeys = Object.keys(localStorage).filter((k) => k.startsWith('quizora_sub_'));
-              for (const key of localKeys) {
-                const item = JSON.parse(localStorage.getItem(key) || '{}');
-                if (item.activityId === activityId && ((user && item.userUid === user.uid) || (!user && item.submittedAt))) {
-                  foundExistingSub = item;
-                  break;
+          if (canPreviewDirectly) {
+            const normPreview = normalizeActivityQuestions(data);
+            if (normPreview.isSectionBased && normPreview.sections?.length > 0) {
+              setSelectedSectionId(normPreview.sections[0].id);
+              setSelectedSectionName(normPreview.sections[0].name);
+            }
+            setScreenFlow('attending');
+          } else {
+            // Check if this participant has already submitted this activity
+            let alreadySubmitted = false;
+            try {
+              let foundExistingSub = null;
+              if (user?.uid) {
+                const q = query(
+                  collection(db, 'submissions'),
+                  where('activityId', '==', activityId),
+                  where('userUid', '==', user.uid)
+                );
+                const snap = await getDocs(q);
+                if (!snap.empty) {
+                  const subDoc = snap.docs[0];
+                  foundExistingSub = { ...subDoc.data(), submissionId: subDoc.id };
                 }
               }
+
+              if (!foundExistingSub) {
+                const localKeys = Object.keys(localStorage).filter((k) => k.startsWith('quizora_sub_'));
+                for (const key of localKeys) {
+                  const item = JSON.parse(localStorage.getItem(key) || '{}');
+                  if (item.activityId === activityId && ((user && item.userUid === user.uid) || (!user && item.submittedAt))) {
+                    foundExistingSub = item;
+                    break;
+                  }
+                }
+              }
+
+              if (foundExistingSub && isMounted) {
+                alreadySubmitted = true;
+                setSubmittedData(foundExistingSub);
+                setScreenFlow('submitted');
+              }
+            } catch (chkErr) {
+              console.warn("Existing submission check notice:", chkErr.message);
             }
 
-            if (foundExistingSub && isMounted) {
-              setSubmittedData(foundExistingSub);
-              setScreenFlow('submitted');
+            // Enforce participant limit (blank/empty defaults to 100)
+            if (!alreadySubmitted && isMounted) {
+              const parsedLimit = parseInt(data.participantLimit, 10);
+              const effectiveLimit = !isNaN(parsedLimit) && parsedLimit > 0 ? parsedLimit : 100;
+              try {
+                const seenIds = new Set();
+                try {
+                  const countSnap = await getDocs(
+                    query(collection(db, 'submissions'), where('activityId', '==', activityId))
+                  );
+                  countSnap.forEach((d) => seenIds.add(d.id));
+                } catch {
+                  // Ignore Firestore read error if restricted
+                }
+                const localSubKeys = Object.keys(localStorage).filter((k) => k.startsWith('quizora_sub_'));
+                localSubKeys.forEach((key) => {
+                  try {
+                    const item = JSON.parse(localStorage.getItem(key) || '{}');
+                    if (item.activityId === activityId) {
+                      seenIds.add(item.submissionId || key);
+                    }
+                  } catch {
+                    // Ignore
+                  }
+                });
+                if (seenIds.size >= effectiveLimit && isMounted) {
+                  setLimitReached(effectiveLimit);
+                }
+              } catch {
+                // Ignore count check error
+              }
             }
-          } catch (chkErr) {
-            console.warn("Existing submission check notice:", chkErr.message);
           }
         }
       } catch (err) {
@@ -373,10 +434,22 @@ export default function StudentActivityScreen({
     }
 
     try {
+      const formLabels = new Set(
+        (Array.isArray(activity?.participantForm) ? activity.participantForm : [])
+          .map((f) => String(f?.label || '').trim())
+          .filter(Boolean)
+      );
+      const filteredParticipantData = {};
+      Object.entries(participantValues || {}).forEach(([k, v]) => {
+        if (formLabels.size === 0 || formLabels.has(String(k).trim())) {
+          filteredParticipantData[k] = v;
+        }
+      });
+
       const result = await submitStudentActivity(activityId, {
         activity,
         answers: answersMap,
-        participantData: participantValues,
+        participantData: filteredParticipantData,
         selectedSectionId: selectedSectionId || null,
         selectedSectionName: selectedSectionName || null,
         userUid: user.uid,
@@ -644,6 +717,37 @@ export default function StudentActivityScreen({
     );
   }
 
+  // 3.5 Participant Limit Reached Screen
+  if (limitReached && !isAuthorizedAdminPreview && screenFlow !== 'submitted') {
+    return (
+      <div className="student-access-viewport fade-in">
+        <div className="student-access-container">
+          <div className="access-brand-header text-center mb-6">
+            <img src={logoImg} alt="Task Grade" className="access-brand-logo" />
+            <h2 className="access-brand-title">Task Grade</h2>
+          </div>
+
+          <div className="access-status-card text-center">
+            <h2 className="text-2xl font-extrabold text-dark mb-2">Participant Limit Reached</h2>
+            <p className="text-muted text-sm mb-6">
+              This activity has reached its maximum capacity of <strong>{limitReached}</strong> participants.
+            </p>
+            <button
+              type="button"
+              className="btn btn-secondary btn-lg w-full"
+              onClick={() => {
+                if (onNavigateHome) onNavigateHome();
+                else window.location.href = '/';
+              }}
+            >
+              Return Home
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   // 4. Submitted Success Screen
   if (screenFlow === 'submitted' && submittedData) {
     return (
@@ -659,7 +763,7 @@ export default function StudentActivityScreen({
   }
 
   // 4. Session Expired Notice (If reached end time or auto-submitted upon expiration)
-  if (screenFlow === 'expired_notice' || activityStatus === 'EXPIRED') {
+  if (!isAuthorizedAdminPreview && (screenFlow === 'expired_notice' || activityStatus === 'EXPIRED')) {
     return (
       <div className="student-access-viewport fade-in">
         <div className="student-access-container">
@@ -728,6 +832,11 @@ export default function StudentActivityScreen({
         selectedSectionName={selectedSectionName}
         onSubmit={handleActivitySubmit}
         onExpire={handleSessionExpired}
+        isAdminPreview={isAuthorizedAdminPreview}
+        onExitPreview={() => {
+          if (onNavigateHome) onNavigateHome();
+          else window.location.href = '/admin';
+        }}
       />
     );
   }
@@ -935,7 +1044,7 @@ export default function StudentActivityScreen({
   }
 
   // 7. Waiting / Not Started Screen (BEFORE START TIME)
-  if (activityStatus === 'NOT_STARTED') {
+  if (!isAuthorizedAdminPreview && activityStatus === 'NOT_STARTED') {
     return (
       <div className="student-access-viewport fade-in">
         <div className="student-access-container">

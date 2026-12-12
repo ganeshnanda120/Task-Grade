@@ -775,6 +775,34 @@ export const publishActivity = async (activityId, fullPayload, user = null) => {
           throw new Error('Unauthorized: Only the Primary Admin / Owner can publish this activity.');
         }
 
+        const concludePublishedAdminPerms = (actObj) => {
+          const nextPermsMap = {};
+          if (actObj.adminPermissions && typeof actObj.adminPermissions === 'object') {
+            Object.entries(actObj.adminPermissions).forEach(([uid, perms]) => {
+              nextPermsMap[uid] = {
+                ...(perms || {}),
+                questionGeneration: false,
+                participantFormGeneration: false
+              };
+            });
+          }
+          const nextAdmins = Array.isArray(actObj.admins)
+            ? actObj.admins.map((adm) =>
+                adm
+                  ? {
+                      ...adm,
+                      permissions: {
+                        ...(adm.permissions || {}),
+                        questionGeneration: false,
+                        participantFormGeneration: false
+                      }
+                    }
+                  : adm
+              )
+            : [];
+          return { adminPermissions: nextPermsMap, admins: nextAdmins };
+        };
+
         const merged = preserveAuthoritativeAdminFields(existing, {
           ...existing,
           ...finalPayload,
@@ -782,7 +810,12 @@ export const publishActivity = async (activityId, fullPayload, user = null) => {
           status: 'published',
           updatedAt: now
         });
-        const cleanMerged = sanitizeFirestorePayload(merged);
+        const concluded = concludePublishedAdminPerms(merged);
+        const cleanMerged = sanitizeFirestorePayload({
+          ...merged,
+          adminPermissions: concluded.adminPermissions,
+          admins: concluded.admins
+        });
         tx.set(docRef, cleanMerged, { merge: true });
         return cleanMerged;
       } else {

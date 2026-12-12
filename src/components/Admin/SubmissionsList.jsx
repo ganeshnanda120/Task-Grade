@@ -8,7 +8,12 @@ import {
 import {
   getEvaluationStats,
   getSubmissionEvaluationStatus,
-  getSubmissionPublicationStatus
+  getSubmissionPublicationStatus,
+  quickPublishSubmissionResult,
+  unpublishSubmissionResult,
+  softDeleteSubmission,
+  restoreDeletedSubmission,
+  permanentlyDeleteSubmission
 } from '../../services/evaluationService';
 import SubmissionChecker from './SubmissionChecker';
 import ActivityAccessDenied from './ActivityAccessDenied';
@@ -24,9 +29,24 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
   const [searchQuery, setSearchQuery] = useState('');
   const [activeFilter, setActiveFilter] = useState('all'); // 'all', 'pending', 'partially_checked', 'completed', 'published'
   const [sortBy, setSortBy] = useState('Submission Time');
+  const [showSearchInput, setShowSearchInput] = useState(false);
+  const [showSortMenu, setShowSortMenu] = useState(false);
 
   // Selected submission for grading
   const [selectedSubmission, setSelectedSubmission] = useState(null);
+  const [openSubMenuId, setOpenSubMenuId] = useState(null);
+  const [openSubMenuUp, setOpenSubMenuUp] = useState(false);
+  const [showTrashModal, setShowTrashModal] = useState(false);
+  const [trashSearchQuery, setTrashSearchQuery] = useState('');
+  const [actionBusyId, setActionBusyId] = useState('');
+  const [actionNotice, setActionNotice] = useState(null);
+
+  useEffect(() => {
+    if (!openSubMenuId) return () => {};
+    const closeMenu = () => setOpenSubMenuId(null);
+    document.addEventListener('click', closeMenu);
+    return () => document.removeEventListener('click', closeMenu);
+  }, [openSubMenuId]);
 
   const loadSubmissionsData = useCallback(async () => {
     if (!user?.uid) return;
@@ -92,11 +112,129 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
     return activitiesMap[filterActivityId] || { activityId: filterActivityId, title: 'Activity' };
   }, [filterActivityId, liveFilteredActivity, activitiesMap]);
 
-  // Submissions filtered strictly to this activity (Phase 1: Do not mix participants from different activities)
+  // Submissions filtered strictly to this activity (excluding soft-deleted submissions)
   const activitySubmissions = useMemo(() => {
-    if (!filterActivityId || filterActivityId === 'all') return submissions;
-    return submissions.filter((s) => s.activityId === filterActivityId);
+    const base = (!filterActivityId || filterActivityId === 'all')
+      ? submissions
+      : submissions.filter((s) => s.activityId === filterActivityId);
+    return base.filter((s) => s.deletedByAdmin !== true);
   }, [submissions, filterActivityId]);
+
+  const trashedSubmissions = useMemo(() => {
+    const nowMs = Date.now();
+    const base = (!filterActivityId || filterActivityId === 'all')
+      ? submissions
+      : submissions.filter((s) => s.activityId === filterActivityId);
+    return base.filter(
+      (s) => s.deletedByAdmin === true && (!s.deleteExpiresAtMs || Number(s.deleteExpiresAtMs) > nowMs)
+    );
+  }, [submissions, filterActivityId]);
+
+  const filteredTrashedSubmissions = useMemo(() => {
+    const q = trashSearchQuery.trim().toLowerCase();
+    if (!q) return trashedSubmissions;
+    return trashedSubmissions.filter((sub) => {
+      const pDetails = sub.participantData || sub.participantDetails || {};
+      const allVals = Object.values(pDetails).map((v) => String(v || '').toLowerCase()).join(' ');
+      const pName = String(sub.participantName || '').toLowerCase();
+      return allVals.includes(q) || pName.includes(q);
+    });
+  }, [trashedSubmissions, trashSearchQuery]);
+
+  const resolveSubmissionIdentity = useCallback((sub, actForSub) => {
+    const formFields = Array.isArray(actForSub?.participantForm) ? actForSub.participantForm : [];
+    const firstRequiredField = formFields.find((f) => f && f.required !== false && !f.isOptional);
+    const requiredIdentityLabel = firstRequiredField?.label || formFields[0]?.label || 'Name';
+    const pDetails = sub.participantData || sub.participantDetails || {};
+    const rawIdentityVal = pDetails[requiredIdentityLabel];
+    return (rawIdentityVal !== undefined && rawIdentityVal !== null && String(rawIdentityVal).trim() !== '')
+      ? String(rawIdentityVal)
+      : (requiredIdentityLabel === 'Name' && sub.participantName ? sub.participantName : 'N/A');
+  }, []);
+
+  const handleQuickPublish = async (sub) => {
+    setOpenSubMenuId(null);
+    setActionBusyId(sub.submissionId);
+    try {
+      await quickPublishSubmissionResult(sub.submissionId, {
+        uid: user?.uid,
+        name: user?.displayName || currentActivity?.adminName || 'Admin'
+      });
+      await loadSubmissionsData();
+      setActionNotice({ type: 'success', message: 'Result published successfully.' });
+      setTimeout(() => setActionNotice(null), 3000);
+    } catch (err) {
+      setActionNotice({ type: 'error', message: err.message || 'Failed to publish result.' });
+    } finally {
+      setActionBusyId('');
+    }
+  };
+
+  const handleQuickUnpublish = async (sub) => {
+    setOpenSubMenuId(null);
+    setActionBusyId(sub.submissionId);
+    try {
+      await unpublishSubmissionResult(sub.submissionId, {
+        uid: user?.uid,
+        name: user?.displayName || currentActivity?.adminName || 'Admin'
+      });
+      await loadSubmissionsData();
+      setActionNotice({ type: 'success', message: 'Result unpublished.' });
+      setTimeout(() => setActionNotice(null), 3000);
+    } catch (err) {
+      setActionNotice({ type: 'error', message: err.message || 'Failed to unpublish result.' });
+    } finally {
+      setActionBusyId('');
+    }
+  };
+
+  const handleSoftDelete = async (sub) => {
+    setOpenSubMenuId(null);
+    setActionBusyId(sub.submissionId);
+    try {
+      await softDeleteSubmission(sub.submissionId, {
+        uid: user?.uid,
+        name: user?.displayName || currentActivity?.adminName || 'Admin'
+      });
+      await loadSubmissionsData();
+      setActionNotice({ type: 'success', message: 'Submission moved to Trash (kept for 30 days).' });
+      setTimeout(() => setActionNotice(null), 3000);
+    } catch (err) {
+      setActionNotice({ type: 'error', message: err.message || 'Failed to delete submission.' });
+    } finally {
+      setActionBusyId('');
+    }
+  };
+
+  const handleRestoreFromTrash = async (sub) => {
+    setActionBusyId(sub.submissionId);
+    try {
+      await restoreDeletedSubmission(sub.submissionId, {
+        uid: user?.uid,
+        name: user?.displayName || currentActivity?.adminName || 'Admin'
+      });
+      await loadSubmissionsData();
+    } catch (err) {
+      setActionNotice({ type: 'error', message: err.message || 'Failed to restore submission.' });
+    } finally {
+      setActionBusyId('');
+    }
+  };
+
+  const handlePermanentDeleteFromTrash = async (sub) => {
+    setActionBusyId(sub.submissionId);
+    try {
+      await permanentlyDeleteSubmission(sub.submissionId, {
+        uid: user?.uid,
+        name: user?.displayName || currentActivity?.adminName || 'Admin'
+      });
+      await loadSubmissionsData();
+    } catch (err) {
+      setActionNotice({ type: 'error', message: err.message || 'Failed to permanently delete submission.' });
+    } finally {
+      setActionBusyId('');
+    }
+  };
 
   // High-level activity statistics
   const stats = useMemo(() => {
@@ -203,16 +341,53 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
           </div>
         )}
 
-        <button
-          type="button"
-          className="btn-refresh-pill"
-          onClick={loadSubmissionsData}
-          disabled={loading}
-          title="Refresh submissions list"
-        >
-          <span>{loading ? 'Refreshing...' : '🔄 Refresh'}</span>
-        </button>
+        <div className="flex-align-center gap-2">
+          <button
+            type="button"
+            className="btn-icon-square"
+            onClick={loadSubmissionsData}
+            disabled={loading}
+            title="Refresh submissions"
+            aria-label="Refresh submissions"
+          >
+            <svg
+              width="17"
+              height="17"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              className={loading ? 'spin-icon' : ''}
+            >
+              <polyline points="23 4 23 10 17 10" />
+              <polyline points="1 20 1 14 7 14" />
+              <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            className="btn-icon-square trash-trigger-btn"
+            onClick={() => setShowTrashModal(true)}
+            title="Trash (30-day deleted submissions)"
+            aria-label="Open Trash"
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <polyline points="3 6 5 6 21 6" />
+              <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+            </svg>
+            {trashedSubmissions.length > 0 && (
+              <span className="trash-count-dot">{trashedSubmissions.length}</span>
+            )}
+          </button>
+        </div>
       </div>
+
+      {actionNotice && (
+        <div className={`alert ${actionNotice.type === 'error' ? 'alert-error' : 'alert-success'} mb-3 py-2 px-3 text-xs`}>
+          <span>{actionNotice.message}</span>
+        </div>
+      )}
 
       {/* PHASE 1: Summary Statistics Cards Bar */}
       <div className="evaluation-stats-banner grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-3 mb-5">
@@ -283,35 +458,82 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
           </button>
         </div>
 
-        {/* Search & Sort Group */}
-        <div className="search-sort-group flex-align-center gap-2">
-          <div className="search-box">
-            <svg className="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <circle cx="11" cy="11" r="8"/>
-              <line x1="21" y1="21" x2="16.65" y2="16.65"/>
-            </svg>
-            <input
-              type="text"
-              className="form-input search-input"
-              placeholder="Search participant name, roll #..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-          </div>
+        {/* Search & Sort Icon Group */}
+        <div className="search-sort-group flex-align-center gap-2" style={{ position: 'relative' }}>
+          {showSearchInput && (
+            <div className="search-box compact-search-box">
+              <input
+                type="text"
+                className="form-input search-input"
+                placeholder="Search..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                autoFocus
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  className="clear-search-btn"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Clear search"
+                >
+                  ×
+                </button>
+              )}
+            </div>
+          )}
 
-          <div className="sort-box">
-            <select
-              className="form-input select-input text-xs"
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value)}
+          <button
+            type="button"
+            className={`btn-icon-square ${showSearchInput || searchQuery ? 'active' : ''}`}
+            onClick={() => setShowSearchInput((prev) => !prev)}
+            title="Search submissions"
+            aria-label="Search submissions"
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <circle cx="11" cy="11" r="8" />
+              <line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+          </button>
+
+          <div className="sort-icon-wrap" style={{ position: 'relative' }}>
+            <button
+              type="button"
+              className={`btn-icon-square ${showSortMenu ? 'active' : ''}`}
+              onClick={() => setShowSortMenu((prev) => !prev)}
+              title={`Sort by: ${sortBy}`}
               aria-label="Sort submissions"
             >
-              <option value="Submission Time">Newest First</option>
-              <option value="Name">Name (A-Z)</option>
-              <option value="Identifier">ID / Roll #</option>
-              <option value="Score">Score (High-Low)</option>
-              <option value="Status">Evaluation Status</option>
-            </select>
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <line x1="3" y1="6" x2="21" y2="6" />
+                <line x1="6" y1="12" x2="18" y2="12" />
+                <line x1="9" y1="18" x2="15" y2="18" />
+              </svg>
+            </button>
+
+            {showSortMenu && (
+              <div className="three-dots-dropdown" style={{ minWidth: '170px' }}>
+                {[
+                  { value: 'Submission Time', label: 'Newest First' },
+                  { value: 'Name', label: 'Name (A-Z)' },
+                  { value: 'Identifier', label: 'ID / Roll #' },
+                  { value: 'Score', label: 'Score (High-Low)' },
+                  { value: 'Status', label: 'Evaluation Status' }
+                ].map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    className={`three-dots-item ${sortBy === opt.value ? 'font-bold text-primary' : ''}`}
+                    onClick={() => {
+                      setSortBy(opt.value);
+                      setShowSortMenu(false);
+                    }}
+                  >
+                    {sortBy === opt.value ? `✓ ${opt.label}` : opt.label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -354,117 +576,239 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
           )}
         </div>
       ) : (
-        <div className="submissions-evaluation-grid">
+        <div className="history-list submission-history-list">
           {sortedSubmissions.map((sub) => {
-            const pDetails = sub.participantData || sub.participantDetails || {};
-            const participantName = pDetails.Name || sub.participantName || 'Participant';
-            const rollNo = pDetails['Registration Number'] ||
-              pDetails['Student ID'] ||
-              pDetails['Roll Number'] ||
-              pDetails['Roll No'] ||
-              pDetails['Email Address'] ||
-              'N/A';
+            const actForSub = currentActivity || activitiesMap[sub.activityId] || sub.activity;
+            const studentIdentity = resolveSubmissionIdentity(sub, actForSub);
 
-            const evalStatus = getSubmissionEvaluationStatus(sub, currentActivity);
+            const evalStatus = getSubmissionEvaluationStatus(sub, actForSub);
             const pubStatus = getSubmissionPublicationStatus(sub);
             const isPublished = pubStatus === 'published';
+            const totalMax = sub.totalMarks || sub.totalMarksPossible || actForSub?.totalMarks || '100';
 
-            let evalBadgeClass = 'badge-pending';
-            let evalLabel = '⏳ Pending Checking';
+            let evalPillClass = 'eval-pill-not-evaluated';
+            let evalLabel = 'Not Evaluated';
             if (evalStatus === 'completed') {
-              evalBadgeClass = 'badge-completed';
-              evalLabel = '✓ Evaluation Complete';
+              evalPillClass = 'eval-pill-evaluated';
+              evalLabel = 'Evaluated';
             } else if (evalStatus === 'partially_checked') {
-              evalBadgeClass = 'badge-partial';
-              evalLabel = '✎ Partially Checked';
+              evalPillClass = 'eval-pill-partial';
+              evalLabel = 'Partially Evaluated';
             }
 
             return (
               <div
                 key={sub.submissionId}
-                className={`submission-evaluation-card ${isPublished ? 'card-published-border' : ''} ${evalStatus}`}
+                className={`history-item-card submission-history-row cursor-pointer ${evalStatus}`}
                 onClick={() => setSelectedSubmission(sub)}
               >
-                {/* Card Top: Participant and Badges */}
-                <div className="eval-card-header flex-between align-start">
-                  <div>
-                    <h3 className="eval-participant-name font-bold text-base text-slate-900 m-0">
-                      {participantName}
-                    </h3>
-                    <span className="eval-identifier-text text-xs text-muted block mt-0.5">
-                      ID / Reg: <strong className="text-slate-700">{rollNo}</strong>
-                    </span>
-                    {sub.selectedSectionName && (
-                      <span className="badge badge-secondary text-xxs font-bold mt-1 inline-block">
-                        Group: {sub.selectedSectionName}
+                <div className="submission-row-identity">
+                  <h3 className="eval-participant-name font-bold text-base text-slate-900 m-0">
+                    {studentIdentity}
+                  </h3>
+                </div>
+
+                <div className="submission-row-status-right">
+                  {/* Desktop: marks (if evaluated) + pill */}
+                  <div className="sub-desktop-only-flex flex-align-center gap-2">
+                    {evalStatus === 'completed' && sub.score !== undefined && sub.score !== null && (
+                      <span className="sub-marks-chip">
+                        {sub.score}/{totalMax}
                       </span>
                     )}
-                  </div>
-
-                  <div className="eval-badges-stack flex flex-col items-end gap-1">
-                    <span className={`eval-status-pill ${evalBadgeClass}`}>
+                    <span className={`eval-status-badge-tri ${evalPillClass}`}>
                       {evalLabel}
                     </span>
-                    {isPublished ? (
-                      <span className="pub-status-pill pill-published">
-                        ● Results Published
-                      </span>
-                    ) : (
-                      <span className="pub-status-pill pill-unpublished">
-                        ○ Unpublished
-                      </span>
+                  </div>
+
+                  {/* Mobile: green tick / red dot / orange dot */}
+                  <span
+                    className={`sub-mobile-only-indicator ${
+                      evalStatus === 'completed'
+                        ? 'indicator-tick-green'
+                        : evalStatus === 'partially_checked'
+                        ? 'indicator-dot-orange'
+                        : 'indicator-dot-red'
+                    }`}
+                    title={evalLabel}
+                    aria-label={evalLabel}
+                  >
+                    {evalStatus === 'completed' ? '✓' : '●'}
+                  </span>
+
+                  {/* 3-dots menu */}
+                  <div
+                    className="three-dots-menu-wrap"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      className="btn-three-dots"
+                      aria-label="Submission actions"
+                      disabled={actionBusyId === sub.submissionId}
+                      onClick={(e) => {
+                        if (openSubMenuId === sub.submissionId) {
+                          setOpenSubMenuId(null);
+                        } else {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          setOpenSubMenuUp(window.innerHeight - rect.bottom < 220);
+                          setOpenSubMenuId(sub.submissionId);
+                        }
+                      }}
+                    >
+                      ⋮
+                    </button>
+
+                    {openSubMenuId === sub.submissionId && (
+                      <div className={`three-dots-dropdown ${openSubMenuUp ? 'open-up' : ''}`}>
+                        <button
+                          type="button"
+                          className="three-dots-item sub-menu-blue"
+                          onClick={() => {
+                            setOpenSubMenuId(null);
+                            setSelectedSubmission(sub);
+                          }}
+                        >
+                          View Submission
+                        </button>
+
+                        {!isPublished ? (
+                          <button
+                            type="button"
+                            className="three-dots-item sub-menu-black"
+                            onClick={() => {
+                              if (evalStatus === 'completed') {
+                                handleQuickPublish(sub);
+                              } else {
+                                setOpenSubMenuId(null);
+                                setSelectedSubmission(sub);
+                              }
+                            }}
+                          >
+                            Publish Result
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="three-dots-item danger"
+                            onClick={() => handleQuickUnpublish(sub)}
+                          >
+                            Unpublish
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          className="three-dots-item danger"
+                          onClick={() => handleSoftDelete(sub)}
+                        >
+                          Delete
+                        </button>
+                      </div>
                     )}
                   </div>
-                </div>
-
-                {/* Card Body: Meta Details */}
-                <div className="eval-card-body mt-3 pt-3 border-top">
-                  <div className="eval-meta-row flex-between text-xs py-1">
-                    <span className="text-muted">Submitted At:</span>
-                    <span className="text-slate-800 font-medium">
-                      {sub.submittedAt ? new Date(sub.submittedAt).toLocaleString() : 'N/A'}
-                    </span>
-                  </div>
-
-                  <div className="eval-meta-row flex-between text-xs py-1">
-                    <span className="text-muted">Obtained Marks:</span>
-                    <span className="font-bold text-primary">
-                      {sub.score !== undefined && sub.score !== null ? (
-                        <span>{sub.score} / {sub.totalMarks || currentActivity?.totalMarks || '100'} pts {sub.percentage !== undefined && `(${sub.percentage}%)`}</span>
-                      ) : (
-                        <span className="text-muted italic">Not Evaluated</span>
-                      )}
-                    </span>
-                  </div>
-
-                  {sub.lastEvaluatedBy && (
-                    <div className="eval-meta-row flex-between text-[11px] py-1 text-muted">
-                      <span>Evaluator:</span>
-                      <span className="truncate max-w-[140px]">{sub.lastEvaluatedBy}</span>
-                    </div>
-                  )}
-                </div>
-
-                {/* Card Footer: Action Button */}
-                <div className="eval-card-footer mt-4">
-                  <button
-                    type="button"
-                    className={`btn ${evalStatus === 'completed' ? 'btn-secondary' : 'btn-primary'} btn-sm w-full`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setSelectedSubmission(sub);
-                    }}
-                  >
-                    {evalStatus === 'completed'
-                      ? 'Review Evaluation & Results →'
-                      : evalStatus === 'partially_checked'
-                      ? 'Resume Checking →'
-                      : 'Check Answers & Grade →'}
-                  </button>
                 </div>
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* 30-Day Trash Modal */}
+      {showTrashModal && (
+        <div className="modal-backdrop" onClick={() => setShowTrashModal(false)}>
+          <div
+            className="modal-card wide-modal"
+            style={{ maxHeight: '88vh', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header-bar flex-between" style={{ padding: '16px 20px', borderBottom: '1px solid #e2e8f0' }}>
+              <div>
+                <h3 className="modal-title-text m-0">Trash (Deleted Submissions)</h3>
+                <p className="modal-subtext m-0">Deleted submissions are kept for 30 days before permanent removal.</p>
+              </div>
+              <button
+                type="button"
+                className="modal-close-btn"
+                onClick={() => setShowTrashModal(false)}
+                aria-label="Close Trash"
+              >
+                ×
+              </button>
+            </div>
+
+            <div style={{ padding: '12px 20px', borderBottom: '1px solid #f1f5f9' }}>
+              <div className="search-input-box" style={{ width: '100%' }}>
+                <svg className="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <circle cx="11" cy="11" r="8" />
+                  <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                </svg>
+                <input
+                  type="text"
+                  className="form-input search-title-input"
+                  placeholder="Search deleted submissions..."
+                  value={trashSearchQuery}
+                  onChange={(e) => setTrashSearchQuery(e.target.value)}
+                />
+                {trashSearchQuery && (
+                  <button
+                    type="button"
+                    className="clear-search-btn"
+                    onClick={() => setTrashSearchQuery('')}
+                    aria-label="Clear search"
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="modal-body-scroll" style={{ padding: '16px 20px', overflowY: 'auto', flex: 1 }}>
+              {filteredTrashedSubmissions.length === 0 ? (
+                <div className="text-center py-8 text-sm text-muted">
+                  {trashSearchQuery ? 'No deleted submissions match your search.' : 'Trash is empty.'}
+                </div>
+              ) : (
+                <div className="history-list">
+                  {filteredTrashedSubmissions.map((sub) => {
+                    const actForSub = currentActivity || activitiesMap[sub.activityId] || sub.activity;
+                    const identity = resolveSubmissionIdentity(sub, actForSub);
+                    const daysLeft = sub.deleteExpiresAtMs
+                      ? Math.max(1, Math.ceil((Number(sub.deleteExpiresAtMs) - Date.now()) / (24 * 60 * 60 * 1000)))
+                      : 30;
+                    return (
+                      <div key={sub.submissionId} className="history-item-card" style={{ gap: '12px', flexWrap: 'wrap' }}>
+                        <div className="history-item-main" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: '2px' }}>
+                          <strong className="text-sm text-dark">{identity}</strong>
+                          <span className="text-xs text-muted">
+                            Deleted {sub.deletedAt ? new Date(sub.deletedAt).toLocaleDateString() : ''} • {daysLeft} day{daysLeft === 1 ? '' : 's'} left
+                          </span>
+                        </div>
+                        <div className="flex-align-center gap-2">
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-xs"
+                            disabled={actionBusyId === sub.submissionId}
+                            onClick={() => handleRestoreFromTrash(sub)}
+                          >
+                            Restore
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-outline-danger btn-xs"
+                            disabled={actionBusyId === sub.submissionId}
+                            onClick={() => handlePermanentDeleteFromTrash(sub)}
+                          >
+                            Delete Forever
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )}
 

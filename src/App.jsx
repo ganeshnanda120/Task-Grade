@@ -58,7 +58,7 @@ const isKnownDashboardRoute = (path) => {
 };
 
 function AppContent() {
-  const { currentPath, currentSearch, query, navigate } = useRouter();
+  const { currentPath, currentSearch, query, navigate, goBack } = useRouter();
 
   const [user, setUser] = useState(null);
   const [profileData, setProfileData] = useState(null);
@@ -251,12 +251,23 @@ function AppContent() {
     }
 
     const activityId = currentPath.replace('/activity/', '').split('?')[0].split('/')[0];
+    const handleExitActivity = () => {
+      if (query?.preview === '1') {
+        if (window.history.length > 1) {
+          goBack();
+        } else {
+          navigate('/admin');
+        }
+      } else {
+        navigate('/dashboard');
+      }
+    };
     return (
       <StudentActivityScreen
         activityId={activityId}
         user={user}
         profileData={profileData}
-        onNavigateHome={() => navigate('/dashboard')}
+        onNavigateHome={handleExitActivity}
       />
     );
   }

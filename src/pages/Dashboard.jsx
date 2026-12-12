@@ -20,6 +20,11 @@ import {
 import { getStudentHistorySubmissions } from '../services/evaluationService';
 import { getAdminActivities, subscribeAdminActivities } from '../services/adminService';
 import { extractTimestamp, sortNewestFirst, formatHistoryDateTime } from '../utils/timeUtils';
+import {
+  normalizeActivityQuestions,
+  getQuestionUploadedFiles,
+  getQuestionDescriptionText
+} from '../utils/questionUtils';
 import logoImg from '../assets/logo.png';
 
 export default function Dashboard({ user, profileData, onProfileUpdated }) {
@@ -29,6 +34,52 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
   const activeSection = currentPath.startsWith('/admin') ? 'admin' : 'user';
 
   const [historyFilter, setHistoryFilter] = useState('all'); // 'all', 'user', 'admin'
+  const [openHistoryMenuId, setOpenHistoryMenuId] = useState(null);
+  const [selectedAnswersSub, setSelectedAnswersSub] = useState(null);
+  const [deletedAnswerNotice, setDeletedAnswerNotice] = useState(null);
+  const [hiddenHistoryMap, setHiddenHistoryMap] = useState(() => {
+    try {
+      const uidKey = user?.uid ? `taskgrade_hidden_history_${user.uid}` : '';
+      return uidKey ? JSON.parse(localStorage.getItem(uidKey) || '{}') : {};
+    } catch {
+      return {};
+    }
+  });
+
+  useEffect(() => {
+    if (!user?.uid) return;
+    try {
+      const raw = localStorage.getItem(`taskgrade_hidden_history_${user.uid}`);
+      setHiddenHistoryMap(raw ? JSON.parse(raw) : {});
+    } catch {
+      setHiddenHistoryMap({});
+    }
+  }, [user?.uid]);
+
+  useEffect(() => {
+    if (!openHistoryMenuId) return () => {};
+    const closeMenu = () => setOpenHistoryMenuId(null);
+    document.addEventListener('click', closeMenu);
+    return () => document.removeEventListener('click', closeMenu);
+  }, [openHistoryMenuId]);
+
+  const handleDeleteHistoryItem = (item) => {
+    if (!user?.uid || !item?.id) return;
+    const nextMap = {
+      ...hiddenHistoryMap,
+      [item.id]: {
+        deletedAt: Date.now(),
+        wasPublished: Boolean(item.isPublished)
+      }
+    };
+    setHiddenHistoryMap(nextMap);
+    try {
+      localStorage.setItem(`taskgrade_hidden_history_${user.uid}`, JSON.stringify(nextMap));
+    } catch {
+      // Ignore storage quota error
+    }
+    setOpenHistoryMenuId(null);
+  };
   const [showDropdown, setShowDropdown] = useState(false);
   const [shareActivityData, setShareActivityData] = useState(null);
 
@@ -197,6 +248,8 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
               navigate(`/admin/edit/${inviteParams.activityId}`);
             } else if (perms.evaluation) {
               navigate(`/admin/submissions/${inviteParams.activityId}`);
+            } else if (perms.preview) {
+              navigate(`/activity/${inviteParams.activityId}?preview=1`);
             } else {
               navigate('/admin');
             }
@@ -284,6 +337,7 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
           ? `Results Published: ${sub.score} / ${sub.totalMarks || 100} (${sub.percentage}%)`
           : 'In Evaluation / Submitted',
         isPublished,
+        isDeletedByAdmin: sub.deletedByAdmin === true && !isPublished,
         submission: sub
       };
     });
@@ -310,10 +364,16 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
 
   const filteredHistory = useMemo(() => {
     return historyData.filter((item) => {
+      const hiddenEntry = hiddenHistoryMap[item.id];
+      if (hiddenEntry) {
+        // Re-show if user deleted before admin published, and admin has now published the result
+        const reShowAfterPublish = item.type === 'user' && item.isPublished && !hiddenEntry.wasPublished;
+        if (!reShowAfterPublish) return false;
+      }
       if (historyFilter === 'all') return true;
       return item.type === historyFilter;
     });
-  }, [historyData, historyFilter]);
+  }, [historyData, historyFilter, hiddenHistoryMap]);
 
   return (
     <div className="dashboard-layout">
@@ -623,53 +683,147 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
               {/* History Content / Empty State */}
               {filteredHistory.length > 0 ? (
                 <div className="history-list">
-                  {filteredHistory.map((item) => (
-                    <div
-                      key={item.id}
-                      className="history-item-card cursor-pointer"
-                      onClick={() => {
-                        if (item.submission) {
+                  {filteredHistory.map((item) => {
+                    const handleHistoryItemClick = () => {
+                      if (item.submission) {
+                        if (item.isDeletedByAdmin) {
+                          setDeletedAnswerNotice(item);
+                        } else if (item.isPublished) {
                           setSelectedResultSub(item.submission);
-                        } else if (item.activity) {
-                          if (hasActivityPermission(item.activity, user?.uid, ACTIVITY_PERMISSIONS.EVALUATION)) {
-                            navigate(`/admin/submissions/${item.activity.activityId}`);
-                          } else if (isAuthorizedActivityAdmin(item.activity, user?.uid)) {
+                        } else {
+                          setSelectedAnswersSub(item.submission);
+                        }
+                      } else if (item.activity) {
+                        if (hasActivityPermission(item.activity, user?.uid, ACTIVITY_PERMISSIONS.EVALUATION)) {
+                          navigate(`/admin/submissions/${item.activity.activityId}`);
+                        } else if (isAuthorizedActivityAdmin(item.activity, user?.uid)) {
+                          if (
+                            hasActivityPermission(item.activity, user?.uid, ACTIVITY_PERMISSIONS.PREVIEW) &&
+                            !hasActivityPermission(item.activity, user?.uid, ACTIVITY_PERMISSIONS.EDIT) &&
+                            !hasActivityPermission(item.activity, user?.uid, ACTIVITY_PERMISSIONS.QUESTION_GENERATION) &&
+                            !hasActivityPermission(item.activity, user?.uid, ACTIVITY_PERMISSIONS.PARTICIPANT_FORM_GENERATION)
+                          ) {
+                            navigate(`/activity/${item.activity.activityId}?preview=1`);
+                          } else {
                             navigate(`/admin/edit/${item.activity.activityId}`);
                           }
                         }
-                      }}
-                    >
-                      <div className="history-item-main">
-                        <span className={`type-badge ${item.type}`}>
-                          {item.purpose || item.type.toUpperCase()}
-                        </span>
-                        <h4>{item.title}</h4>
-                      </div>
-                      <div className="history-item-meta">
-                        <span>{item.date}</span>
-                        <span className="history-role-tag">
-                          {item.type === 'admin'
-                            ? (isActivityOwner(item.activity, user?.uid) ? 'Created by you (Owner)' : 'Shared Admin')
-                            : 'Participated as User'}
-                        </span>
-                        <span className={`history-status ${item.isPublished ? 'status-published font-bold text-primary' : ''}`}>
-                          {item.status}
-                        </span>
-                        {item.isPublished && (
-                          <span className="text-primary font-bold text-xs ml-2">
-                            View Result &rarr;
+                      }
+                    };
+
+                    const isMenuOpen = openHistoryMenuId === item.id;
+
+                    return (
+                      <div
+                        key={item.id}
+                        className="history-item-card cursor-pointer"
+                        onClick={handleHistoryItemClick}
+                      >
+                        <div className="history-item-main">
+                          <span className={`type-badge ${item.type}`}>
+                            {item.purpose || item.type.toUpperCase()}
                           </span>
-                        )}
-                        {item.type === 'admin' && (
-                          <span className="text-primary font-bold text-xs ml-2">
-                            {hasActivityPermission(item.activity, user?.uid, ACTIVITY_PERMISSIONS.EVALUATION)
-                              ? 'View Submissions \u2192'
-                              : 'Open Activity \u2192'}
-                          </span>
-                        )}
+                          <h4>{item.title}</h4>
+                          {item.isDeletedByAdmin && (
+                            <span
+                              className="history-deleted-warning"
+                              title="Your answer was deleted by the admin"
+                              aria-label="Your answer was deleted by the admin"
+                            >
+                              ⚠️
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="history-item-meta history-minimal-meta">
+                          <span className="history-date-text">{item.date}</span>
+
+                          <div
+                            className="three-dots-menu-wrap"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              className="btn-three-dots"
+                              aria-label="History actions"
+                              title="Actions"
+                              onClick={() =>
+                                setOpenHistoryMenuId((prev) => (prev === item.id ? null : item.id))
+                              }
+                            >
+                              ⋮
+                            </button>
+
+                            {isMenuOpen && (
+                              <div className="three-dots-dropdown">
+                                {item.submission && !item.isDeletedByAdmin && (
+                                  <button
+                                    type="button"
+                                    className="three-dots-item"
+                                    onClick={() => {
+                                      setOpenHistoryMenuId(null);
+                                      setSelectedAnswersSub(item.submission);
+                                    }}
+                                  >
+                                    View Submitted Answers
+                                  </button>
+                                )}
+
+                                {item.isDeletedByAdmin && (
+                                  <button
+                                    type="button"
+                                    className="three-dots-item"
+                                    onClick={() => {
+                                      setOpenHistoryMenuId(null);
+                                      setDeletedAnswerNotice(item);
+                                    }}
+                                  >
+                                    ⚠️ View Status
+                                  </button>
+                                )}
+
+                                {item.submission && item.isPublished && (
+                                  <button
+                                    type="button"
+                                    className="three-dots-item"
+                                    onClick={() => {
+                                      setOpenHistoryMenuId(null);
+                                      setSelectedResultSub(item.submission);
+                                    }}
+                                  >
+                                    View Results
+                                  </button>
+                                )}
+
+                                {item.type === 'admin' && item.activity && (
+                                  <button
+                                    type="button"
+                                    className="three-dots-item"
+                                    onClick={() => {
+                                      setOpenHistoryMenuId(null);
+                                      handleHistoryItemClick();
+                                    }}
+                                  >
+                                    {hasActivityPermission(item.activity, user?.uid, ACTIVITY_PERMISSIONS.EVALUATION)
+                                      ? 'View Submissions'
+                                      : 'Open Activity'}
+                                  </button>
+                                )}
+
+                                <button
+                                  type="button"
+                                  className="three-dots-item danger"
+                                  onClick={() => handleDeleteHistoryItem(item)}
+                                >
+                                  Delete
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               ) : (
                 <div className="empty-state-card card-3d-layer-info">
@@ -819,17 +973,150 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
         </div>
       )}
 
+      {/* Deleted Answer Notice Modal */}
+      {deletedAnswerNotice && (
+        <div className="modal-backdrop" onClick={() => setDeletedAnswerNotice(null)}>
+          <div className="modal-card small-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header-bar flex-between">
+              <h3 className="modal-title-text m-0">⚠️ Answer Deleted</h3>
+              <button
+                type="button"
+                className="modal-close-btn"
+                onClick={() => setDeletedAnswerNotice(null)}
+                aria-label="Close"
+              >
+                ×
+              </button>
+            </div>
+            <div className="modal-body-content py-4">
+              <p className="text-sm text-dark m-0">
+                Your answer for <strong>{deletedAnswerNotice.title}</strong> was deleted by the admin.
+              </p>
+            </div>
+            <div className="modal-footer-bar flex-end pt-3 border-top">
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => setDeletedAnswerNotice(null)}
+              >
+                OK
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Student View Submitted Answers Modal */}
+      {selectedAnswersSub && (() => {
+        const normAns = normalizeActivityQuestions(selectedAnswersSub.activity);
+        let ansQuestions = normAns.allQuestions;
+        if (selectedAnswersSub.selectedSectionId && normAns.isSectionBased && Array.isArray(normAns.sections)) {
+          const sec = normAns.sections.find((s) => String(s.id) === String(selectedAnswersSub.selectedSectionId));
+          if (sec) {
+            const secQs = [];
+            (sec.parts || []).forEach((p) => (p.questions || []).forEach((q) => { if (q) secQs.push(q); }));
+            if (secQs.length > 0) ansQuestions = secQs;
+          }
+        }
+        return (
+          <div className="modal-backdrop" onClick={() => setSelectedAnswersSub(null)}>
+            <div
+              className="modal-card student-result-modal-card"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="modal-header-bar flex-between" style={{ padding: '18px 24px', borderBottom: '1px solid #e2e8f0' }}>
+                <div>
+                  <h3 className="modal-title-text m-0">Submitted Answers</h3>
+                  <p className="modal-subtext m-0">
+                    {selectedAnswersSub.activityTitle || selectedAnswersSub.activity?.title || 'Activity'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="modal-close-btn"
+                  onClick={() => setSelectedAnswersSub(null)}
+                  aria-label="Close"
+                >
+                  ×
+                </button>
+              </div>
+
+              <div className="modal-body-content" style={{ padding: '20px 24px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                {ansQuestions.length === 0 ? (
+                  <p className="text-sm text-muted">No questions found for this submission.</p>
+                ) : (
+                  ansQuestions.map((q, qIdx) => {
+                    const ansVal = selectedAnswersSub.answers?.[q.id] ?? selectedAnswersSub.answers?.[`${q.id}_files`];
+                    const files = getQuestionUploadedFiles(q.id, selectedAnswersSub.answers);
+                    const notes = getQuestionDescriptionText(q.id, selectedAnswersSub.answers);
+                    const formatOpt = (idx) => {
+                      const numIdx = Number(idx);
+                      const opt = q.options?.[numIdx];
+                      if (opt && typeof opt === 'object') return opt.text ?? opt.label ?? `Option ${numIdx + 1}`;
+                      return opt !== undefined && opt !== null && opt !== '' ? opt : `Option ${numIdx + 1}`;
+                    };
+                    const hasMcq = ansVal !== undefined && ansVal !== null && ansVal !== '' && (!Array.isArray(ansVal) || ansVal.length > 0);
+                    return (
+                      <div key={q.id || qIdx} className="student-q-review-card bg-slate-50 border">
+                        <div className="flex-between align-center mb-2">
+                          <div className="flex-align-center gap-2">
+                            <span className="font-bold text-sm text-slate-900">Q{qIdx + 1}.</span>
+                            <span className={`q-type-badge ${q.type}`}>{q.type.toUpperCase()}</span>
+                          </div>
+                        </div>
+                        <p className="text-xs text-slate-700 mb-2 font-medium">
+                          {q.questionText || q.paperFileName || 'Question'}
+                        </p>
+                        <div className="student-submitted-pill p-2.5 bg-white border rounded-lg text-xs">
+                          <span className="text-muted font-semibold block mb-1">Your Submitted Answer:</span>
+                          {q.type === 'mcq' ? (
+                            <strong>
+                              {hasMcq
+                                ? (Array.isArray(ansVal) ? ansVal.map(formatOpt).join(', ') : formatOpt(ansVal))
+                                : 'No answer selected'}
+                            </strong>
+                          ) : q.type === 'upload' ? (
+                            <div>
+                              {files.length > 0 ? (
+                                <div className="flex flex-col gap-1">
+                                  {files.map((f, fIdx) => (
+                                    <span key={f.id || fIdx} className="font-bold text-slate-800">
+                                      📁 {f.name || `Uploaded File ${fIdx + 1}`}
+                                    </span>
+                                  ))}
+                                </div>
+                              ) : (
+                                <span className="text-muted italic">No file attached.</span>
+                              )}
+                              {notes && <p className="mt-1 text-slate-700 whitespace-pre-wrap">{notes}</p>}
+                            </div>
+                          ) : (
+                            <p className="whitespace-pre-wrap m-0 text-slate-800">
+                              {ansVal || 'No response submitted.'}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Student View Published Result Modal (Phase 7) */}
       {selectedResultSub && (
         <div className="modal-backdrop" onClick={() => setSelectedResultSub(null)}>
           <div
-            className="modal-card extra-wide-modal p-0"
-            style={{ maxHeight: '92vh', overflowY: 'auto' }}
+            className="modal-card student-result-modal-card"
             onClick={(e) => e.stopPropagation()}
           >
             <StudentSubmissionResult
               submission={selectedResultSub}
               activity={selectedResultSub.activity}
+              isModal={true}
               onFinish={() => setSelectedResultSub(null)}
             />
           </div>

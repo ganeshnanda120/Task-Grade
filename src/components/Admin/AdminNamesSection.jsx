@@ -237,7 +237,9 @@ export default function AdminNamesSection({
                       <span className="badge-pending-invite">Pending Acceptance</span>
                     </div>
                     <span className="text-xs text-muted block mt-0.5">
-                      Expires {new Date(inv.expiresAt).toLocaleDateString()}
+                      {inv.expiresAt
+                        ? `Expires ${new Date(inv.expiresAt).toLocaleDateString()}`
+                        : 'Active per permission lifecycle'}
                     </span>
                   </div>
 

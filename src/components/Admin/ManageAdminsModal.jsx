@@ -373,7 +373,9 @@ export default function ManageAdminsModal({
                               ? `Accepted on ${new Date(inv.acceptedAt).toLocaleString()}`
                               : status === 'revoked' && inv.revokedAt
                               ? `Revoked on ${new Date(inv.revokedAt).toLocaleString()}`
-                              : `Expires on ${new Date(inv.expiresAt).toLocaleString()}`}
+                              : (inv.expiresAt
+                              ? `Expires on ${new Date(inv.expiresAt).toLocaleString()}`
+                              : 'Active per permission lifecycle')}
                           </span>
                         </div>
 

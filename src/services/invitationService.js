@@ -130,7 +130,8 @@ export const getPermissionsSignature = (permissions) => {
     norm.questionGeneration ? '1' : '0',
     norm.participantFormGeneration ? '1' : '0',
     norm.evaluation ? '1' : '0',
-    norm.edit ? '1' : '0'
+    norm.edit ? '1' : '0',
+    norm.preview ? '1' : '0'
   ].join('-');
 };
 
@@ -140,7 +141,8 @@ export const countEnabledPermissions = (permissions) => {
     (norm.questionGeneration ? 1 : 0) +
     (norm.participantFormGeneration ? 1 : 0) +
     (norm.evaluation ? 1 : 0) +
-    (norm.edit ? 1 : 0)
+    (norm.edit ? 1 : 0) +
+    (norm.preview ? 1 : 0)
   );
 };
 
@@ -372,7 +374,7 @@ export const createAdminInvitation = async ({
   invitedEmail = '',
   invitedName = '',
   permissions,
-  expiresInHours = 168 // 7 days default
+  expiresInHours = null
 }) => {
   if (!activityId) throw new Error('Activity ID is required.');
   if (!ownerUser?.uid) throw new Error('Authentication required to generate an admin invitation.');
@@ -599,9 +601,10 @@ export const createAdminInvitation = async ({
 
   const rawToken = generateSecureInvitationToken();
   const tokenHash = await hashInvitationToken(rawToken);
-  const ttlHours = Math.max(1, Math.min(720, Number(expiresInHours) || 168));
+  const hasExplicitExpiry = Number(expiresInHours) > 0;
+  const ttlHours = hasExplicitExpiry ? Math.max(1, Math.min(720, Number(expiresInHours))) : null;
   const createdMs = Date.now();
-  const expiresAtMs = createdMs + ttlHours * 60 * 60 * 1000;
+  const expiresAtMs = ttlHours ? createdMs + ttlHours * 60 * 60 * 1000 : null;
 
   const ownerDisplayName =
     currentActivity.ownerName ||
@@ -632,7 +635,7 @@ export const createAdminInvitation = async ({
     acceptedByUids: [],
     createdAt: new Date(createdMs).toISOString(),
     createdAtMs: createdMs,
-    expiresAt: new Date(expiresAtMs).toISOString(),
+    expiresAt: expiresAtMs ? new Date(expiresAtMs).toISOString() : null,
     expiresAtMs,
     acceptedAt: null,
     acceptedByUid: null,
@@ -1031,7 +1034,7 @@ export const validateAdminInvitation = async (activityId, rawToken, currentUser)
     };
   }
 
-  if (Number(inv.expiresAtMs || 0) <= Date.now()) {
+  if (Number(inv.expiresAtMs || 0) > 0 && Number(inv.expiresAtMs) <= Date.now()) {
     return {
       valid: false,
       code: 'expired',
@@ -1088,7 +1091,7 @@ export const acceptAdminInvitation = async (activityId, rawToken, currentUser, c
     if (inv.status !== 'pending') {
       throw new Error('This invitation is no longer active.');
     }
-    if (Number(inv.expiresAtMs || 0) <= Date.now()) {
+    if (Number(inv.expiresAtMs || 0) > 0 && Number(inv.expiresAtMs) <= Date.now()) {
       throw new Error('This invitation link has expired.');
     }
     if (inv.invitedEmailLower && currentEmailLower !== inv.invitedEmailLower) {
@@ -1511,5 +1514,6 @@ export const formatEnabledPermissionsList = (permissions) => {
   if (norm[ACTIVITY_PERMISSIONS.PARTICIPANT_FORM_GENERATION]) labels.push('Participant Form Generation');
   if (norm[ACTIVITY_PERMISSIONS.EVALUATION]) labels.push('Evaluation');
   if (norm[ACTIVITY_PERMISSIONS.EDIT]) labels.push('Edit');
+  if (norm[ACTIVITY_PERMISSIONS.PREVIEW]) labels.push('Preview');
   return labels;
 };

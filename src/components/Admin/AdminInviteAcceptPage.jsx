@@ -30,6 +30,8 @@ export default function AdminInviteAcceptPage({
             navigate(`/admin/edit/${activityId}`, { replace: true });
           } else if (perms.evaluation) {
             navigate(`/admin/submissions/${activityId}`, { replace: true });
+          } else if (perms.preview) {
+            navigate(`/activity/${activityId}?preview=1`, { replace: true });
           } else {
             navigate('/admin', { replace: true });
           }
@@ -74,6 +76,8 @@ export default function AdminInviteAcceptPage({
         navigate(`/admin/edit/${activityId}`, { replace: true });
       } else if (perms.evaluation) {
         navigate(`/admin/submissions/${activityId}`, { replace: true });
+      } else if (perms.preview) {
+        navigate(`/activity/${activityId}?preview=1`, { replace: true });
       } else {
         navigate('/admin', { replace: true });
       }

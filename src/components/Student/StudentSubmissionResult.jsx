@@ -8,7 +8,8 @@ import {
 export default function StudentSubmissionResult({
   submission,
   activity,
-  onFinish
+  onFinish,
+  isModal = false
 }) {
   const isPublished = submission?.isPublished === true || submission?.publicationStatus === 'published';
   const normalized = useMemo(() => normalizeActivityQuestions(activity), [activity]);
@@ -71,12 +72,32 @@ export default function StudentSubmissionResult({
   const questionGrades = submission?.questionGrades || {};
 
   return (
-    <div className="student-submission-result-viewport fade-in">
-      <div className="student-result-container max-w-3xl mx-auto py-6">
-        {/* Brand Header */}
-        <div className="access-brand-header text-center mb-6">
-          <h2 className="access-brand-title">Task Grade</h2>
+    <div className={`student-submission-result-viewport fade-in ${isModal ? 'in-modal' : ''}`}>
+      {isModal && (
+        <div className="result-modal-fixed-header">
+          <h2 className="access-brand-title m-0">Task Grade</h2>
+          {onFinish && (
+            <button
+              type="button"
+              className="modal-close-btn result-modal-close-x"
+              onClick={onFinish}
+              aria-label="Close"
+              title="Close"
+            >
+              ×
+            </button>
+          )}
         </div>
+      )}
+
+      <div className={isModal ? 'result-modal-scroll-body' : ''}>
+        <div className="student-result-container max-w-3xl mx-auto py-6">
+          {/* Brand Header (standalone page only) */}
+          {!isModal && (
+            <div className="access-brand-header text-center mb-4">
+              <h2 className="access-brand-title">Task Grade</h2>
+            </div>
+          )}
 
         {/* Main Result Card */}
         <div className="student-result-card bg-white p-6 sm:p-8 rounded-2xl shadow-lg border border-slate-100">
@@ -212,12 +233,29 @@ export default function StudentSubmissionResult({
 
                 <div className="question-review-stack flex flex-col gap-4">
                   {displayQuestions.map((q, qIdx) => {
-                    const studentAnswer = submission.answers?.[q.id] || submission.answers?.[`${q.id}_files`];
+                    const studentAnswer = submission.answers?.[q.id] ?? submission.answers?.[`${q.id}_files`];
                     const studentFiles = getQuestionUploadedFiles(q.id, submission.answers);
                     const studentNotes = getQuestionDescriptionText(q.id, submission.answers);
                     const qGrade = questionGrades[q.id] || {};
                     const marksAwarded = qGrade.marksAwarded !== undefined ? qGrade.marksAwarded : '—';
                     const feedback = qGrade.feedback || '';
+
+                    const formatOpt = (idx) => {
+                      const numIdx = Number(idx);
+                      const opt = q.options?.[numIdx];
+                      if (opt && typeof opt === 'object') {
+                        return opt.text ?? opt.label ?? `Option ${numIdx + 1}`;
+                      }
+                      return opt !== undefined && opt !== null && opt !== '' ? opt : `Option ${numIdx + 1}`;
+                    };
+                    const hasMcqSelection =
+                      studentAnswer !== undefined &&
+                      studentAnswer !== null &&
+                      studentAnswer !== '' &&
+                      (!Array.isArray(studentAnswer) || studentAnswer.length > 0);
+                    const selectedDisplayText = hasMcqSelection
+                      ? (Array.isArray(studentAnswer) ? studentAnswer.map(formatOpt).join(', ') : formatOpt(studentAnswer))
+                      : 'No answer selected';
 
                     return (
                       <div key={q.id || qIdx} className="student-q-review-card p-4 bg-slate-50 border rounded-xl">
@@ -243,7 +281,7 @@ export default function StudentSubmissionResult({
                           <span className="text-muted font-semibold block mb-1">Your Submitted Response:</span>
                           {q.type === 'mcq' ? (
                             <div>
-                              <span>Selected: <strong>{studentAnswer !== undefined && studentAnswer !== '' ? (q.options?.[studentAnswer] || studentAnswer) : 'No answer selected'}</strong></span>
+                              <span>Selected: <strong>{selectedDisplayText}</strong></span>
                             </div>
                           ) : q.type === 'upload' ? (
                             <div>
@@ -314,8 +352,9 @@ export default function StudentSubmissionResult({
           </div>
         </div>
 
-        <div className="result-footer text-center mt-6 text-xs text-muted">
-          <p>© {new Date().getFullYear()} Task Grade Assessment Platform. Protected by Task Grade Evaluation System.</p>
+          <div className="result-footer text-center mt-6 text-xs text-muted">
+            <p>© {new Date().getFullYear()} Task Grade Assessment Platform. Protected by Task Grade Evaluation System.</p>
+          </div>
         </div>
       </div>
     </div>

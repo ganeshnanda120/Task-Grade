@@ -241,12 +241,32 @@ export default function SubmissionChecker({ submission, activity: initialActivit
     }
   };
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return () => {};
+    if (!window.history.state?.checkerOpen) {
+      window.history.pushState({ ...(window.history.state || {}), checkerOpen: true }, '');
+    }
+    const handlePopState = () => {
+      onClose();
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+    };
+  }, [onClose]);
+
   // Close with dirty check confirmation
   const handleRequestClose = () => {
     if (isDirty) {
       if (window.confirm("You have unsaved evaluation changes. Are you sure you want to close without saving?")) {
-        onClose();
+        if (window.history.state?.checkerOpen) {
+          window.history.back();
+        } else {
+          onClose();
+        }
       }
+    } else if (window.history.state?.checkerOpen) {
+      window.history.back();
     } else {
       onClose();
     }
@@ -273,8 +293,19 @@ export default function SubmissionChecker({ submission, activity: initialActivit
   const participantDetails = submission.participantData || submission.participantDetails || {
     Name: submission.participantName || 'Student'
   };
+
+  const filteredParticipantEntries = useMemo(() => {
+    const entries = Object.entries(participantDetails || {});
+    const formFields = Array.isArray(activity?.participantForm) ? activity.participantForm : [];
+    const allowedLabels = new Set(formFields.map((f) => String(f?.label || '').trim()).filter(Boolean));
+    if (allowedLabels.size === 0) {
+      return entries.filter(([key]) => String(key).trim().toLowerCase() !== 'email address');
+    }
+    return entries.filter(([key]) => allowedLabels.has(String(key).trim()));
+  }, [participantDetails, activity?.participantForm]);
+
   const isPublished = submission.isPublished === true;
-  const isAutoGradeEnabled = activity?.autoGradeMCQ !== false;
+  const isAutoGradeEnabled = activity?.autoGradeMCQ === true;
 
   if (!canEvaluate) {
     return (
@@ -294,12 +325,12 @@ export default function SubmissionChecker({ submission, activity: initialActivit
 
   return (
     <div className="modal-backdrop" onClick={handleRequestClose}>
-      <div className="modal-card extra-wide-modal submission-checker-modal fade-in" onClick={(e) => e.stopPropagation()}>
+      <div className="modal-card extra-wide-modal submission-checker-modal fullscreen-modal-card fade-in" onClick={(e) => e.stopPropagation()}>
         
         {/* Sticky Header */}
         <div className="modal-header-bar flex-between checker-top-bar">
           <div className="checker-header-left">
-            <div className="flex-align-center gap-2 mb-1">
+            <div className="checker-badges-row flex-align-center gap-2 mb-1">
               <span className="badge badge-primary">{activity?.purpose || 'Exam'} Evaluation</span>
               <span className={`checking-status-badge ${isPublished ? 'checked' : (evaluationResult.isComplete ? 'partially' : 'pending')}`}>
                 {isPublished ? '● Results Published' : (evaluationResult.isComplete ? '✓ Evaluation Complete' : '⏳ Checking in Progress')}
@@ -365,7 +396,7 @@ export default function SubmissionChecker({ submission, activity: initialActivit
                 <span className="text-xs text-muted">Submission ID: <code>{submission.submissionId}</code></span>
               </div>
               <div className="participant-meta-grid">
-                {Object.entries(participantDetails).map(([key, val]) => (
+                {filteredParticipantEntries.map(([key, val]) => (
                   <div key={key} className="meta-pair">
                     <span className="meta-label">{key}:</span>
                     <strong className="meta-value">{String(val || 'N/A')}</strong>
@@ -452,7 +483,7 @@ export default function SubmissionChecker({ submission, activity: initialActivit
                       <div className="questions-card-stack">
                         {part.questions.map((q) => {
                           const globalIdx = checkerQuestions.findIndex((item) => item.id === q.id);
-                          const studentAnswer = submission.answers?.[q.id] || submission.answers?.[`${q.id}_files`];
+                          const studentAnswer = submission.answers?.[q.id] ?? submission.answers?.[`${q.id}_files`];
                           const studentFiles = getQuestionUploadedFiles(q.id, submission.answers);
                           const studentNotes = getQuestionDescriptionText(q.id, submission.answers);
                           const hasUploadedFiles = studentFiles.length > 0;
@@ -543,26 +574,59 @@ export default function SubmissionChecker({ submission, activity: initialActivit
 
                                 <div className="submitted-content-frame">
                                   {/* 1. MCQ Display */}
-                                  {q.type === 'mcq' && (
-                                    <div className="mcq-review-display">
-                                      <div className="selected-choice-line">
-                                        <span className="choice-lbl">Selected Choice:</span>{' '}
-                                        <strong className="choice-val">
-                                          {studentAnswer !== undefined && studentAnswer !== '' && studentAnswer !== null
-                                            ? (q.options?.[studentAnswer] || `Option ${Number(studentAnswer) + 1}: ${studentAnswer}`)
-                                            : <span className="text-danger italic">Unanswered</span>}
-                                        </strong>
-                                      </div>
+                                  {q.type === 'mcq' && (() => {
+                                    const formatMcqOption = (idx) => {
+                                      const numIdx = Number(idx);
+                                      const opt = q.options?.[numIdx];
+                                      if (opt && typeof opt === 'object') {
+                                        return opt.text ?? opt.label ?? `Option ${numIdx + 1}`;
+                                      }
+                                      return opt !== undefined && opt !== null && opt !== ''
+                                        ? opt
+                                        : `Option ${numIdx + 1}`;
+                                    };
+                                    const hasMcqAns =
+                                      studentAnswer !== undefined &&
+                                      studentAnswer !== null &&
+                                      studentAnswer !== '' &&
+                                      (!Array.isArray(studentAnswer) || studentAnswer.length > 0);
+                                    const selectedText = hasMcqAns
+                                      ? (Array.isArray(studentAnswer)
+                                          ? studentAnswer.map(formatMcqOption).join(', ')
+                                          : formatMcqOption(studentAnswer))
+                                      : null;
+                                    const validCorrectIndices =
+                                      Array.isArray(q.correctIndices) && q.correctIndices.length > 0
+                                        ? q.correctIndices
+                                        : (q.correctOptionIndex !== undefined && q.correctOptionIndex !== null
+                                            ? [q.correctOptionIndex]
+                                            : []);
+                                    const correctKeyText =
+                                      validCorrectIndices.length > 0
+                                        ? validCorrectIndices.map(formatMcqOption).join(', ')
+                                        : 'Not specified';
 
-                                      {/* Correct Answer Display (Visible to Evaluator) */}
-                                      <div className="correct-choice-reference mt-2 p-2 bg-emerald-50 border border-emerald-200 rounded text-xs text-emerald-800">
-                                        <strong>Correct Key:</strong>{' '}
-                                        {Array.isArray(q.correctIndices)
-                                          ? q.correctIndices.map((ci) => q.options?.[ci] || `Option ${ci + 1}`).join(', ')
-                                          : (q.options?.[q.correctOptionIndex] || 'Option 1')}
+                                    return (
+                                      <div className="mcq-review-display">
+                                        <div className="selected-choice-line">
+                                          <span className="choice-lbl">Selected Choice:</span>{' '}
+                                          <strong className="choice-val">
+                                            {selectedText !== null
+                                              ? selectedText
+                                              : <span className="text-danger italic">Unanswered</span>}
+                                          </strong>
+                                        </div>
+
+                                        {/* Correct Answer Display (Only when Auto-Grading MCQ is ON) */}
+                                        {isAutoGradeEnabled && (
+                                          <div className="correct-choice-reference mt-2 p-2 bg-emerald-50 border border-emerald-200 rounded text-xs text-emerald-800">
+                                            <strong>Correct Key:</strong>{' '}
+                                            {correctKeyText}
+                                          </div>
+                                        )}
                                       </div>
-                                    </div>
-                                  )}
+                                    );
+                                  })()}
 
                                   {/* 2. Upload Type Display */}
                                   {q.type === 'upload' && (
