@@ -122,22 +122,24 @@ const buildSampleActivity = () => ({
   }
 });
 
-test('Exact 4 independent permissions are defined and all 16 combinations normalize strictly', () => {
-  assert.equal(ACTIVITY_PERMISSION_LIST.length, 4);
+test('Exact 5 independent permissions are defined and all 32 combinations normalize strictly', () => {
+  assert.equal(ACTIVITY_PERMISSION_LIST.length, 5);
   const keys = ACTIVITY_PERMISSION_LIST.map((p) => p.key);
   assert.deepEqual(keys, [
     ACTIVITY_PERMISSIONS.QUESTION_GENERATION,
     ACTIVITY_PERMISSIONS.PARTICIPANT_FORM_GENERATION,
     ACTIVITY_PERMISSIONS.EVALUATION,
-    ACTIVITY_PERMISSIONS.EDIT
+    ACTIVITY_PERMISSIONS.EDIT,
+    ACTIVITY_PERMISSIONS.PREVIEW
   ]);
 
-  for (let mask = 0; mask < 16; mask++) {
+  for (let mask = 0; mask < 32; mask++) {
     const combo = {
       questionGeneration: Boolean(mask & 1),
       participantFormGeneration: Boolean(mask & 2),
       evaluation: Boolean(mask & 4),
       edit: Boolean(mask & 8),
+      preview: Boolean(mask & 16),
       role: 'super_admin', // extra unrecognized property should be ignored
       arbitraryKey: true
     };
@@ -146,12 +148,14 @@ test('Exact 4 independent permissions are defined and all 16 combinations normal
       'questionGeneration',
       'participantFormGeneration',
       'evaluation',
-      'edit'
+      'edit',
+      'preview'
     ]);
     assert.equal(normalized.questionGeneration, Boolean(mask & 1));
     assert.equal(normalized.participantFormGeneration, Boolean(mask & 2));
     assert.equal(normalized.evaluation, Boolean(mask & 4));
     assert.equal(normalized.edit, Boolean(mask & 8));
+    assert.equal(normalized.preview, Boolean(mask & 16));
     assert.equal(hasAnyPermissionEnabled(normalized), mask !== 0);
   }
 });

@@ -14,7 +14,6 @@ import {
   ACTIVITY_PERMISSIONS,
   getActivityPermissionsForUser,
   hasActivityPermission,
-  isActivityOwner,
   isAuthorizedActivityAdmin
 } from '../services/activityPermissionService';
 import { getStudentHistorySubmissions } from '../services/evaluationService';
@@ -35,32 +34,30 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
 
   const [historyFilter, setHistoryFilter] = useState('all'); // 'all', 'user', 'admin'
   const [openHistoryMenuId, setOpenHistoryMenuId] = useState(null);
+  const [openHistoryMenuUp, setOpenHistoryMenuUp] = useState(false);
   const [selectedAnswersSub, setSelectedAnswersSub] = useState(null);
   const [deletedAnswerNotice, setDeletedAnswerNotice] = useState(null);
-  const [hiddenHistoryMap, setHiddenHistoryMap] = useState(() => {
+  const [hiddenHistoryVersion, setHiddenHistoryVersion] = useState(0);
+
+  const hiddenHistoryMap = useMemo(() => {
+    void hiddenHistoryVersion;
+    if (!user?.uid) return {};
     try {
-      const uidKey = user?.uid ? `taskgrade_hidden_history_${user.uid}` : '';
-      return uidKey ? JSON.parse(localStorage.getItem(uidKey) || '{}') : {};
+      const raw = localStorage.getItem(`taskgrade_hidden_history_${user.uid}`);
+      return raw ? JSON.parse(raw) : {};
     } catch {
       return {};
     }
-  });
-
-  useEffect(() => {
-    if (!user?.uid) return;
-    try {
-      const raw = localStorage.getItem(`taskgrade_hidden_history_${user.uid}`);
-      setHiddenHistoryMap(raw ? JSON.parse(raw) : {});
-    } catch {
-      setHiddenHistoryMap({});
-    }
-  }, [user?.uid]);
+  }, [user?.uid, hiddenHistoryVersion]);
 
   useEffect(() => {
     if (!openHistoryMenuId) return () => {};
-    const closeMenu = () => setOpenHistoryMenuId(null);
-    document.addEventListener('click', closeMenu);
-    return () => document.removeEventListener('click', closeMenu);
+    const closeMenu = (e) => {
+      if (e.target?.closest?.('.three-dots-menu-wrap')) return;
+      setOpenHistoryMenuId(null);
+    };
+    document.addEventListener('click', closeMenu, true);
+    return () => document.removeEventListener('click', closeMenu, true);
   }, [openHistoryMenuId]);
 
   const handleDeleteHistoryItem = (item) => {
@@ -72,12 +69,12 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
         wasPublished: Boolean(item.isPublished)
       }
     };
-    setHiddenHistoryMap(nextMap);
     try {
       localStorage.setItem(`taskgrade_hidden_history_${user.uid}`, JSON.stringify(nextMap));
     } catch {
       // Ignore storage quota error
     }
+    setHiddenHistoryVersion((v) => v + 1);
     setOpenHistoryMenuId(null);
   };
   const [showDropdown, setShowDropdown] = useState(false);
@@ -747,15 +744,21 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
                               className="btn-three-dots"
                               aria-label="History actions"
                               title="Actions"
-                              onClick={() =>
-                                setOpenHistoryMenuId((prev) => (prev === item.id ? null : item.id))
-                              }
+                              onClick={(e) => {
+                                if (openHistoryMenuId === item.id) {
+                                  setOpenHistoryMenuId(null);
+                                } else {
+                                  const rect = e.currentTarget.getBoundingClientRect();
+                                  setOpenHistoryMenuUp(window.innerHeight - rect.bottom < 220);
+                                  setOpenHistoryMenuId(item.id);
+                                }
+                              }}
                             >
                               ⋮
                             </button>
 
                             {isMenuOpen && (
-                              <div className="three-dots-dropdown">
+                              <div className={`three-dots-dropdown ${openHistoryMenuUp ? 'open-up' : ''}`}>
                                 {item.submission && !item.isDeletedByAdmin && (
                                   <button
                                     type="button"

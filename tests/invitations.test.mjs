@@ -13,14 +13,15 @@ import {
   hashInvitationToken
 } from '../src/services/invitationService.js';
 
-test('Permission headings contain the exact 4 independent permission labels', () => {
+test('Permission headings contain the exact 5 independent permission labels', () => {
   assert.deepEqual(
     ACTIVITY_PERMISSION_LIST.map((p) => p.label),
     [
       'Question Generation',
       'Participant Form Generation',
       'Evaluation',
-      'Edit'
+      'Edit',
+      'Preview'
     ]
   );
   assert.deepEqual(
@@ -29,7 +30,8 @@ test('Permission headings contain the exact 4 independent permission labels', ()
       ACTIVITY_PERMISSIONS.QUESTION_GENERATION,
       ACTIVITY_PERMISSIONS.PARTICIPANT_FORM_GENERATION,
       ACTIVITY_PERMISSIONS.EVALUATION,
-      ACTIVITY_PERMISSIONS.EDIT
+      ACTIVITY_PERMISSIONS.EDIT,
+      ACTIVITY_PERMISSIONS.PREVIEW
     ]
   );
 });

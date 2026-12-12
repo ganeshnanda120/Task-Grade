@@ -40,17 +40,22 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
   const [trashSearchQuery, setTrashSearchQuery] = useState('');
   const [actionBusyId, setActionBusyId] = useState('');
   const [actionNotice, setActionNotice] = useState(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
     if (!openSubMenuId) return () => {};
-    const closeMenu = () => setOpenSubMenuId(null);
-    document.addEventListener('click', closeMenu);
-    return () => document.removeEventListener('click', closeMenu);
+    const closeMenu = (e) => {
+      if (e.target?.closest?.('.three-dots-menu-wrap')) return;
+      setOpenSubMenuId(null);
+    };
+    document.addEventListener('click', closeMenu, true);
+    return () => document.removeEventListener('click', closeMenu, true);
   }, [openSubMenuId]);
 
   const loadSubmissionsData = useCallback(async () => {
     if (!user?.uid) return;
     setLoading(true);
+    setNowMs(Date.now());
     setAccessDeniedMessage('');
     try {
       const [subList, actList] = await Promise.all([
@@ -121,14 +126,13 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
   }, [submissions, filterActivityId]);
 
   const trashedSubmissions = useMemo(() => {
-    const nowMs = Date.now();
     const base = (!filterActivityId || filterActivityId === 'all')
       ? submissions
       : submissions.filter((s) => s.activityId === filterActivityId);
     return base.filter(
       (s) => s.deletedByAdmin === true && (!s.deleteExpiresAtMs || Number(s.deleteExpiresAtMs) > nowMs)
     );
-  }, [submissions, filterActivityId]);
+  }, [submissions, filterActivityId, nowMs]);
 
   const filteredTrashedSubmissions = useMemo(() => {
     const q = trashSearchQuery.trim().toLowerCase();
@@ -368,7 +372,10 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
           <button
             type="button"
             className="btn-icon-square trash-trigger-btn"
-            onClick={() => setShowTrashModal(true)}
+            onClick={() => {
+              setNowMs(Date.now());
+              setShowTrashModal(true);
+            }}
             title="Trash (30-day deleted submissions)"
             aria-label="Open Trash"
           >
@@ -651,7 +658,7 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
                           setOpenSubMenuId(null);
                         } else {
                           const rect = e.currentTarget.getBoundingClientRect();
-                          setOpenSubMenuUp(window.innerHeight - rect.bottom < 220);
+                          setOpenSubMenuUp(window.innerHeight - rect.bottom < 250);
                           setOpenSubMenuId(sub.submissionId);
                         }
                       }}
@@ -774,7 +781,7 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
                     const actForSub = currentActivity || activitiesMap[sub.activityId] || sub.activity;
                     const identity = resolveSubmissionIdentity(sub, actForSub);
                     const daysLeft = sub.deleteExpiresAtMs
-                      ? Math.max(1, Math.ceil((Number(sub.deleteExpiresAtMs) - Date.now()) / (24 * 60 * 60 * 1000)))
+                      ? Math.max(1, Math.ceil((Number(sub.deleteExpiresAtMs) - nowMs) / (24 * 60 * 60 * 1000)))
                       : 30;
                     return (
                       <div key={sub.submissionId} className="history-item-card" style={{ gap: '12px', flexWrap: 'wrap' }}>

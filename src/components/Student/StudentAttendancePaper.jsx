@@ -217,7 +217,7 @@ export default function StudentAttendancePaper({
     if (onExpire) {
       onExpire();
     }
-  }, [answers, onSubmit, onExpire]);
+  }, [answers, onSubmit, onExpire, isAdminPreview]);
 
   const activityEndTimeMs = useMemo(() => {
     if (!activity) return null;

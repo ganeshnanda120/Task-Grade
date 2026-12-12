@@ -29,7 +29,7 @@ export default function StudentActivityScreen({
   const isAuthorizedAdminPreview = useMemo(() => {
     if (!isPreviewQuery || !activity || !user?.uid) return false;
     return isActivityOwner(activity, user.uid) || hasActivityPermission(activity, user.uid, 'preview');
-  }, [isPreviewQuery, activity, user?.uid]);
+  }, [isPreviewQuery, activity, user]);
 
   // Password verification state (strictly required each time participant joins or restarts)
   const [verifiedActivityId, setVerifiedActivityId] = useState(null);
@@ -254,7 +254,7 @@ export default function StudentActivityScreen({
     return () => {
       isMounted = false;
     };
-  }, [activityId, user]);
+  }, [activityId, user, isPreviewQuery]);
 
   // Log password protection check
   useEffect(() => {

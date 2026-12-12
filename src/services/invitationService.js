@@ -504,7 +504,7 @@ export const createAdminInvitation = async ({
   if (currentActivity.invitationsByHash && typeof currentActivity.invitationsByHash === 'object') {
     Object.values(currentActivity.invitationsByHash).forEach(collectCandidate);
   }
-  getLocalInvitationsForActivity(activityId).forEach(collectCandidate);
+  getLocalActivityInvitations(activityId).forEach(collectCandidate);
 
   try {
     const existingSnap = await getDocs(

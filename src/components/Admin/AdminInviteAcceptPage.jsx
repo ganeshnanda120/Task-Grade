@@ -55,7 +55,7 @@ export default function AdminInviteAcceptPage({
     return () => {
       mounted = false;
     };
-  }, [activityId, token, user, requestKey]);
+  }, [activityId, token, user, requestKey, navigate]);
 
   const validating = validationState.key !== requestKey;
   const validationResult = validationState.result;

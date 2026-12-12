@@ -290,9 +290,11 @@ export default function SubmissionChecker({ submission, activity: initialActivit
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [activeQuestionIdx, normalized.allQuestions, scrollToQuestion]);
 
-  const participantDetails = submission.participantData || submission.participantDetails || {
-    Name: submission.participantName || 'Student'
-  };
+  const participantDetails = useMemo(() => {
+    return submission.participantData || submission.participantDetails || {
+      Name: submission.participantName || 'Student'
+    };
+  }, [submission]);
 
   const filteredParticipantEntries = useMemo(() => {
     const entries = Object.entries(participantDetails || {});
@@ -302,7 +304,7 @@ export default function SubmissionChecker({ submission, activity: initialActivit
       return entries.filter(([key]) => String(key).trim().toLowerCase() !== 'email address');
     }
     return entries.filter(([key]) => allowedLabels.has(String(key).trim()));
-  }, [participantDetails, activity?.participantForm]);
+  }, [participantDetails, activity]);
 
   const isPublished = submission.isPublished === true;
   const isAutoGradeEnabled = activity?.autoGradeMCQ === true;

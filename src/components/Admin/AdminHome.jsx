@@ -52,9 +52,12 @@ export default function AdminHome({
 
   useEffect(() => {
     if (!openCompletedMenuId) return () => {};
-    const handleOutsideClick = () => setOpenCompletedMenuId(null);
-    document.addEventListener('click', handleOutsideClick);
-    return () => document.removeEventListener('click', handleOutsideClick);
+    const handleOutsideClick = (e) => {
+      if (e.target?.closest?.('.three-dots-menu-wrap')) return;
+      setOpenCompletedMenuId(null);
+    };
+    document.addEventListener('click', handleOutsideClick, true);
+    return () => document.removeEventListener('click', handleOutsideClick, true);
   }, [openCompletedMenuId]);
 
   // Load direct-routed activity if not yet in activities list
