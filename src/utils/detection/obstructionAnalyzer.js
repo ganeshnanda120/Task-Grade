@@ -1,7 +1,9 @@
 export const OBSTRUCTION_STATES = {
   CLEAR: 'CLEAR',
   COVERED: 'COVERED',
+  PARTIALLY_COVERED: 'PARTIALLY_COVERED',
   POOR_LIGHTING: 'POOR_LIGHTING',
+  BLURRY: 'BLURRY',
   UNCERTAIN: 'UNCERTAIN'
 };
 
@@ -10,7 +12,9 @@ export const DEFAULT_OBSTRUCTION_CONFIG = {
   maxCoveredEdgeEnergy: 2.2,
   poorLightingMaxMean: 28,
   uncertainMaxVariance: 28,
-  uncertainMaxEdgeEnergy: 3.2
+  uncertainMaxEdgeEnergy: 3.2,
+  minSharpnessEdgeEnergy: 3.0,
+  partialFlatTileRatio: 0.72
 };
 
 /**
@@ -70,6 +74,46 @@ export const analyzeFrameObstruction = (
   const brightnessVariance = varSum / totalPixels;
   const edgeEnergy = edgeCount > 0 ? edgeSum / edgeCount : 0;
 
+  // Check 4x4 spatial tiles for partial obstruction (flat covered region + textured region)
+  const gridCols = 4;
+  const gridRows = 4;
+  const tileW = Math.max(1, Math.floor(width / gridCols));
+  const tileH = Math.max(1, Math.floor(height / gridRows));
+  let flatTiles = 0;
+  let totalTiles = 0;
+
+  for (let gy = 0; gy < gridRows; gy += 1) {
+    for (let gx = 0; gx < gridCols; gx += 1) {
+      const startX = gx * tileW;
+      const startY = gy * tileH;
+      let tSum = 0;
+      let tCount = 0;
+      for (let y = startY; y < Math.min(height, startY + tileH); y += 1) {
+        const ro = y * width;
+        for (let x = startX; x < Math.min(width, startX + tileW); x += 1) {
+          tSum += luma[ro + x];
+          tCount += 1;
+        }
+      }
+      if (tCount === 0) continue;
+      const tMean = tSum / tCount;
+      let tVar = 0;
+      for (let y = startY; y < Math.min(height, startY + tileH); y += 1) {
+        const ro = y * width;
+        for (let x = startX; x < Math.min(width, startX + tileW); x += 1) {
+          const d = luma[ro + x] - tMean;
+          tVar += d * d;
+        }
+      }
+      if (tVar / tCount < config.maxCoveredVariance) {
+        flatTiles += 1;
+      }
+      totalTiles += 1;
+    }
+  }
+
+  const flatTileRatio = totalTiles > 0 ? flatTiles / totalTiles : 0;
+
   let state = OBSTRUCTION_STATES.CLEAR;
   if (
     brightnessVariance < config.maxCoveredVariance &&
@@ -80,6 +124,8 @@ export const analyzeFrameObstruction = (
   } else if (meanBrightness < config.poorLightingMaxMean) {
     // Dim/dark room that still retains scene edges/texture
     state = OBSTRUCTION_STATES.POOR_LIGHTING;
+  } else if (flatTileRatio >= (config.partialFlatTileRatio ?? 0.75)) {
+    state = OBSTRUCTION_STATES.PARTIALLY_COVERED;
   } else if (
     brightnessVariance < config.uncertainMaxVariance &&
     edgeEnergy < config.uncertainMaxEdgeEnergy
@@ -87,8 +133,14 @@ export const analyzeFrameObstruction = (
     state = OBSTRUCTION_STATES.UNCERTAIN;
   }
 
+  const isBlurry =
+    state === OBSTRUCTION_STATES.CLEAR &&
+    edgeEnergy < (config.minSharpnessEdgeEnergy ?? 3.0);
+
   return {
     state,
+    isBlurry,
+    flatTileRatio: Number(flatTileRatio.toFixed(2)),
     meanBrightness: Number(meanBrightness.toFixed(1)),
     brightnessVariance: Number(brightnessVariance.toFixed(1)),
     edgeEnergy: Number(edgeEnergy.toFixed(2))

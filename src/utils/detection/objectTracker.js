@@ -1,4 +1,9 @@
-import { DEVICE_DISPLAY_LABELS, SUPPORTED_DEVICE_CLASSES } from './modelRegistry.js';
+import {
+  DEVICE_DISPLAY_LABELS,
+  SUPPORTED_DEVICE_CLASSES,
+  isCheatingDeviceClass,
+  normalizeObjectClass
+} from './modelRegistry.js';
 import {
   computeBoxOverlapMetrics,
   deduplicateDetections,
@@ -46,11 +51,36 @@ const formatShortBox = (box) =>
       }
     : null;
 
+const CUSTOM_PHONE_LABELS = new Set([
+  'cell phone',
+  'phone',
+  'mobile_phone',
+  'mobile phone',
+  'smartphone',
+  'phone_front',
+  'phone_back',
+  'phone_side'
+]);
+
+const getRawClassInfo = (det) => {
+  const catObj = Array.isArray(det?.categories) && det.categories.length > 0 ? det.categories[0] : null;
+  const rawClass = String(det?.rawClass || catObj?.categoryName || 'unknown');
+  const rawClassIndex = typeof catObj?.index === 'number' ? catObj.index : null;
+  let normalizedClass = normalizeObjectClass(catObj?.categoryName || rawClass);
+  // Only map explicit custom-phone-detector labels; never map COCO 'remote' or 'book'.
+  if (det?.detectorSource === 'custom_phone' && CUSTOM_PHONE_LABELS.has(normalizedClass)) {
+    normalizedClass = 'cell phone';
+  }
+  const rawConfidence = Number(getDetectionConfidence(det).toFixed(2));
+  return { rawClass, rawClassIndex, normalizedClass, rawConfidence };
+};
+
 /**
  * Multi-frame IoU + center-distance object tracker with entry/continuation hysteresis.
  *
  * - Entry requires >= minEntryConfidence (0.50 for phones, 0.60 for tv/remote/laptop)
  *   so weak noise (e.g. 0.43) never starts a track.
+ * - Strictly preserves the model's actual class (e.g. 'remote' never becomes 'cell phone').
  * - Once tracked, moderate confidence fluctuations (>= 0.36) and brief missed frames
  *   (up to 4 frames / 1200ms) keep the track alive while the device remains visible.
  */
@@ -61,14 +91,57 @@ export const updateObjectTracks = ({
   nowMs = Date.now(),
   config = DEFAULT_TRACKER_CONFIG
 }) => {
-  const candidates = deduplicateDetections(
-    (rawObjects || []).filter((det) => {
-      const cat = getDetectionCategory(det);
-      const score = getDetectionConfidence(det);
-      return isSupportedDeviceCategory(cat) && score >= (config.minKeepConfidence ?? 0.36);
-    }),
-    { iouThreshold: 0.45, containmentThreshold: 0.60, centerDistThreshold: 0.35 }
-  );
+  const minKeepConf = config.minKeepConfidence ?? 0.36;
+  const rejectedObjects = [];
+  const keepPool = [];
+
+  for (const det of rawObjects || []) {
+    const info = getRawClassInfo(det);
+    if (info.normalizedClass === 'person') {
+      continue;
+    }
+    if (!isSupportedDeviceCategory(info.normalizedClass)) {
+      rejectedObjects.push({ ...info, reason: 'unsupported_class' });
+      continue;
+    }
+    if (info.rawConfidence < minKeepConf) {
+      rejectedObjects.push({
+        ...info,
+        reason: `low_confidence(${info.rawConfidence}<${minKeepConf})`
+      });
+      continue;
+    }
+    keepPool.push(
+      info.normalizedClass !== normalizeObjectClass(info.rawClass)
+        ? {
+            ...det,
+            rawClass: info.rawClass,
+            categories: [
+              {
+                ...(det.categories?.[0] || {}),
+                categoryName: info.normalizedClass
+              }
+            ]
+          }
+        : det
+    );
+  }
+
+  const candidates = deduplicateDetections(keepPool, {
+    iouThreshold: 0.45,
+    containmentThreshold: 0.60,
+    centerDistThreshold: 0.35
+  });
+
+  if (candidates.length < keepPool.length) {
+    rejectedObjects.push({
+      rawClass: null,
+      rawClassIndex: null,
+      normalizedClass: null,
+      rawConfidence: null,
+      reason: `dedup_merged(${keepPool.length - candidates.length})`
+    });
+  }
 
   const matchedCandidateIndices = new Set();
   const updatedTracks = [];
@@ -111,7 +184,8 @@ export const updateObjectTracks = ({
     if (bestIdx !== -1) {
       matchedCandidateIndices.add(bestIdx);
       const det = candidates[bestIdx];
-      const conf = Number(getDetectionConfidence(det).toFixed(2));
+      const info = getRawClassInfo(det);
+      const conf = info.rawConfidence;
       const consecutiveHits = track.consecutiveHits + 1;
       const peakConfidence = Math.max(track.peakConfidence || 0, conf);
       const confirmed =
@@ -121,6 +195,10 @@ export const updateObjectTracks = ({
 
       updatedTracks.push({
         ...track,
+        rawClass: info.rawClass,
+        rawClassIndex: info.rawClassIndex,
+        normalizedClass: info.normalizedClass,
+        isCheatingDevice: isCheatingDeviceClass(track.category),
         confidence: conf,
         peakConfidence,
         boundingBox: toSimpleBox(det?.boundingBox) || track.boundingBox,
@@ -152,16 +230,28 @@ export const updateObjectTracks = ({
   for (let i = 0; i < candidates.length; i += 1) {
     if (matchedCandidateIndices.has(i)) continue;
     const det = candidates[i];
-    const cat = getDetectionCategory(det);
-    const conf = Number(getDetectionConfidence(det).toFixed(2));
-    if (conf < getEntryMinConf(cat, config)) continue;
+    const info = getRawClassInfo(det);
+    const cat = info.normalizedClass;
+    const conf = info.rawConfidence;
+    const entryMin = getEntryMinConf(cat, config);
+    if (conf < entryMin) {
+      rejectedObjects.push({
+        ...info,
+        reason: `below_entry_threshold(${conf}<${entryMin})`
+      });
+      continue;
+    }
 
     const confirmed = conf >= (config.highDeviceConfidence ?? 0.65);
     const trackId = `dev_${seq++}`;
     updatedTracks.push({
       trackId,
       category: cat,
+      rawClass: info.rawClass,
+      rawClassIndex: info.rawClassIndex,
+      normalizedClass: cat,
       displayLabel: DEVICE_DISPLAY_LABELS[cat] || 'Smart device',
+      isCheatingDevice: isCheatingDeviceClass(cat),
       confidence: conf,
       peakConfidence: conf,
       boundingBox: toSimpleBox(det?.boundingBox),
@@ -177,6 +267,7 @@ export const updateObjectTracks = ({
 
   return {
     tracks: updatedTracks,
+    rejectedObjects,
     nextTrackSeq: seq
   };
 };

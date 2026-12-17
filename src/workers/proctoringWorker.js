@@ -6,11 +6,13 @@ import {
 } from '../utils/detection/modelRegistry.js';
 
 let objectDetector = null;
+let customPhoneDetector = null;
 let initialized = false;
 let initializingPromise = null;
 let lastWorkerTs = 0;
 let scratchCanvas = null;
 let scratchCtx = null;
+let preferImageData = false;
 
 const nextWorkerTs = () => {
   const now = Math.round(performance.now());
@@ -59,11 +61,23 @@ async function initObjectDetector(config = {}) {
           categoryAllowlist: OBJECT_DETECTOR_ALLOWLIST
         });
         initialized = true;
+        if (MODEL_URLS.CUSTOM_PHONE_TFLITE) {
+          try {
+            customPhoneDetector = await ObjectDetector.createFromOptions(vision, {
+              baseOptions: { modelAssetPath: MODEL_URLS.CUSTOM_PHONE_TFLITE, delegate },
+              runningMode: 'VIDEO',
+              scoreThreshold: minScore,
+              maxResults: 6
+            });
+          } catch {
+            customPhoneDetector = null;
+          }
+        }
         self.postMessage({
           type: 'ready',
           initTimeMs: Math.round(performance.now() - t0),
           delegate,
-          model: name
+          model: customPhoneDetector ? `${name}+custom_phone` : name
         });
         return;
       } catch (err) {
@@ -94,19 +108,70 @@ self.onmessage = async (event) => {
       }
       const t0 = performance.now();
       let res;
+      let customDetections = [];
+      const workerTs = nextWorkerTs();
       try {
-        const imageData = bitmapToImageData(bitmap);
-        if (imageData) {
-          res = objectDetector.detectForVideo(imageData, nextWorkerTs());
+        if (preferImageData) {
+          const imageData = bitmapToImageData(bitmap);
+          res = imageData
+            ? objectDetector.detectForVideo(imageData, workerTs)
+            : objectDetector.detectForVideo(bitmap, workerTs);
+          if (customPhoneDetector) {
+            try {
+              const customRes = imageData
+                ? customPhoneDetector.detectForVideo(imageData, workerTs)
+                : customPhoneDetector.detectForVideo(bitmap, workerTs);
+              customDetections = (customRes?.detections || []).map((d) => ({
+                ...d,
+                detectorSource: 'custom_phone'
+              }));
+            } catch {
+              // Isolate custom phone detector errors from primary COCO detector
+            }
+          }
         } else {
-          res = objectDetector.detectForVideo(bitmap, nextWorkerTs());
+          try {
+            res = objectDetector.detectForVideo(bitmap, workerTs);
+            if (customPhoneDetector) {
+              try {
+                const customRes = customPhoneDetector.detectForVideo(bitmap, workerTs);
+                customDetections = (customRes?.detections || []).map((d) => ({
+                  ...d,
+                  detectorSource: 'custom_phone'
+                }));
+              } catch {
+                // Isolate custom phone detector errors from primary COCO detector
+              }
+            }
+          } catch {
+            preferImageData = true;
+            const imageData = bitmapToImageData(bitmap);
+            if (!imageData) throw new Error('ImageData fallback unavailable');
+            res = objectDetector.detectForVideo(imageData, workerTs);
+            if (customPhoneDetector) {
+              try {
+                const customRes = customPhoneDetector.detectForVideo(imageData, workerTs);
+                customDetections = (customRes?.detections || []).map((d) => ({
+                  ...d,
+                  detectorSource: 'custom_phone'
+                }));
+              } catch {
+                // Isolate custom phone detector errors from primary COCO detector
+              }
+            }
+          }
         }
       } finally {
         bitmap.close();
       }
+      const primaryDetections = (res?.detections || []).map((d) => ({
+        ...d,
+        detectorSource: 'coco_efficientdet'
+      }));
+      const mergedDetections = [...primaryDetections, ...customDetections];
       self.postMessage({
         type: 'result',
-        objectDetections: res?.detections || [],
+        objectDetections: mergedDetections,
         objectMs: performance.now() - t0,
         ts,
         crop

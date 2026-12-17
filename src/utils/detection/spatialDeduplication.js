@@ -89,7 +89,7 @@ export const deduplicateDetections = (
       return (
         iou >= iouThreshold ||
         containment >= containmentThreshold ||
-        centerDistNorm < centerDistThreshold
+        (centerDistNorm < centerDistThreshold && (iou > 0.02 || containment > 0.1))
       );
     });
     if (!overlapsExisting) {

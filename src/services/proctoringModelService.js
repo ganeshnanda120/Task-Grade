@@ -42,29 +42,41 @@ export const createFaceDetectorSingleton = async () => {
   const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
   cachedFacePromise = (async () => {
-    const makeDetector = async (delegate) =>
+    const makeDetector = async (delegate, runningMode = 'VIDEO') =>
       withVisionModuleFallback(async (vision) => {
+        const minDetConf =
+          DEFAULT_DETECTION_CONFIG.minFaceCandidateConfidence ??
+          DEFAULT_DETECTION_CONFIG.minFaceConfidence;
         try {
           const det = await FaceDetector.createFromOptions(vision, {
             baseOptions: { modelAssetPath: MODEL_URLS.FACE_FULL_RANGE, delegate },
-            runningMode: 'VIDEO',
-            minDetectionConfidence: DEFAULT_DETECTION_CONFIG.minFaceConfidence,
+            runningMode,
+            minDetectionConfidence: minDetConf,
             minSuppressionThreshold: 0.3
           });
           return { det, modelName: 'blaze_face_full_range' };
         } catch {
           const det = await FaceDetector.createFromOptions(vision, {
             baseOptions: { modelAssetPath: MODEL_URLS.FACE_SHORT_RANGE, delegate },
-            runningMode: 'VIDEO',
-            minDetectionConfidence: DEFAULT_DETECTION_CONFIG.minFaceConfidence,
+            runningMode,
+            minDetectionConfidence: minDetConf,
             minSuppressionThreshold: 0.3
           });
           return { det, modelName: 'blaze_face_short_range' };
         }
       });
 
+    const createTileDetector = async (delegate) => {
+      try {
+        const tileRes = await makeDetector(delegate, 'IMAGE');
+        return tileRes.det;
+      } catch {
+        return null;
+      }
+    };
+
     try {
-      const gpuRes = await makeDetector('GPU');
+      const gpuRes = await makeDetector('GPU', 'VIDEO');
       if (typeof OffscreenCanvas !== 'undefined') {
         const probe = new OffscreenCanvas(480, 270);
         probe.getContext('2d')?.fillRect(0, 0, 480, 270);
@@ -73,11 +85,13 @@ export const createFaceDetectorSingleton = async () => {
         const warmupMs = performance.now() - t0;
         if (warmupMs > 16) {
           try {
-            const cpuRes = await makeDetector('CPU');
+            const cpuRes = await makeDetector('CPU', 'VIDEO');
+            const tileFaceDetector = await createTileDetector('CPU');
             gpuRes.det.close();
             const endMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
             return {
               faceDetector: cpuRes.det,
+              tileFaceDetector,
               faceModelName: cpuRes.modelName,
               delegate: 'CPU',
               initTimeMs: Math.round(endMs - startMs)
@@ -87,18 +101,22 @@ export const createFaceDetectorSingleton = async () => {
           }
         }
       }
+      const tileFaceDetector = await createTileDetector('GPU');
       const endMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
       return {
         faceDetector: gpuRes.det,
+        tileFaceDetector,
         faceModelName: gpuRes.modelName,
         delegate: 'GPU',
         initTimeMs: Math.round(endMs - startMs)
       };
     } catch {
-      const cpuRes = await makeDetector('CPU');
+      const cpuRes = await makeDetector('CPU', 'VIDEO');
+      const tileFaceDetector = await createTileDetector('CPU');
       const endMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
       return {
         faceDetector: cpuRes.det,
+        tileFaceDetector,
         faceModelName: cpuRes.modelName,
         delegate: 'CPU',
         initTimeMs: Math.round(endMs - startMs)

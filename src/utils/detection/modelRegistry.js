@@ -44,12 +44,31 @@ export const MODEL_URLS = {
   OBJECT_LITE0_FP16:
     'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite',
   OBJECT_LITE2_INT8:
-    'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite2/int8/1/efficientdet_lite2.tflite'
+    'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite2/int8/1/efficientdet_lite2.tflite',
+  CUSTOM_PHONE_TFLITE:
+    (typeof import.meta !== 'undefined' && import.meta.env?.VITE_CUSTOM_PHONE_MODEL_URL) || ''
 };
 
 export const SUPPORTED_DEVICE_CLASSES = ['cell phone', 'laptop', 'tv', 'remote'];
 
-export const OBJECT_DETECTOR_ALLOWLIST = [...SUPPORTED_DEVICE_CLASSES];
+export const CHEATING_DEVICE_CLASSES = ['cell phone', 'tablet', 'laptop', 'tv'];
+
+// Include 'person' in the single EfficientDet-Lite0 inference pass so independent
+// human-body tracking runs without loading a second object-detection model.
+export const OBJECT_DETECTOR_ALLOWLIST = [...SUPPORTED_DEVICE_CLASSES, 'person'];
+
+/**
+ * Normalizes raw COCO class names without ever cross-mapping one physical
+ * class to another (e.g. 'remote' stays 'remote', never 'cell phone').
+ */
+export const normalizeObjectClass = (rawClass) => {
+  const normalized = String(rawClass || '').toLowerCase().trim();
+  if (!normalized) return 'unknown';
+  return normalized;
+};
+
+export const isCheatingDeviceClass = (normalizedClass) =>
+  CHEATING_DEVICE_CLASSES.includes(normalizeObjectClass(normalizedClass));
 
 export const DEVICE_DISPLAY_LABELS = {
   'cell phone': 'Mobile phone',
@@ -61,19 +80,36 @@ export const DEVICE_DISPLAY_LABELS = {
 
 export const WARNING_EVENT_TYPES = {
   CAMERA_COVERED: 'CAMERA_COVERED',
+  FACE_COVERED: 'FACE_COVERED',
   MULTIPLE_FACES_DETECTED: 'MULTIPLE_FACES_DETECTED',
   SMART_DEVICE_DETECTED: 'SMART_DEVICE_DETECTED',
   ABNORMAL_SIDE_LOOKING: 'ABNORMAL_SIDE_LOOKING',
-  NO_PERSON_DETECTED: 'NO_PERSON_DETECTED'
+  NO_PERSON_DETECTED: 'NO_PERSON_DETECTED',
+  POOR_LIGHTING: 'POOR_LIGHTING',
+  CAMERA_UNAVAILABLE: 'CAMERA_UNAVAILABLE',
+  MODEL_UNAVAILABLE: 'MODEL_UNAVAILABLE'
 };
 
 export const WARNING_PRIORITIES = {
-  [WARNING_EVENT_TYPES.CAMERA_COVERED]: 1,
-  [WARNING_EVENT_TYPES.MULTIPLE_FACES_DETECTED]: 2,
-  [WARNING_EVENT_TYPES.SMART_DEVICE_DETECTED]: 3,
-  [WARNING_EVENT_TYPES.ABNORMAL_SIDE_LOOKING]: 4,
-  [WARNING_EVENT_TYPES.NO_PERSON_DETECTED]: 5
+  [WARNING_EVENT_TYPES.CAMERA_UNAVAILABLE]: 1,
+  [WARNING_EVENT_TYPES.MODEL_UNAVAILABLE]: 2,
+  [WARNING_EVENT_TYPES.CAMERA_COVERED]: 3,
+  [WARNING_EVENT_TYPES.MULTIPLE_FACES_DETECTED]: 4,
+  [WARNING_EVENT_TYPES.SMART_DEVICE_DETECTED]: 5,
+  [WARNING_EVENT_TYPES.FACE_COVERED]: 6,
+  [WARNING_EVENT_TYPES.ABNORMAL_SIDE_LOOKING]: 7,
+  [WARNING_EVENT_TYPES.NO_PERSON_DETECTED]: 8,
+  [WARNING_EVENT_TYPES.POOR_LIGHTING]: 9
 };
+
+export const NON_CHEATING_WARNING_TYPES = new Set([
+  WARNING_EVENT_TYPES.CAMERA_COVERED,
+  WARNING_EVENT_TYPES.FACE_COVERED,
+  WARNING_EVENT_TYPES.NO_PERSON_DETECTED,
+  WARNING_EVENT_TYPES.POOR_LIGHTING,
+  WARNING_EVENT_TYPES.CAMERA_UNAVAILABLE,
+  WARNING_EVENT_TYPES.MODEL_UNAVAILABLE
+]);
 
 export const WARNING_TEMPLATES = {
   [WARNING_EVENT_TYPES.MULTIPLE_FACES_DETECTED]: {
@@ -100,17 +136,42 @@ export const WARNING_TEMPLATES = {
     reason: 'Camera appears to be covered.',
     priority: WARNING_PRIORITIES[WARNING_EVENT_TYPES.CAMERA_COVERED]
   },
+  [WARNING_EVENT_TYPES.FACE_COVERED]: {
+    eventType: WARNING_EVENT_TYPES.FACE_COVERED,
+    title: 'FACE OBSCURED',
+    reason: 'Face is covered.',
+    priority: WARNING_PRIORITIES[WARNING_EVENT_TYPES.FACE_COVERED]
+  },
   [WARNING_EVENT_TYPES.ABNORMAL_SIDE_LOOKING]: {
     eventType: WARNING_EVENT_TYPES.ABNORMAL_SIDE_LOOKING,
     title: 'ABNORMAL BEHAVIOUR',
-    reason: 'Continuous side-looking detected.',
-    message: 'Abnormal behaviour detected: Continuous side-looking.',
+    reason: 'Look properly.',
+    message: 'Abnormal behaviour detected: Look properly.',
     priority: WARNING_PRIORITIES[WARNING_EVENT_TYPES.ABNORMAL_SIDE_LOOKING]
+  },
+  [WARNING_EVENT_TYPES.POOR_LIGHTING]: {
+    eventType: WARNING_EVENT_TYPES.POOR_LIGHTING,
+    title: 'LIGHTING WARNING',
+    reason: 'Poor lighting detected.',
+    priority: WARNING_PRIORITIES[WARNING_EVENT_TYPES.POOR_LIGHTING]
+  },
+  [WARNING_EVENT_TYPES.CAMERA_UNAVAILABLE]: {
+    eventType: WARNING_EVENT_TYPES.CAMERA_UNAVAILABLE,
+    title: 'CAMERA UNAVAILABLE',
+    reason: 'Camera is unavailable.',
+    priority: WARNING_PRIORITIES[WARNING_EVENT_TYPES.CAMERA_UNAVAILABLE]
+  },
+  [WARNING_EVENT_TYPES.MODEL_UNAVAILABLE]: {
+    eventType: WARNING_EVENT_TYPES.MODEL_UNAVAILABLE,
+    title: 'MONITOR UNAVAILABLE',
+    reason: 'Detection model is unavailable.',
+    priority: WARNING_PRIORITIES[WARNING_EVENT_TYPES.MODEL_UNAVAILABLE]
   }
 };
 
 export const DETECTION_LIMITATIONS = [
-  'Google ML Kit does not offer an official React Web SDK; MediaPipe Tasks Vision (FaceDetector + ObjectDetector) is used on Web.',
+  'Google ML Kit does not offer an official React Web SDK; MediaPipe Tasks Vision (FaceDetector + ObjectDetector) is used on Web under Apache-2.0.',
   'Standard COCO-80 EfficientDet-Lite models do not include a dedicated "tablet" class; tablets may be detected as "tv", "laptop", or "cell phone", or missed.',
+  'COCO-80 pretrained weights have limited coverage of plain rear phone backs, camera modules without visible screens, and thin side-profile orientations.',
   '4-6 metre detection range depends on camera resolution, lens quality, and lighting.'
 ];

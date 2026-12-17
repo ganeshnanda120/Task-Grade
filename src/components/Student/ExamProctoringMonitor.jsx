@@ -27,9 +27,78 @@ import {
 } from '../../utils/cameraLifecycle.js';
 
 const IS_DEV = Boolean(import.meta.env?.DEV);
+const SHOW_DEV_DIAGNOSTICS =
+  IS_DEV &&
+  typeof window !== 'undefined' &&
+  new URLSearchParams(window.location.search).get('proctorDebug') === '1';
 const OBSTRUCTION_SAMPLE_W = 64;
 const OBSTRUCTION_SAMPLE_H = 48;
 const POPUP_DURATION_MS = 2000;
+const WARNING_TOAST_COOLDOWN_MS = 2500;
+
+const LIVE_DETECTION_CONFIG = {
+  ...DEFAULT_DETECTION_CONFIG,
+  minFaceCandidateConfidence: 0.36,
+  minFaceConfidence: 0.36,
+  faceConfirmDurationMs: 550,
+  faceFastConfirmDurationMs: 250,
+  faceConfirmMinHits: 3,
+  faceCandidateTtlMs: 450,
+  multiFaceClearHoldMs: 1500,
+  minDeviceEntryConfidence: 0.46,
+  confirmHitsRequired: 2,
+  objectBaseIntervalMs: 0,
+  objectMinIntervalMs: 0,
+  objectMaxIntervalMs: 100
+};
+
+/**
+ * Filters out zoomed-crop detections that touch the inner crop cut line and overlap
+ * a full-frame face (prevents slicing the student's own face into a fake 2nd partial face).
+ */
+const filterInnerCropSplitFaces = (mappedZoom = [], fullFrameFaces = [], crop, videoWidth) => {
+  if (!Array.isArray(mappedZoom) || mappedZoom.length === 0) return [];
+  if (!Array.isArray(fullFrameFaces) || fullFrameFaces.length === 0 || !crop) return mappedZoom;
+
+  const hasLeftCut = crop.sx > 0;
+  const hasRightCut = crop.sx + crop.sw < videoWidth;
+  const edgeMargin = 16;
+
+  return mappedZoom.filter((zDet) => {
+    const zb = zDet?.boundingBox;
+    if (!zb) return true;
+    const zx1 = Number(zb.originX || 0);
+    const zy1 = Number(zb.originY || 0);
+    const zw = Number(zb.width || 0);
+    const zh = Number(zb.height || 0);
+    const zx2 = zx1 + zw;
+    const zy2 = zy1 + zh;
+
+    const touchesLeftCut = hasLeftCut && zx1 <= crop.sx + edgeMargin;
+    const touchesRightCut = hasRightCut && zx2 >= crop.sx + crop.sw - edgeMargin;
+    if (!touchesLeftCut && !touchesRightCut) return true;
+
+    const isSplitOfFullFace = fullFrameFaces.some((fDet) => {
+      const fb = fDet?.boundingBox;
+      if (!fb) return false;
+      const fx1 = Number(fb.originX || 0);
+      const fy1 = Number(fb.originY || 0);
+      const fw = Number(fb.width || 0);
+      const fh = Number(fb.height || 0);
+      const fx2 = fx1 + fw;
+      const fy2 = fy1 + fh;
+
+      const yInter = Math.max(0, Math.min(zy2, fy2) - Math.max(zy1, fy1));
+      const yMinH = Math.max(1, Math.min(zh, fh));
+      if (yInter / yMinH < 0.3) return false;
+
+      const xGap = Math.max(0, Math.max(zx1 - fx2, fx1 - zx2));
+      return xGap <= Math.max(fw, zw) * 0.45;
+    });
+
+    return !isSplitOfFullFace;
+  });
+};
 
 /**
  * Local On-Device Examination Monitoring Component:
@@ -46,6 +115,7 @@ export default function ExamProctoringMonitor({
   const videoRef = useRef(null);
   const cameraControllerRef = useRef(null);
   const faceDetectorRef = useRef(null);
+  const tileFaceDetectorRef = useRef(null);
   const workerRef = useRef(null);
   const fallbackObjectRef = useRef(null);
   const detectionStateRef = useRef(createInitialDetectionState());
@@ -57,6 +127,8 @@ export default function ExamProctoringMonitor({
   const nextFaceAtRef = useRef(0);
   const nextObjectAtRef = useRef(0);
   const warningTimerRef = useRef(null);
+  const lastToastAtByTypeRef = useRef({});
+  const lastShownEventIdRef = useRef(null);
   const statusCallbackRef = useRef(onPermissionStatusChange);
 
   useEffect(() => {
@@ -71,6 +143,17 @@ export default function ExamProctoringMonitor({
 
   const showWarningToast = (primaryWarning, allWarnings = []) => {
     if (!primaryWarning) return;
+    if (primaryWarning.eventId && lastShownEventIdRef.current === primaryWarning.eventId) {
+      return;
+    }
+    const now = Date.now();
+    const eventType = primaryWarning.eventType || 'UNKNOWN';
+    const lastAt = lastToastAtByTypeRef.current[eventType] || 0;
+    if (now - lastAt < WARNING_TOAST_COOLDOWN_MS) {
+      return;
+    }
+    lastToastAtByTypeRef.current[eventType] = now;
+    lastShownEventIdRef.current = primaryWarning.eventId || null;
     setActiveWarning(primaryWarning);
     setExtraReasons(allWarnings.slice(1));
     if (warningTimerRef.current) clearTimeout(warningTimerRef.current);
@@ -92,6 +175,8 @@ export default function ExamProctoringMonitor({
     let vfcId = null;
     let loopActive = false;
     detectionStateRef.current = createInitialDetectionState();
+    lastToastAtByTypeRef.current = {};
+    lastShownEventIdRef.current = null;
     isFaceInferringRef.current = false;
     isObjectInferringRef.current = false;
     lastFaceVideoTimeRef.current = -1;
@@ -105,12 +190,32 @@ export default function ExamProctoringMonitor({
       faceRuns: 0,
       objRuns: 0,
       skippedFrames: 0,
+      faceSamples: [],
       objSamples: [],
       lastEmitMs: 0,
       lastCamTime: -1,
       lastFaces: 0,
+      rawFaces: 0,
+      validFaces: 0,
+      candFaces: 0,
+      confFaces: 0,
+      occludedFaces: 0,
+      rejectedFaces: [],
+      spoofSuspectFaces: [],
+      rawPersons: 0,
+      confPersons: 0,
+      staleInferenceCount: 0,
+      faceTile: 'full',
+      objTile: 'full',
+      faceTracks: [],
+      hasPartialCandidate: false,
+      multiFaceDurationMs: 0,
+      lastFaceTs: null,
       lastDevices: 0,
       faceScores: [],
+      rawObjectClasses: [],
+      rawObjectsDetailed: [],
+      rejectedObjects: [],
       deviceLabels: [],
       trackedDevices: [],
       lastDeviceTs: null,
@@ -119,6 +224,9 @@ export default function ExamProctoringMonitor({
       sideLookSec: 0,
       lastWarnSource: 'NONE',
       lastWarnReason: 'none',
+      lastWarnEventId: null,
+      confirmationState: 'IDLE',
+      recoveryState: 'STABLE',
       lastWarnTs: null,
       initTimeMs: 0,
       objInitTimeMs: 0,
@@ -161,15 +269,14 @@ export default function ExamProctoringMonitor({
         workerRef.current = null;
       }
       faceDetectorRef.current = null;
+      tileFaceDetectorRef.current = null;
       fallbackObjectRef.current = null;
     };
 
     const objCycleIndexRef = { current: 0 };
     const lastObjScaleRef = { current: 0 };
     const lockedObjScaleRef = { current: null };
-    const faceCycleIndexRef = { current: 0 };
     const faceZoomTileRef = { current: 0 };
-    let lockFaceZoom = false;
     let workerReady = false;
     let lastObjDispatchAt = 0;
     let workerConsecutiveErrors = 0;
@@ -189,6 +296,10 @@ export default function ExamProctoringMonitor({
         faceZoomCanvas.width = w;
         faceZoomCanvas.height = h;
         faceZoomCtx = faceZoomCanvas.getContext('2d', { willReadFrequently: false });
+      }
+      if (faceZoomCanvas.width !== w || faceZoomCanvas.height !== h) {
+        faceZoomCanvas.width = w;
+        faceZoomCanvas.height = h;
       }
       return faceZoomCtx ? { canvas: faceZoomCanvas, ctx: faceZoomCtx } : null;
     };
@@ -239,17 +350,27 @@ export default function ExamProctoringMonitor({
     const acquireCameraStream = async () => {
       try {
         return await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+          video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
           audio: false
         });
-      } catch (vgaErr) {
-        if (vgaErr?.name === 'NotAllowedError' || vgaErr?.name === 'PermissionDeniedError') {
-          throw vgaErr;
+      } catch (hdErr) {
+        if (hdErr?.name === 'NotAllowedError' || hdErr?.name === 'PermissionDeniedError') {
+          throw hdErr;
         }
-        return navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'user' },
-          audio: false
-        });
+        try {
+          return await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+            audio: false
+          });
+        } catch (vgaErr) {
+          if (vgaErr?.name === 'NotAllowedError' || vgaErr?.name === 'PermissionDeniedError') {
+            throw vgaErr;
+          }
+          return navigator.mediaDevices.getUserMedia({
+            video: { facingMode: 'user' },
+            audio: false
+          });
+        }
       }
     };
 
@@ -284,17 +405,21 @@ export default function ExamProctoringMonitor({
       faceDetections,
       faceMs,
       frameStartPerf = performance.now(),
-      obstruction = null
+      obstruction = null,
+      frameWidth = 640,
+      frameHeight = 480
     ) => {
       const result = evaluateDetectionFrame({
         faces: faceDetections,
         objects: null,
         obstruction,
         cameraReady: true,
+        frameWidth,
+        frameHeight,
         nowMs: Date.now(),
         faceFrameTs: frameStartPerf,
         state: detectionStateRef.current,
-        config: DEFAULT_DETECTION_CONFIG
+        config: LIVE_DETECTION_CONFIG
       });
 
       const isWarmup = metrics.faceRuns < 2;
@@ -304,18 +429,40 @@ export default function ExamProctoringMonitor({
       detectionStateRef.current = result.nextState;
       nextFaceAtRef.current =
         frameStartPerf +
-        computeFaceIntervalMs(result.nextState.emaFaceMs, DEFAULT_DETECTION_CONFIG);
+        computeFaceIntervalMs(result.nextState.emaFaceMs, LIVE_DETECTION_CONFIG);
 
       metrics.faceRuns += 1;
-      metrics.lastFaces = result.faceCount;
+      metrics.faceSamples.push(faceMs);
+      if (metrics.faceSamples.length > 30) metrics.faceSamples.shift();
+      metrics.lastFaces = result.uniqueFaceCount;
+      metrics.rawFaces = result.rawFaceCount;
+      metrics.validFaces = result.validFaceCount;
+      metrics.candFaces = result.candidateFaceCount;
+      metrics.confFaces = result.confirmedFaceCount;
+      metrics.occludedFaces = result.occludedFaceCount || 0;
+      metrics.rejectedFaces = result.rejectedFaces || [];
+      metrics.spoofSuspectFaces = result.spoofSuspectFaces || [];
+      metrics.staleInferenceCount = result.staleInferenceCount || 0;
+      metrics.faceTracks = result.faceTracks || [];
+      metrics.hasPartialCandidate = result.hasPartialCandidate;
+      metrics.multiFaceDurationMs = result.multiFaceDurationMs || 0;
+      if (result.lastFaceDetectedAtMs) {
+        metrics.lastFaceTs = new Date(result.lastFaceDetectedAtMs).toLocaleTimeString();
+      }
       metrics.faceScores = result.faceScores;
       metrics.obstructionState = result.obstructionState;
       metrics.headDirection = result.headDirection;
       metrics.sideLookSec = Math.round((result.sideLookElapsedMs || 0) / 1000);
+      if (result.warningDiagnostics) {
+        metrics.confirmationState = result.warningDiagnostics.confirmationState;
+        metrics.recoveryState = result.warningDiagnostics.recoveryState;
+        metrics.lastWarnEventId = result.warningDiagnostics.eventId;
+      }
 
       if (result.shouldWarn && result.primaryWarning) {
         metrics.lastWarnSource = result.warningSource;
         metrics.lastWarnReason = result.primaryWarning.reason;
+        metrics.lastWarnEventId = result.primaryWarning.eventId || null;
         metrics.lastWarnTs = new Date().toLocaleTimeString();
         showWarningToast(result.primaryWarning, result.activeWarnings);
       }
@@ -326,10 +473,12 @@ export default function ExamProctoringMonitor({
         faces: null,
         objects: objectDetections,
         cameraReady: true,
+        frameWidth: videoRef.current?.videoWidth || 640,
+        frameHeight: videoRef.current?.videoHeight || 480,
         nowMs: Date.now(),
         objectFrameTs: objectTs,
         state: detectionStateRef.current,
-        config: DEFAULT_DETECTION_CONFIG
+        config: LIVE_DETECTION_CONFIG
       });
 
       const prevObjEma = detectionStateRef.current.emaObjectMs || objectMs;
@@ -337,23 +486,48 @@ export default function ExamProctoringMonitor({
       detectionStateRef.current = result.nextState;
       nextObjectAtRef.current =
         performance.now() +
-        computeObjectIntervalMs(result.nextState.emaObjectMs, DEFAULT_DETECTION_CONFIG);
+        computeObjectIntervalMs(result.nextState.emaObjectMs, LIVE_DETECTION_CONFIG);
 
       metrics.objRuns += 1;
       metrics.lastDevices = result.deviceCount;
+      metrics.rawObjectsDetailed = (objectDetections || []).map((d) => {
+        const cat = d?.categories?.[0];
+        const rawClass = String(cat?.categoryName || 'unknown');
+        return {
+          rawClass,
+          rawClassIndex: typeof cat?.index === 'number' ? cat.index : null,
+          rawConfidence: Number(cat?.score || 0).toFixed(2),
+          normalizedClass: rawClass.toLowerCase().trim()
+        };
+      });
+      metrics.rawObjectClasses = metrics.rawObjectsDetailed.map(
+        (o) => `${o.rawClass}${o.rawClassIndex !== null ? `#${o.rawClassIndex}` : ''}:${o.rawConfidence}->${o.normalizedClass}`
+      );
+      metrics.rejectedObjects = result.rejectedObjects || [];
+      metrics.rawPersons = result.rawPersonCount || 0;
+      metrics.confPersons = result.confirmedPersonCount || 0;
+      metrics.spoofSuspectFaces = result.spoofSuspectFaces || [];
+      metrics.staleInferenceCount = result.staleInferenceCount || 0;
       metrics.deviceLabels = result.deviceLabels;
       metrics.trackedDevices = result.trackedDevices || [];
       if (result.lastDeviceDetectedAtMs) {
         metrics.lastDeviceTs = new Date(result.lastDeviceDetectedAtMs).toLocaleTimeString();
       }
-      lockedObjScaleRef.current =
-        (result.trackedDevices?.length || 0) > 0 ? lastObjScaleRef.current : null;
+      const hasActiveCheatingDevice = (result.trackedDevices || []).some(
+        (t) => t.isCheatingDevice !== false
+      );
+      lockedObjScaleRef.current = hasActiveCheatingDevice ? lastObjScaleRef.current : null;
       metrics.objSamples.push(objectMs);
       if (metrics.objSamples.length > 30) metrics.objSamples.shift();
+      if (result.warningDiagnostics) {
+        metrics.confirmationState = result.warningDiagnostics.confirmationState;
+        metrics.recoveryState = result.warningDiagnostics.recoveryState;
+      }
 
       if (result.shouldWarn && result.primaryWarning) {
         metrics.lastWarnSource = result.warningSource;
         metrics.lastWarnReason = result.primaryWarning.reason;
+        metrics.lastWarnEventId = result.primaryWarning.eventId || null;
         metrics.lastWarnTs = new Date().toLocaleTimeString();
         showWarningToast(result.primaryWarning, result.activeWarnings);
       }
@@ -418,84 +592,72 @@ export default function ExamProctoringMonitor({
               const obstruction = sampleObstruction(video, nowPerf);
               const fullRes = faceDetectorRef.current.detectForVideo(video, nextMonotonicFaceTs());
               let combinedFaces = fullRes?.detections || [];
-              const faceCycle = faceCycleIndexRef.current++;
 
-              if (combinedFaces.length === 0 || lockFaceZoom || faceCycle % 20 === 0) {
-                try {
-                  const hadFullFrameFace = combinedFaces.length > 0;
-                  const tileIdx = faceZoomTileRef.current++ % 3;
-                  const faceCrop = buildAdaptiveFaceCrop(
-                    video.videoWidth,
-                    video.videoHeight,
-                    tileIdx
-                  );
-                  const zoomTarget = getFaceZoomContext(
+              try {
+                const hadFullFrameFace = combinedFaces.length > 0;
+                const tileIdx = faceZoomTileRef.current++ % 3;
+                const faceCrop = buildAdaptiveFaceCrop(
+                  video.videoWidth,
+                  video.videoHeight,
+                  tileIdx
+                );
+                metrics.faceTile = faceCrop.scaleLabel;
+                const zoomTarget = getFaceZoomContext(
+                  faceCrop.resizeWidth,
+                  faceCrop.resizeHeight
+                );
+                if (zoomTarget) {
+                  zoomTarget.ctx.drawImage(
+                    video,
+                    faceCrop.sx,
+                    faceCrop.sy,
+                    faceCrop.sw,
+                    faceCrop.sh,
+                    0,
+                    0,
                     faceCrop.resizeWidth,
                     faceCrop.resizeHeight
                   );
-                  if (zoomTarget) {
-                    zoomTarget.ctx.drawImage(
-                      video,
-                      faceCrop.sx,
-                      faceCrop.sy,
-                      faceCrop.sw,
-                      faceCrop.sh,
-                      0,
-                      0,
-                      faceCrop.resizeWidth,
-                      faceCrop.resizeHeight
-                    );
-                    const zoomRes = faceDetectorRef.current.detectForVideo(
-                      zoomTarget.canvas,
-                      nextMonotonicFaceTs()
-                    );
-                    const rawZoom = (zoomRes?.detections || []).filter((det) => {
-                      const score = det?.categories?.[0]?.score ?? 0;
-                      if (score < DEFAULT_DETECTION_CONFIG.minFaceConfidence) return false;
-                      if (!hadFullFrameFace || !det?.boundingBox) return true;
-                      const b = det.boundingBox;
-                      const x1 = Number(b.originX ?? 0);
-                      const y1 = Number(b.originY ?? 0);
-                      const x2 = x1 + Number(b.width ?? 0);
-                      const y2 = y1 + Number(b.height ?? 0);
-                      // Exclude partial faces clipped by the zoom crop edge when full-frame already sees the user
-                      return (
-                        x1 > 4 &&
-                        y1 > 4 &&
-                        x2 < faceCrop.resizeWidth - 4 &&
-                        y2 < faceCrop.resizeHeight - 4
+                  const zoomRes = tileFaceDetectorRef.current
+                    ? tileFaceDetectorRef.current.detect(zoomTarget.canvas)
+                    : faceDetectorRef.current.detectForVideo(
+                        zoomTarget.canvas,
+                        nextMonotonicFaceTs()
                       );
+                  const minCand =
+                    LIVE_DETECTION_CONFIG.minFaceCandidateConfidence ??
+                    LIVE_DETECTION_CONFIG.minFaceConfidence;
+                  const rawZoom = (zoomRes?.detections || []).filter(
+                    (det) => (det?.categories?.[0]?.score ?? 0) >= minCand
+                  );
+                  const mappedZoom = filterInnerCropSplitFaces(
+                    mapCropDetectionsToFrame(rawZoom, faceCrop),
+                    combinedFaces,
+                    faceCrop,
+                    video.videoWidth
+                  );
+                  if (hadFullFrameFace) {
+                    combinedFaces = deduplicateDetections([...combinedFaces, ...mappedZoom], {
+                      iouThreshold: 0.22,
+                      containmentThreshold: 0.40,
+                      centerDistThreshold: 0.48
                     });
-                    const mappedZoom = mapCropDetectionsToFrame(rawZoom, faceCrop);
-                    if (hadFullFrameFace) {
-                      combinedFaces = deduplicateDetections([...combinedFaces, ...mappedZoom], {
-                        iouThreshold: 0.20,
-                        containmentThreshold: 0.35,
-                        centerDistThreshold: 0.75
-                      });
-                    } else {
-                      combinedFaces = [...combinedFaces, ...mappedZoom];
-                    }
-                    const reliableFaces = combinedFaces.filter(
-                      (det) =>
-                        (det?.categories?.[0]?.score ?? 0) >=
-                        DEFAULT_DETECTION_CONFIG.minSecondaryFaceConfidence
-                    );
-                    const dedupedCount = deduplicateDetections(reliableFaces, {
-                      iouThreshold: DEFAULT_DETECTION_CONFIG.faceIouThreshold,
-                      containmentThreshold: DEFAULT_DETECTION_CONFIG.faceContainmentThreshold,
-                      centerDistThreshold: DEFAULT_DETECTION_CONFIG.faceCenterDistThreshold
-                    }).length;
-                    lockFaceZoom = dedupedCount > 1;
+                  } else {
+                    combinedFaces = [...combinedFaces, ...mappedZoom];
                   }
-                } catch {
-                  lockFaceZoom = false;
                 }
-              } else {
-                lockFaceZoom = false;
+              } catch {
+                // Ignore transient zoom-crop face errors
               }
 
-              processFaceResult(combinedFaces, performance.now() - t0, t0, obstruction);
+              processFaceResult(
+                combinedFaces,
+                performance.now() - t0,
+                t0,
+                obstruction,
+                video.videoWidth,
+                video.videoHeight
+              );
             } catch {
               // Ignore transient video frame decode errors
             } finally {
@@ -524,20 +686,22 @@ export default function ExamProctoringMonitor({
               isObjectInferringRef.current = true;
               lastObjDispatchAt = nowPerf;
               lastObjVideoTimeRef.current = video.currentTime;
+              const objCycle = objCycleIndexRef.current++;
               const scaleIdx =
-                lockedObjScaleRef.current !== null
+                lockedObjScaleRef.current !== null && objCycle % 4 !== 0
                   ? lockedObjScaleRef.current
-                  : objCycleIndexRef.current++ % 4;
+                  : objCycle % 4;
               lastObjScaleRef.current = scaleIdx;
               const crop = buildMultiScaleObjectCrop(
                 video.videoWidth,
                 video.videoHeight,
                 scaleIdx
               );
+              metrics.objTile = crop.scaleLabel;
               createImageBitmap(video, crop.sx, crop.sy, crop.sw, crop.sh, {
                 resizeWidth: crop.resizeWidth,
                 resizeHeight: crop.resizeHeight,
-                resizeQuality: scaleIdx === 0 ? 'low' : 'medium'
+                resizeQuality: 'medium'
               })
                 .then((bitmap) => {
                   if (cancelled || !workerRef.current) {
@@ -602,7 +766,7 @@ export default function ExamProctoringMonitor({
             }
           }
 
-          if (IS_DEV) {
+          if (SHOW_DEV_DIAGNOSTICS) {
             const nowMs = Date.now();
             if (nowMs - metrics.lastEmitMs >= 500) {
               const winSec = Math.max(0.5, (nowMs - metrics.winStartMs) / 1000);
@@ -621,12 +785,31 @@ export default function ExamProctoringMonitor({
                 faceFps,
                 objFps,
                 avgFace: Math.round(detectionStateRef.current.emaFaceMs || 0),
+                p95Face: computeP95(metrics.faceSamples),
                 avgObj: Math.round(detectionStateRef.current.emaObjectMs || 0),
                 p95Obj: computeP95(metrics.objSamples),
                 skipped: metrics.skippedFrames,
                 faces: metrics.lastFaces,
+                rawFaces: metrics.rawFaces,
+                validFaces: metrics.validFaces,
+                candFaces: metrics.candFaces,
+                confFaces: metrics.confFaces,
+                occludedFaces: metrics.occludedFaces,
+                rejectedFaces: metrics.rejectedFaces,
+                spoofSuspectFaces: metrics.spoofSuspectFaces,
+                rawPersons: metrics.rawPersons,
+                confPersons: metrics.confPersons,
+                staleInferenceCount: metrics.staleInferenceCount,
+                faceTile: metrics.faceTile,
+                objTile: metrics.objTile,
+                faceTracks: metrics.faceTracks,
+                hasPartialCandidate: metrics.hasPartialCandidate,
+                multiFaceDurationMs: metrics.multiFaceDurationMs,
+                lastFaceTs: metrics.lastFaceTs,
                 devices: metrics.lastDevices,
                 faceScores: metrics.faceScores,
+                rawObjectClasses: metrics.rawObjectClasses,
+                rejectedObjects: metrics.rejectedObjects,
                 deviceLabels: metrics.deviceLabels,
                 trackedDevices: metrics.trackedDevices,
                 lastDeviceTs: metrics.lastDeviceTs,
@@ -635,6 +818,9 @@ export default function ExamProctoringMonitor({
                 sideLookSec: metrics.sideLookSec,
                 lastWarnSource: metrics.lastWarnSource,
                 lastWarnReason: metrics.lastWarnReason,
+                lastWarnEventId: metrics.lastWarnEventId,
+                confirmationState: metrics.confirmationState,
+                recoveryState: metrics.recoveryState,
                 lastWarnTs: metrics.lastWarnTs,
                 delegate: `${metrics.faceDelegate}/${metrics.objDelegate}`,
                 initTimeMs: metrics.initTimeMs,
@@ -724,6 +910,7 @@ export default function ExamProctoringMonitor({
         if (cancelled) return;
 
         faceDetectorRef.current = faceInfo.faceDetector;
+        tileFaceDetectorRef.current = faceInfo.tileFaceDetector || null;
         metrics.initTimeMs = faceInfo.initTimeMs;
         metrics.faceDelegate = faceInfo.delegate;
         metrics.faceModel = faceInfo.faceModelName;
@@ -801,7 +988,7 @@ export default function ExamProctoringMonitor({
           const msg = err?.message || 'Proctoring initialization failed';
           metrics.modelError = msg;
           setModelState('error');
-          if (IS_DEV) {
+          if (SHOW_DEV_DIAGNOSTICS) {
             setDevDiagnostics((prev) => ({
               ...(prev || {
                 delegate: 'none',
@@ -899,7 +1086,7 @@ export default function ExamProctoringMonitor({
           playsInline
           autoPlay
         />
-        {IS_DEV && devDiagnostics && (
+        {SHOW_DEV_DIAGNOSTICS && devDiagnostics && (
           <div
             style={{
               fontSize: '10px',
@@ -917,21 +1104,39 @@ export default function ExamProctoringMonitor({
               Models: {devDiagnostics.faceModel} ({devDiagnostics.initTimeMs}ms) + {devDiagnostics.objModel} ({devDiagnostics.objInitTimeMs}ms)
             </div>
             <div>
-              Face: {devDiagnostics.avgFace}ms ({devDiagnostics.faceFps}fps, {devDiagnostics.faces}) | Obj: {devDiagnostics.avgObj}ms (p95 {devDiagnostics.p95Obj}ms, {devDiagnostics.objFps}fps, {devDiagnostics.devices})
+              Face: {devDiagnostics.avgFace}ms (p95 {devDiagnostics.p95Face ?? 0}ms, {devDiagnostics.faceFps}fps) | RawF:{devDiagnostics.rawFaces ?? 0} ValidF:{devDiagnostics.validFaces ?? 0} UniqF:{devDiagnostics.faces} CandF:{devDiagnostics.candFaces ?? 0} ConfF:{devDiagnostics.confFaces ?? 0} OccF:{devDiagnostics.occludedFaces ?? 0} | Pers:{devDiagnostics.rawPersons ?? 0}/{devDiagnostics.confPersons ?? 0} | Spoof:{devDiagnostics.spoofSuspectFaces?.length ?? 0} | Partial:{devDiagnostics.hasPartialCandidate ? 'yes' : 'no'}
             </div>
+            <div>
+              Obj: {devDiagnostics.avgObj}ms (p95 {devDiagnostics.p95Obj}ms, {devDiagnostics.objFps}fps, {devDiagnostics.devices}) | Tiles: F={devDiagnostics.faceTile || 'full'} O={devDiagnostics.objTile || 'full'} | Drop:{devDiagnostics.skipped ?? 0} Stale:{devDiagnostics.staleInferenceCount ?? 0} | MultiDur:{Math.round((devDiagnostics.multiFaceDurationMs || 0) / 100) / 10}s{devDiagnostics.lastFaceTs ? ` | LastF:${devDiagnostics.lastFaceTs}` : ''}
+            </div>
+            {devDiagnostics.faceTracks?.length > 0 && (
+              <div>
+                FTracks: {devDiagnostics.faceTracks.map((t) => `${t.trackId}[${t.state}:${t.confidence}${t.isPartial ? ',P' : ''},age:${Math.round((t.ageMs || 0) / 100) / 10}s,exp:${t.expirationCountdownMs ?? 0}ms,box:${JSON.stringify(t.shortBox)},seen:${t.lastSeenMs ? new Date(t.lastSeenMs).toLocaleTimeString() : '-'}]`).join(' ')}
+              </div>
+            )}
+            {devDiagnostics.rejectedFaces?.length > 0 && (
+              <div>
+                FRej: {devDiagnostics.rejectedFaces.map((r) => `${r.reason}${r.box ? `@${JSON.stringify(r.box)}` : ''}`).join(', ')}
+              </div>
+            )}
             <div>
               Obs: {devDiagnostics.obstructionState} | Head: {devDiagnostics.headDirection} ({devDiagnostics.sideLookSec}s)
             </div>
             <div>
-              FScores: {devDiagnostics.faceScores?.join(', ') || 'none'} | Objs: {devDiagnostics.deviceLabels?.join(', ') || 'none'}
+              FScores: {devDiagnostics.faceScores?.join(', ') || 'none'} | RawObj: {devDiagnostics.rawObjectClasses?.join(', ') || 'none'}
             </div>
             {devDiagnostics.trackedDevices?.length > 0 && (
               <div>
-                Track: {devDiagnostics.trackedDevices[0].trackId} ({devDiagnostics.trackedDevices[0].category}:{devDiagnostics.trackedDevices[0].confidence}) | Hits:{devDiagnostics.trackedDevices[0].consecutiveHits} | {devDiagnostics.trackedDevices[0].stability} | Box:{JSON.stringify(devDiagnostics.trackedDevices[0].shortBox)}{devDiagnostics.lastDeviceTs ? ` | Last:${devDiagnostics.lastDeviceTs}` : ''}
+                OTracks: {devDiagnostics.trackedDevices.map((t) => `${t.trackId}(raw:${t.rawClass ?? t.category}${t.rawClassIndex !== null && t.rawClassIndex !== undefined ? `#${t.rawClassIndex}` : ''},norm:${t.normalizedClass ?? t.category},trk:${t.category}:${t.confidence},hits:${t.consecutiveHits},${t.stability},box:${JSON.stringify(t.shortBox)})`).join(' | ')}{devDiagnostics.lastDeviceTs ? ` | Last:${devDiagnostics.lastDeviceTs}` : ''}
+              </div>
+            )}
+            {devDiagnostics.rejectedObjects?.length > 0 && (
+              <div>
+                ORej: {devDiagnostics.rejectedObjects.map((r) => `${r.rawClass || 'dup'}${r.rawClassIndex !== null && r.rawClassIndex !== undefined ? `#${r.rawClassIndex}` : ''}:${r.rawConfidence ?? '-'}->${r.reason}`).join(', ')}
               </div>
             )}
             <div>
-              Warn: {devDiagnostics.lastWarnReason} ({devDiagnostics.lastWarnSource}){devDiagnostics.lastWarnTs ? ` @ ${devDiagnostics.lastWarnTs}` : ''}
+              Warn: {devDiagnostics.lastWarnReason} ({devDiagnostics.lastWarnSource}{devDiagnostics.lastWarnEventId ? `, ${devDiagnostics.lastWarnEventId}` : ''}) | {devDiagnostics.confirmationState || 'IDLE'} / {devDiagnostics.recoveryState || 'STABLE'} | Popup:{activeWarning ? 'OPEN' : 'CLOSED'}{devDiagnostics.lastWarnTs ? ` @ ${devDiagnostics.lastWarnTs}` : ''}
             </div>
             {devDiagnostics.modelError !== 'none' && (
               <div>Err: {devDiagnostics.modelError}</div>
