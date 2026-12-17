@@ -68,8 +68,8 @@ export const buildMultiScaleObjectCrop = (videoWidth, videoHeight, cycleOrZoom =
       sy,
       sw,
       sh,
-      resizeWidth: 384,
-      resizeHeight: 320,
+      resizeWidth: 416,
+      resizeHeight: 352,
       scaleLabel: 'zoom_center'
     };
   }
@@ -81,8 +81,8 @@ export const buildMultiScaleObjectCrop = (videoWidth, videoHeight, cycleOrZoom =
       sy: Math.round(vh * 0.12),
       sw,
       sh,
-      resizeWidth: 384,
-      resizeHeight: 320,
+      resizeWidth: 416,
+      resizeHeight: 352,
       scaleLabel: 'tile_left'
     };
   }
@@ -94,8 +94,8 @@ export const buildMultiScaleObjectCrop = (videoWidth, videoHeight, cycleOrZoom =
     sy: Math.round(vh * 0.12),
     sw,
     sh,
-    resizeWidth: 384,
-    resizeHeight: 320,
+    resizeWidth: 416,
+    resizeHeight: 352,
     scaleLabel: 'tile_right'
   };
 };

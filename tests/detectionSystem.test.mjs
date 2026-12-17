@@ -313,7 +313,7 @@ test('duplicate face boxes, low-confidence 0.43 phone, repeated object cooldown,
   const cleared = evaluateDetectionFrame({
     faces: [face(0.88)],
     objects: [],
-    nowMs: 21500,
+    nowMs: 22500, // >1200ms trackTtlMs after last seen at 21000ms
     state
   });
   assert.equal(cleared.activeWarnings.length, 0);
@@ -324,4 +324,114 @@ test('duplicate face boxes, low-confidence 0.43 phone, repeated object cooldown,
   assert.ok(workerSrc.includes('FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_ROOT, true)'));
   const serviceSrc = fs.readFileSync(new URL('../src/services/proctoringModelService.js', import.meta.url), 'utf8');
   assert.ok(serviceSrc.includes('withVisionModuleFallback'));
+});
+
+test('object tracker maintains phone stability across rear-facing confidence dips, movement, missed frames, and clears on removal', () => {
+  let state = createInitialDetectionState();
+
+  // Frame 1: Phone enters (front/rear) at 0.56 -> tracking (not confirmed yet until 3 hits or >=0.65)
+  let res = evaluateDetectionFrame({
+    faces: [face(0.9)],
+    objects: [obj('cell phone', 0.56, { originX: 280, originY: 200, width: 70, height: 120 })],
+    nowMs: 10000,
+    state
+  });
+  state = res.nextState;
+  assert.equal(res.trackedDevices.length, 1);
+  assert.equal(res.trackedDevices[0].trackId, 'dev_1');
+  assert.equal(res.confirmedSmartDevice, false);
+
+  // Frame 2: Tilted/rear phone dips to 0.41 -> hysteresis keeps dev_1 alive!
+  res = evaluateDetectionFrame({
+    faces: [face(0.9)],
+    objects: [obj('cell phone', 0.41, { originX: 290, originY: 205, width: 68, height: 118 })],
+    nowMs: 10100,
+    state
+  });
+  state = res.nextState;
+  assert.equal(res.trackedDevices[0].trackId, 'dev_1');
+  assert.equal(res.trackedDevices[0].consecutiveHits, 2);
+
+  // Frame 3: Phone moves slightly at 0.52 -> 3rd hit confirms SMART_DEVICE_DETECTED
+  res = evaluateDetectionFrame({
+    faces: [face(0.9)],
+    objects: [obj('cell phone', 0.52, { originX: 302, originY: 210, width: 68, height: 116 })],
+    nowMs: 10200,
+    state
+  });
+  state = res.nextState;
+  assert.equal(res.confirmedSmartDevice, true);
+  assert.equal(res.shouldWarn, true);
+  assert.equal(res.trackedDevices[0].stability, 'confirmed');
+
+  // Frames 4-5: Temporary missed frames (2 frames) -> track holds steady
+  for (let m = 1; m <= 2; m += 1) {
+    res = evaluateDetectionFrame({
+      faces: [face(0.9)],
+      objects: [],
+      nowMs: 10200 + m * 100,
+      state
+    });
+    state = res.nextState;
+    assert.equal(res.confirmedSmartDevice, true);
+    assert.equal(res.trackedDevices[0].stability, 'holding');
+  }
+
+  // Frame 6: Phone recovers after missed frames -> stays same trackId dev_1
+  res = evaluateDetectionFrame({
+    faces: [face(0.9)],
+    objects: [obj('cell phone', 0.48, { originX: 305, originY: 212, width: 66, height: 115 })],
+    nowMs: 10500,
+    state
+  });
+  state = res.nextState;
+  assert.equal(res.trackedDevices[0].trackId, 'dev_1');
+  assert.equal(res.trackedDevices[0].stability, 'confirmed');
+
+  // Phone genuinely disappears (>1200ms TTL) -> track expires and clears cleanly
+  res = evaluateDetectionFrame({
+    faces: [face(0.9)],
+    objects: [],
+    nowMs: 12000,
+    state
+  });
+  assert.equal(res.trackedDevices.length, 0);
+  assert.equal(res.confirmedSmartDevice, false);
+});
+
+test('ordinary rectangular objects and weak 0.43 detections never start a device track, while multiple devices track separately', () => {
+  let state = createInitialDetectionState();
+  const ordinary = [
+    obj('book', 0.95),
+    obj('notebook', 0.9),
+    obj('wallet', 0.85),
+    obj('calculator', 0.88),
+    obj('mirror', 0.8),
+    obj('cell phone', 0.43) // below 0.50 entry threshold
+  ];
+  for (let i = 0; i < 5; i += 1) {
+    const res = evaluateDetectionFrame({
+      faces: [face(0.9)],
+      objects: ordinary,
+      nowMs: 30000 + i * 100,
+      state
+    });
+    state = res.nextState;
+    assert.equal(res.trackedDevices.length, 0);
+    assert.equal(res.confirmedSmartDevice, false);
+  }
+
+  // Multiple distinct devices (phone + laptop) track with distinct IDs
+  const multi = evaluateDetectionFrame({
+    faces: [face(0.9)],
+    objects: [
+      obj('cell phone', 0.72, { originX: 60, originY: 200, width: 60, height: 110 }),
+      obj('laptop', 0.78, { originX: 360, originY: 160, width: 200, height: 150 })
+    ],
+    nowMs: 40000,
+    state: createInitialDetectionState()
+  });
+  assert.equal(multi.trackedDevices.length, 2);
+  assert.notEqual(multi.trackedDevices[0].trackId, multi.trackedDevices[1].trackId);
+  assert.equal(multi.confirmedSmartDevice, true);
 });

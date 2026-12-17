@@ -112,6 +112,8 @@ export default function ExamProctoringMonitor({
       lastDevices: 0,
       faceScores: [],
       deviceLabels: [],
+      trackedDevices: [],
+      lastDeviceTs: null,
       obstructionState: OBSTRUCTION_STATES.CLEAR,
       headDirection: 'UNKNOWN',
       sideLookSec: 0,
@@ -340,7 +342,12 @@ export default function ExamProctoringMonitor({
       metrics.objRuns += 1;
       metrics.lastDevices = result.deviceCount;
       metrics.deviceLabels = result.deviceLabels;
-      lockedObjScaleRef.current = result.deviceCount > 0 ? lastObjScaleRef.current : null;
+      metrics.trackedDevices = result.trackedDevices || [];
+      if (result.lastDeviceDetectedAtMs) {
+        metrics.lastDeviceTs = new Date(result.lastDeviceDetectedAtMs).toLocaleTimeString();
+      }
+      lockedObjScaleRef.current =
+        (result.trackedDevices?.length || 0) > 0 ? lastObjScaleRef.current : null;
       metrics.objSamples.push(objectMs);
       if (metrics.objSamples.length > 30) metrics.objSamples.shift();
 
@@ -621,6 +628,8 @@ export default function ExamProctoringMonitor({
                 devices: metrics.lastDevices,
                 faceScores: metrics.faceScores,
                 deviceLabels: metrics.deviceLabels,
+                trackedDevices: metrics.trackedDevices,
+                lastDeviceTs: metrics.lastDeviceTs,
                 obstructionState: metrics.obstructionState,
                 headDirection: metrics.headDirection,
                 sideLookSec: metrics.sideLookSec,
@@ -777,7 +786,7 @@ export default function ExamProctoringMonitor({
             worker.postMessage({
               type: 'init',
               config: {
-                minScore: DEFAULT_DETECTION_CONFIG.minDeviceConfidence
+                minScore: DEFAULT_DETECTION_CONFIG.minDeviceKeepConfidence ?? 0.36
               }
             });
             return;
@@ -916,6 +925,11 @@ export default function ExamProctoringMonitor({
             <div>
               FScores: {devDiagnostics.faceScores?.join(', ') || 'none'} | Objs: {devDiagnostics.deviceLabels?.join(', ') || 'none'}
             </div>
+            {devDiagnostics.trackedDevices?.length > 0 && (
+              <div>
+                Track: {devDiagnostics.trackedDevices[0].trackId} ({devDiagnostics.trackedDevices[0].category}:{devDiagnostics.trackedDevices[0].confidence}) | Hits:{devDiagnostics.trackedDevices[0].consecutiveHits} | {devDiagnostics.trackedDevices[0].stability} | Box:{JSON.stringify(devDiagnostics.trackedDevices[0].shortBox)}{devDiagnostics.lastDeviceTs ? ` | Last:${devDiagnostics.lastDeviceTs}` : ''}
+              </div>
+            )}
             <div>
               Warn: {devDiagnostics.lastWarnReason} ({devDiagnostics.lastWarnSource}){devDiagnostics.lastWarnTs ? ` @ ${devDiagnostics.lastWarnTs}` : ''}
             </div>

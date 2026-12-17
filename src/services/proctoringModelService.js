@@ -121,7 +121,7 @@ export const createObjectDetectorFallback = async () => {
   const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
   cachedObjectPromise = (async () => {
-    const minScore = DEFAULT_DETECTION_CONFIG.minDeviceConfidence;
+    const minScore = DEFAULT_DETECTION_CONFIG.minDeviceKeepConfidence ?? 0.36;
     for (const [url, name] of [
       [MODEL_URLS.OBJECT_LITE0_INT8, 'efficientdet_lite0_int8'],
       [MODEL_URLS.OBJECT_LITE0_FP16, 'efficientdet_lite0_fp16'],

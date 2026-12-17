@@ -1,15 +1,13 @@
 import {
-  DEVICE_DISPLAY_LABELS,
-  SUPPORTED_DEVICE_CLASSES,
   WARNING_EVENT_TYPES,
   WARNING_TEMPLATES
 } from './modelRegistry.js';
 import { OBSTRUCTION_STATES } from './obstructionAnalyzer.js';
 import { HEAD_DIRECTIONS, estimateHorizontalHeadDirection } from './headPoseEstimator.js';
+import { updateObjectTracks } from './objectTracker.js';
 import {
   deduplicateDetections,
   formatBoundingBoxes,
-  getDetectionCategory,
   getDetectionConfidence
 } from './spatialDeduplication.js';
 
@@ -24,10 +22,18 @@ export const DEFAULT_DETECTION_CONFIG = {
   multiFaceWindowSize: 5,
   multiFaceRequiredHits: 3,
 
-  // Smart device detection thresholds
+  // Smart device detection & tracking thresholds
   minDeviceConfidence: 0.50,
+  minDeviceEntryConfidence: 0.50,
+  backgroundEntryConfidence: 0.60,
+  minDeviceKeepConfidence: 0.36,
   highDeviceConfidence: 0.65,
   backgroundClassMinConfidence: 0.60,
+  confirmHitsRequired: 3,
+  maxMissedFrames: 4,
+  trackTtlMs: 1200,
+  matchIouThreshold: 0.15,
+  matchCenterDistThreshold: 0.85,
   deviceIouThreshold: 0.45,
   deviceContainmentThreshold: 0.60,
   windowSize: 4,
@@ -55,8 +61,9 @@ export const DEFAULT_DETECTION_CONFIG = {
 
 export const createInitialDetectionState = () => ({
   multiFaceWindow: [],
-  deviceWindow: [],
-  lastObjects: [],
+  deviceTracks: [],
+  nextTrackSeq: 1,
+  lastDeviceDetectedAtMs: null,
   noFaceSinceMs: null,
   obstructionSinceMs: null,
   lastObstructionState: OBSTRUCTION_STATES.CLEAR,
@@ -79,14 +86,6 @@ const pushWindowHit = (windowArr = [], hit, maxSize = 4) => {
 
 const countWindowHits = (windowArr = []) =>
   windowArr.reduce((acc, v) => acc + (v ? 1 : 0), 0);
-
-const getDeviceCategoryMinConf = (name, config) =>
-  name === 'tv' || name === 'remote' || name === 'laptop'
-    ? (config.backgroundClassMinConfidence ?? 0.58)
-    : config.minDeviceConfidence;
-
-const isSupportedDeviceCategory = (name) =>
-  SUPPORTED_DEVICE_CLASSES.includes(name) || name === 'tablet';
 
 /**
  * Centralized Detection & Warning Manager.
@@ -252,48 +251,41 @@ export const evaluateDetectionFrame = ({
     }
   }
 
-  // 3. Smart Device Detection
-  const activeObjects = hasNewObjectCycle ? objects : (state.lastObjects || []);
-  const candidateDevices = activeObjects.filter((det) =>
-    det?.categories?.some((c) => {
-      const name = String(c?.categoryName || '').toLowerCase().trim();
-      return (
-        isSupportedDeviceCategory(name) &&
-        Number(c?.score || 0) >= getDeviceCategoryMinConf(name, config)
-      );
-    })
-  );
-  const detectedDevices = deduplicateDetections(candidateDevices, {
-    iouThreshold: config.deviceIouThreshold ?? 0.45,
-    containmentThreshold: config.deviceContainmentThreshold ?? 0.60,
-    centerDistThreshold: 0.35
-  });
-  const highConfDevices = detectedDevices.filter((det) =>
-    det?.categories?.some((c) => {
-      const name = String(c?.categoryName || '').toLowerCase().trim();
-      return (
-        isSupportedDeviceCategory(name) &&
-        Number(c?.score || 0) >=
-          Math.max(config.highDeviceConfidence, getDeviceCategoryMinConf(name, config))
-      );
-    })
-  );
+  // 3. Smart Device Detection with Multi-Frame IoU Object Tracking & Hysteresis
+  let activeTracks = state.deviceTracks || [];
+  let nextTrackSeq = state.nextTrackSeq || 1;
+  let lastDeviceDetectedAtMs = state.lastDeviceDetectedAtMs || null;
 
-  let confirmedSmartDevice = false;
   if (hasNewObjectCycle) {
-    nextState.lastObjects = detectedDevices;
-    if (detectedDevices.length > 0) {
-      nextState.deviceWindow = pushWindowHit(state.deviceWindow, true, config.windowSize);
-      if (
-        highConfDevices.length > 0 ||
-        countWindowHits(nextState.deviceWindow) >= config.requiredWindowHits
-      ) {
-        confirmedSmartDevice = true;
+    const tracked = updateObjectTracks({
+      tracks: activeTracks,
+      nextTrackSeq,
+      rawObjects: objects,
+      nowMs,
+      config: {
+        minEntryConfidence: config.minDeviceEntryConfidence ?? config.minDeviceConfidence ?? 0.50,
+        backgroundEntryConfidence: config.backgroundEntryConfidence ?? config.backgroundClassMinConfidence ?? 0.60,
+        minKeepConfidence: config.minDeviceKeepConfidence ?? 0.36,
+        highDeviceConfidence: config.highDeviceConfidence ?? 0.65,
+        confirmHitsRequired: config.confirmHitsRequired ?? config.requiredWindowHits ?? 3,
+        maxMissedFrames: config.maxMissedFrames ?? 4,
+        trackTtlMs: config.trackTtlMs ?? 1200,
+        matchIouThreshold: config.matchIouThreshold ?? 0.15,
+        matchCenterDistThreshold: config.matchCenterDistThreshold ?? 0.85
       }
-    } else {
-      nextState.deviceWindow = pushWindowHit(state.deviceWindow, false, config.windowSize);
+    });
+    activeTracks = tracked.tracks;
+    nextTrackSeq = tracked.nextTrackSeq;
+    if (activeTracks.some((t) => t.missedFrames === 0)) {
+      lastDeviceDetectedAtMs = nowMs;
     }
+    nextState.deviceTracks = activeTracks;
+    nextState.nextTrackSeq = nextTrackSeq;
+    nextState.lastDeviceDetectedAtMs = lastDeviceDetectedAtMs;
   }
+
+  const confirmedTracks = activeTracks.filter((t) => t.confirmed);
+  const confirmedSmartDevice = confirmedTracks.length > 0;
 
   // 4. Centralized Warning Assembly (sorted by priority)
   const activeWarnings = [];
@@ -316,14 +308,14 @@ export const evaluateDetectionFrame = ({
   }
 
   if (confirmedSmartDevice) {
-    const topDet = detectedDevices[0];
-    const cat = getDetectionCategory(topDet);
-    const label = DEVICE_DISPLAY_LABELS[cat] || 'Smart device';
-    const score = Number(getDetectionConfidence(topDet).toFixed(2));
+    const topTrack = confirmedTracks[0];
+    const label = topTrack?.displayLabel || 'Smart device';
+    const score = Number(topTrack?.confidence || 0);
     activeWarnings.push({
       ...WARNING_TEMPLATES[WARNING_EVENT_TYPES.SMART_DEVICE_DETECTED],
       reason: `Smart device detected — ${label}.`,
       deviceCategory: label,
+      trackId: topTrack?.trackId,
       timestamp: nowMs,
       confidence: score
     });
@@ -370,12 +362,14 @@ export const evaluateDetectionFrame = ({
     faceCount,
     faceScores,
     faceBoxes,
-    deviceCount: detectedDevices.length,
-    deviceLabels: detectedDevices.map((d) => {
-      const top = d?.categories?.[0];
-      return `${top?.categoryName || 'device'}:${Number(top?.score || 0).toFixed(2)}`;
-    }),
-    deviceBoxes: formatBoundingBoxes(detectedDevices),
+    deviceCount: activeTracks.length,
+    confirmedDeviceCount: confirmedTracks.length,
+    trackedDevices: activeTracks,
+    lastDeviceDetectedAtMs,
+    deviceLabels: activeTracks.map(
+      (t) => `${t.category}:${Number(t.confidence || 0).toFixed(2)}`
+    ),
+    deviceBoxes: activeTracks.map((t) => t.shortBox).filter(Boolean),
     obstructionState: obsState,
     headDirection: nextState.lastHeadDirection,
     sideLookElapsedMs,
