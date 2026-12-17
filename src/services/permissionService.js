@@ -322,8 +322,13 @@ export const ROUTE_PERMISSIONS = {
  * @returns {{ allowed: boolean, reason?: string, code?: string, requiredRole?: string, requiredPermission?: string }}
  */
 export const canAccessRoute = (path, profileData, user) => {
-  // Public, dynamic student activity routes, and admin invitation acceptance routes
-  if (path.startsWith('/activity/') || path.startsWith('/invite/admin/')) {
+  // Public, dynamic student activity routes, admin invitation routes, and shared answer sheet routes
+  if (
+    path.startsWith('/activity/') ||
+    path.startsWith('/invite/admin/') ||
+    path.startsWith('/shared-papers/') ||
+    path.startsWith('/shared-paper/')
+  ) {
     return { allowed: true };
   }
   if (['/login', '/register', '/verify-email', '/complete-profile'].includes(path)) {

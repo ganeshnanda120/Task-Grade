@@ -1,5 +1,11 @@
 import { useState } from 'react';
 import AdminNamesSection from './AdminNamesSection';
+import {
+  TAB_CHANGE_ACTIONS,
+  TAB_CHANGE_ACTION_OPTIONS,
+  normalizeExamMonitoring,
+  validateExamMonitoring
+} from '../../utils/examMonitoringUtils';
 
 const TIME_CONFIG_OPTIONS = [
   { id: 'individual_question', label: 'Individual question time' },
@@ -551,6 +557,11 @@ export default function Step2BasicInfo({
           });
         }
       }
+    }
+
+    const monitoringCheck = validateExamMonitoring(formData.examMonitoring);
+    if (!monitoringCheck.valid) {
+      newErrors.examMonitoringPause = monitoringCheck.error;
     }
 
     setErrors(newErrors);
@@ -1635,6 +1646,199 @@ export default function Step2BasicInfo({
           </label>
         </div>
       </div>
+
+      {/* SINGLE CARD: EXAM MONITORING & RESTRICTIONS */}
+      {(() => {
+        const monitoring = normalizeExamMonitoring(formData.examMonitoring);
+        const updateMonitoring = (patch) => {
+          const next = normalizeExamMonitoring({
+            ...monitoring,
+            ...patch
+          });
+          handleInputChange('examMonitoring', next);
+          if (errors.examMonitoringPause) {
+            setErrors((prev) => {
+              const copy = { ...prev };
+              delete copy.examMonitoringPause;
+              return copy;
+            });
+          }
+        };
+
+        const updatePauseField = (field, rawVal) => {
+          const cleaned = rawVal === '' ? '' : rawVal.replace(/[^\d]/g, '');
+          const nextRaw = {
+            ...monitoring,
+            pauseDuration: {
+              ...(formData.examMonitoring?.pauseDuration ?? monitoring.pauseDuration),
+              [field]: cleaned
+            }
+          };
+          handleInputChange('examMonitoring', nextRaw);
+          if (errors.examMonitoringPause) {
+            setErrors((prev) => {
+              const copy = { ...prev };
+              delete copy.examMonitoringPause;
+              return copy;
+            });
+          }
+        };
+
+        const rawMinutes = formData.examMonitoring?.pauseDuration?.minutes ?? monitoring.pauseDuration.minutes;
+        const rawSeconds = formData.examMonitoring?.pauseDuration?.seconds ?? monitoring.pauseDuration.seconds;
+
+        return (
+          <div className="form-card-section exam-monitoring-card">
+            <h3 className="section-subtitle mb-1">Exam Monitoring &amp; Restrictions</h3>
+            <p className="text-xs text-muted mb-4">
+              Configure examination monitoring and participant restrictions for this activity.
+            </p>
+
+            {/* 1. Face Detection & Smart Device Detection */}
+            <div className="monitoring-item-block">
+              <div className="toggle-switch-row">
+                <div className="toggle-info">
+                  <span className="toggle-title">1. Face Detection &amp; Smart Device Detection</span>
+                  <span className="toggle-desc">
+                    Detect multiple faces, missing face, and supported suspicious smart devices using local on-device detection.
+                  </span>
+                </div>
+                <label className="switch">
+                  <input
+                    type="checkbox"
+                    checked={monitoring.faceAndDeviceDetection}
+                    onChange={(e) => updateMonitoring({ faceAndDeviceDetection: e.target.checked })}
+                  />
+                  <span className="slider round"></span>
+                </label>
+              </div>
+            </div>
+
+            {/* 2. Restrict Tab Change */}
+            <div className="monitoring-item-block pt-3 border-top">
+              <div className="toggle-switch-row">
+                <div className="toggle-info">
+                  <span className="toggle-title">2. Restrict Tab Change</span>
+                  <span className="toggle-desc">
+                    Control what happens when a participant switches tabs, leaves, or exits the examination.
+                  </span>
+                </div>
+                <label className="switch">
+                  <input
+                    type="checkbox"
+                    checked={monitoring.restrictTabChange}
+                    onChange={(e) => {
+                      const enabled = e.target.checked;
+                      updateMonitoring({
+                        restrictTabChange: enabled,
+                        tabChangeAction: enabled
+                          ? (monitoring.tabChangeAction || TAB_CHANGE_ACTIONS.RESUME_EXISTING)
+                          : monitoring.tabChangeAction
+                      });
+                    }}
+                  />
+                  <span className="slider round"></span>
+                </label>
+              </div>
+
+              {monitoring.restrictTabChange && (
+                <div className="tab-restriction-actions-box mt-3">
+                  <span className="form-label text-xs font-bold block mb-2">
+                    Select Action After Tab Change / Exit
+                  </span>
+
+                  <div className="tab-actions-radio-list">
+                    {TAB_CHANGE_ACTION_OPTIONS.map((opt) => {
+                      const isSelected = monitoring.tabChangeAction === opt.id;
+                      return (
+                        <div key={opt.id} className={`tab-action-radio-card ${isSelected ? 'selected' : ''}`}>
+                          <label className="tab-action-radio-label">
+                            <input
+                              type="radio"
+                              name="tabChangeAction"
+                              value={opt.id}
+                              checked={isSelected}
+                              onChange={() => updateMonitoring({ tabChangeAction: opt.id })}
+                            />
+                            <div className="tab-action-radio-text">
+                              <strong className="text-sm text-dark block">{opt.label}</strong>
+                              <span className="text-xs text-muted block mt-0.5">{opt.description}</span>
+                            </div>
+                          </label>
+
+                          {opt.id === TAB_CHANGE_ACTIONS.PAUSE_ACTIVITY && isSelected && (
+                            <div className="pause-duration-box mt-3">
+                              <span className="form-label text-xs font-bold block mb-2">
+                                Set Pause Duration
+                              </span>
+                              <div className="pause-duration-inputs">
+                                <div className="form-group mb-0">
+                                  <label className="form-label text-xs" htmlFor="pause-minutes-input">
+                                    Minutes
+                                  </label>
+                                  <input
+                                    type="number"
+                                    id="pause-minutes-input"
+                                    className="form-input"
+                                    min="0"
+                                    step="1"
+                                    inputMode="numeric"
+                                    value={rawMinutes}
+                                    onChange={(e) => updatePauseField('minutes', e.target.value)}
+                                  />
+                                </div>
+                                <div className="form-group mb-0">
+                                  <label className="form-label text-xs" htmlFor="pause-seconds-input">
+                                    Seconds (0–59)
+                                  </label>
+                                  <input
+                                    type="number"
+                                    id="pause-seconds-input"
+                                    className="form-input"
+                                    min="0"
+                                    max="59"
+                                    step="1"
+                                    inputMode="numeric"
+                                    value={rawSeconds}
+                                    onChange={(e) => updatePauseField('seconds', e.target.value)}
+                                  />
+                                </div>
+                              </div>
+                              {errors.examMonitoringPause && (
+                                <span className="field-error-text mt-2 block">{errors.examMonitoringPause}</span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 3. Turn Off Paste */}
+            <div className="monitoring-item-block pt-3 border-top">
+              <div className="toggle-switch-row">
+                <div className="toggle-info">
+                  <span className="toggle-title">3. Turn Off Paste</span>
+                  <span className="toggle-desc">
+                    Prevent participants from pasting text into examination answer fields.
+                  </span>
+                </div>
+                <label className="switch">
+                  <input
+                    type="checkbox"
+                    checked={monitoring.turnOffPaste}
+                    onChange={(e) => updateMonitoring({ turnOffPaste: e.target.checked })}
+                  />
+                  <span className="slider round"></span>
+                </label>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
       </fieldset>
 
       {/* Cancel Basic Info Confirmation Dialog Modal */}

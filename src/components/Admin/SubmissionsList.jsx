@@ -1,5 +1,5 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
-import { getAdminSubmissions, getAdminActivities } from '../../services/adminService';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { getAdminSubmissionsPage, getAdminActivities, SUBMISSIONS_PAGE_SIZE } from '../../services/adminService';
 import { subscribeActivityById } from '../../services/activityService';
 import {
   ACTIVITY_PERMISSIONS,
@@ -15,8 +15,11 @@ import {
   restoreDeletedSubmission,
   permanentlyDeleteSubmission
 } from '../../services/evaluationService';
+import { getBlockedAttemptsForActivity } from '../../services/examAttemptService';
 import SubmissionChecker from './SubmissionChecker';
 import ActivityAccessDenied from './ActivityAccessDenied';
+import { AnswerSheetShareWizardModal, ShareManagementModal } from './AnswerSheetShareModals';
+import { SHARE_TYPES } from '../../services/answerSheetShareService';
 
 export default function SubmissionsList({ user, onBack, filterActivityId }) {
   const [submissions, setSubmissions] = useState([]);
@@ -41,6 +44,13 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
   const [actionBusyId, setActionBusyId] = useState('');
   const [actionNotice, setActionNotice] = useState(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [blockedAttempts, setBlockedAttempts] = useState([]);
+  const [submissionsCursor, setSubmissionsCursor] = useState(null);
+  const [hasMoreSubmissions, setHasMoreSubmissions] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [shareWizardConfig, setShareWizardConfig] = useState(null);
+  const [showShareManageModal, setShowShareManageModal] = useState(false);
+  const loadSeqRef = useRef(0);
 
   useEffect(() => {
     if (!openSubMenuId) return () => {};
@@ -54,32 +64,128 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
 
   const loadSubmissionsData = useCallback(async () => {
     if (!user?.uid) return;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
+    setSubmissionsCursor(null);
+    setHasMoreSubmissions(false);
     setNowMs(Date.now());
     setAccessDeniedMessage('');
     try {
-      const [subList, actList] = await Promise.all([
-        getAdminSubmissions(user.uid, filterActivityId),
-        getAdminActivities(user.uid)
+      const [pageResult, actList, blockedList] = await Promise.all([
+        getAdminSubmissionsPage({
+          adminUid: user.uid,
+          targetActivityId: filterActivityId,
+          pageSize: SUBMISSIONS_PAGE_SIZE
+        }),
+        getAdminActivities(user.uid),
+        filterActivityId && filterActivityId !== 'all'
+          ? getBlockedAttemptsForActivity(filterActivityId)
+          : Promise.resolve([])
       ]);
+      if (seq !== loadSeqRef.current) return;
+      setBlockedAttempts(blockedList || []);
 
       const aMap = {};
       (actList || []).forEach((a) => {
         aMap[a.activityId] = a;
       });
 
-      setSubmissions(subList || []);
+      setSubmissions(pageResult?.items || []);
+      setSubmissionsCursor(pageResult?.nextCursor || null);
+      setHasMoreSubmissions(Boolean(pageResult?.hasMore));
       setActivitiesMap(aMap);
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       if (err.message?.startsWith('Unauthorized:')) {
         setAccessDeniedMessage(err.message);
       } else {
         console.warn("Load admin submissions error:", err);
       }
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [user, filterActivityId]);
+
+  useEffect(() => {
+    if (!user?.uid) return () => {};
+    const handleVisibilityRefresh = () => {
+      if (document.visibilityState === 'visible' && !selectedSubmission) {
+        loadSubmissionsData();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityRefresh);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityRefresh);
+  }, [user?.uid, selectedSubmission, loadSubmissionsData]);
+
+  const handleLoadMoreSubmissions = useCallback(async () => {
+    if (!user?.uid || !hasMoreSubmissions || !submissionsCursor || loadingMore) return;
+    const seq = loadSeqRef.current;
+    setLoadingMore(true);
+    try {
+      const nextPage = await getAdminSubmissionsPage({
+        adminUid: user.uid,
+        targetActivityId: filterActivityId,
+        pageSize: SUBMISSIONS_PAGE_SIZE,
+        cursorDoc: submissionsCursor
+      });
+      if (seq !== loadSeqRef.current) return;
+
+      setSubmissions((prev) => {
+        const merged = new Map(prev.map((item) => [item.submissionId, item]));
+        (nextPage?.items || []).forEach((item) => {
+          if (item?.submissionId) {
+            merged.set(item.submissionId, item);
+          }
+        });
+        return Array.from(merged.values());
+      });
+      setSubmissionsCursor(nextPage?.nextCursor || null);
+      setHasMoreSubmissions(Boolean(nextPage?.hasMore));
+    } catch (err) {
+      console.warn('Load more submissions error:', err);
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [user, filterActivityId, hasMoreSubmissions, submissionsCursor, loadingMore]);
+
+  // When searching, filtering by status, or sorting by non-default field,
+  // automatically fetch remaining pages up to a safe cap (250 items) so typical
+  // activities filter completely without loading thousands of docs into memory.
+  useEffect(() => {
+    let active = true;
+    const MAX_AUTO_FILTER_ITEMS = 250;
+    const needsFullDataset =
+      activeFilter !== 'all' ||
+      searchQuery.trim() !== '' ||
+      sortBy !== 'Submission Time';
+    if (
+      needsFullDataset &&
+      hasMoreSubmissions &&
+      !loading &&
+      !loadingMore &&
+      submissionsCursor &&
+      submissions.length < MAX_AUTO_FILTER_ITEMS
+    ) {
+      Promise.resolve().then(() => {
+        if (active) handleLoadMoreSubmissions();
+      });
+    }
+    return () => {
+      active = false;
+    };
+  }, [
+    activeFilter,
+    searchQuery,
+    sortBy,
+    hasMoreSubmissions,
+    loading,
+    loadingMore,
+    submissionsCursor,
+    submissions.length,
+    handleLoadMoreSubmissions
+  ]);
 
   useEffect(() => {
     if (!filterActivityId || filterActivityId === 'all') return () => {};
@@ -160,11 +266,16 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
     setOpenSubMenuId(null);
     setActionBusyId(sub.submissionId);
     try {
-      await quickPublishSubmissionResult(sub.submissionId, {
+      const updated = await quickPublishSubmissionResult(sub.submissionId, {
         uid: user?.uid,
         name: user?.displayName || currentActivity?.adminName || 'Admin'
       });
-      await loadSubmissionsData();
+      setSubmissions((prev) =>
+        prev.map((item) => (item.submissionId === sub.submissionId ? { ...item, ...updated } : item))
+      );
+      setSelectedSubmission((prev) =>
+        prev?.submissionId === sub.submissionId ? { ...prev, ...updated } : prev
+      );
       setActionNotice({ type: 'success', message: 'Result published successfully.' });
       setTimeout(() => setActionNotice(null), 3000);
     } catch (err) {
@@ -178,11 +289,16 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
     setOpenSubMenuId(null);
     setActionBusyId(sub.submissionId);
     try {
-      await unpublishSubmissionResult(sub.submissionId, {
+      const updated = await unpublishSubmissionResult(sub.submissionId, {
         uid: user?.uid,
         name: user?.displayName || currentActivity?.adminName || 'Admin'
       });
-      await loadSubmissionsData();
+      setSubmissions((prev) =>
+        prev.map((item) => (item.submissionId === sub.submissionId ? { ...item, ...updated } : item))
+      );
+      setSelectedSubmission((prev) =>
+        prev?.submissionId === sub.submissionId ? { ...prev, ...updated } : prev
+      );
       setActionNotice({ type: 'success', message: 'Result unpublished.' });
       setTimeout(() => setActionNotice(null), 3000);
     } catch (err) {
@@ -196,11 +312,16 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
     setOpenSubMenuId(null);
     setActionBusyId(sub.submissionId);
     try {
-      await softDeleteSubmission(sub.submissionId, {
+      const updated = await softDeleteSubmission(sub.submissionId, {
         uid: user?.uid,
         name: user?.displayName || currentActivity?.adminName || 'Admin'
       });
-      await loadSubmissionsData();
+      setSubmissions((prev) =>
+        prev.map((item) => (item.submissionId === sub.submissionId ? { ...item, ...updated } : item))
+      );
+      setSelectedSubmission((prev) =>
+        prev?.submissionId === sub.submissionId ? null : prev
+      );
       setActionNotice({ type: 'success', message: 'Submission moved to Trash (kept for 30 days).' });
       setTimeout(() => setActionNotice(null), 3000);
     } catch (err) {
@@ -213,11 +334,13 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
   const handleRestoreFromTrash = async (sub) => {
     setActionBusyId(sub.submissionId);
     try {
-      await restoreDeletedSubmission(sub.submissionId, {
+      const updated = await restoreDeletedSubmission(sub.submissionId, {
         uid: user?.uid,
         name: user?.displayName || currentActivity?.adminName || 'Admin'
       });
-      await loadSubmissionsData();
+      setSubmissions((prev) =>
+        prev.map((item) => (item.submissionId === sub.submissionId ? { ...item, ...updated } : item))
+      );
     } catch (err) {
       setActionNotice({ type: 'error', message: err.message || 'Failed to restore submission.' });
     } finally {
@@ -232,7 +355,10 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
         uid: user?.uid,
         name: user?.displayName || currentActivity?.adminName || 'Admin'
       });
-      await loadSubmissionsData();
+      setSubmissions((prev) => prev.filter((item) => item.submissionId !== sub.submissionId));
+      setSelectedSubmission((prev) =>
+        prev?.submissionId === sub.submissionId ? null : prev
+      );
     } catch (err) {
       setActionNotice({ type: 'error', message: err.message || 'Failed to permanently delete submission.' });
     } finally {
@@ -346,6 +472,32 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
         )}
 
         <div className="flex-align-center gap-2">
+          {currentActivity && (
+            <>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() =>
+                  setShareWizardConfig({
+                    mode: SHARE_TYPES.COMMON,
+                    submission: null,
+                    statusLabel: 'All'
+                  })
+                }
+                title="Share All Participants' Answer Sheets"
+              >
+                Share All Papers
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setShowShareManageModal(true)}
+                title="Manage Answer Sheet Sharing Links & Audit History"
+              >
+                Manage Links
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="btn-icon-square"
@@ -393,6 +545,36 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
       {actionNotice && (
         <div className={`alert ${actionNotice.type === 'error' ? 'alert-error' : 'alert-success'} mb-3 py-2 px-3 text-xs`}>
           <span>{actionNotice.message}</span>
+        </div>
+      )}
+
+      {/* Activity-Specific Blocked Participants (Tab Change / Exit Restriction) */}
+      {blockedAttempts.length > 0 && (
+        <div className="blocked-participants-banner mb-4">
+          <div className="flex-between align-center mb-2">
+            <strong className="text-xs font-extrabold text-danger uppercase">
+              Blocked Participants ({blockedAttempts.length})
+            </strong>
+          </div>
+          <div className="flex flex-col gap-2">
+            {blockedAttempts.map((b) => (
+              <div key={b.participantUid} className="blocked-participant-row">
+                <div>
+                  <strong className="text-sm text-dark">{b.participantName || 'Participant'}</strong>
+                  <span className="text-xs text-muted block">
+                    {b.participantEmail || b.participantUid}
+                  </span>
+                </div>
+                <div className="blocked-row-meta">
+                  <span className="eval-status-badge-tri eval-pill-not-evaluated">BLOCKED</span>
+                  <span className="text-xs text-muted">
+                    {b.blockedReason || 'Tab Change / Examination Exit'}
+                    {b.blockedAt ? ` • ${new Date(b.blockedAt).toLocaleString()}` : ''}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 
@@ -676,7 +858,22 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
                             setSelectedSubmission(sub);
                           }}
                         >
-                          View Submission
+                          View & Check Paper
+                        </button>
+
+                        <button
+                          type="button"
+                          className="three-dots-item sub-menu-black"
+                          onClick={() => {
+                            setOpenSubMenuId(null);
+                            setShareWizardConfig({
+                              mode: SHARE_TYPES.INDIVIDUAL,
+                              submission: sub,
+                              statusLabel: evalStatus === 'completed' ? 'Checked' : 'Unchecked'
+                            });
+                          }}
+                        >
+                          Share Answer Sheet
                         </button>
 
                         {!isPublished ? (
@@ -718,6 +915,19 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
               </div>
             );
           })}
+
+          {hasMoreSubmissions && (
+            <div className="flex-center mt-4">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={handleLoadMoreSubmissions}
+                disabled={loadingMore}
+              >
+                {loadingMore ? 'Loading more...' : 'Load More Submissions'}
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -829,6 +1039,25 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
           onGraded={() => {
             loadSubmissionsData();
           }}
+        />
+      )}
+
+      {shareWizardConfig && currentActivity && (
+        <AnswerSheetShareWizardModal
+          mode={shareWizardConfig.mode}
+          activity={currentActivity}
+          submission={shareWizardConfig.submission}
+          submissionStatusLabel={shareWizardConfig.statusLabel}
+          user={user}
+          onClose={() => setShareWizardConfig(null)}
+        />
+      )}
+
+      {showShareManageModal && currentActivity && (
+        <ShareManagementModal
+          activity={currentActivity}
+          user={user}
+          onClose={() => setShowShareManageModal(false)}
         />
       )}
     </div>

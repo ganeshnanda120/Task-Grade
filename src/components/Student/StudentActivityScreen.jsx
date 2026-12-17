@@ -3,8 +3,24 @@ import { collection, query, where, getDocs } from 'firebase/firestore';
 import { db } from '../../firebase';
 import { getActivityById } from '../../services/activityService';
 import { isActivityOwner, hasActivityPermission } from '../../services/activityPermissionService';
-import { submitStudentActivity } from '../../services/submissionService';
+import {
+  submitStudentActivity,
+  getActivityParticipantCount,
+  hasParticipantSlot,
+  resolveEffectiveParticipantLimit,
+  ensureParticipantSlotWithinLimit
+} from '../../services/submissionService';
 import { syncServerTime, getSynchronizedTime, parseActivityTime } from '../../services/timeSyncService';
+import {
+  getParticipantAttempt,
+  subscribeParticipantAttempt,
+  completeReRegistrationAttempt,
+  completeRestartAttempt,
+  resumeFromPauseAttempt,
+  markAttemptSubmitted,
+  clearLocalAttemptAndSession
+} from '../../services/examAttemptService';
+import { ATTEMPT_STATUSES, normalizeExamMonitoring } from '../../utils/examMonitoringUtils';
 import { normalizeActivityQuestions } from '../../utils/questionUtils';
 import StudentAttendancePaper from './StudentAttendancePaper';
 import StudentSubmissionResult from './StudentSubmissionResult';
@@ -20,6 +36,17 @@ export default function StudentActivityScreen({
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
   const [limitReached, setLimitReached] = useState(null);
+  const [attemptState, setAttemptState] = useState(null);
+  const [reRegBusy, setReRegBusy] = useState(false);
+  const [reRegError, setReRegError] = useState('');
+  const [cameraConsentReady, setCameraConsentReady] = useState(false);
+  const [cameraDeniedError, setCameraDeniedError] = useState('');
+  const [checkingCamera, setCheckingCamera] = useState(false);
+
+  const examMonitoring = useMemo(
+    () => normalizeExamMonitoring(activity?.examMonitoring),
+    [activity]
+  );
 
   const isPreviewQuery = useMemo(() => {
     if (typeof window === 'undefined') return false;
@@ -202,37 +229,46 @@ export default function StudentActivityScreen({
                 alreadySubmitted = true;
                 setSubmittedData(foundExistingSub);
                 setScreenFlow('submitted');
+              } else if (user?.uid && isMounted) {
+                // Load authoritative server attempt state for monitoring/restriction recovery
+                const existingAttempt = await getParticipantAttempt(activityId, user.uid);
+                if (existingAttempt && isMounted) {
+                  setAttemptState(existingAttempt);
+                  if (existingAttempt.attemptStatus === ATTEMPT_STATUSES.RESTART_REQUIRED) {
+                    clearLocalAttemptAndSession(activityId, user.uid);
+                    setSelectedSectionId(null);
+                    setSelectedSectionName(null);
+                    const pCfg = data.participantForm || [];
+                    setScreenFlow(pCfg.length > 0 ? 'participant_form' : 'landing');
+                  } else if (
+                    existingAttempt.attemptStatus === ATTEMPT_STATUSES.IN_PROGRESS &&
+                    existingAttempt.savedAnswers &&
+                    Object.keys(existingAttempt.savedAnswers).length > 0
+                  ) {
+                    if (existingAttempt.participantData) {
+                      setParticipantValues((prev) => ({ ...prev, ...existingAttempt.participantData }));
+                    }
+                    if (existingAttempt.selectedSectionId) {
+                      setSelectedSectionId(existingAttempt.selectedSectionId);
+                      setSelectedSectionName(existingAttempt.selectedSectionName || null);
+                    }
+                    setScreenFlow('attending');
+                  }
+                }
               }
             } catch (chkErr) {
               console.warn("Existing submission check notice:", chkErr.message);
             }
 
-            // Enforce participant limit (blank/empty defaults to 100)
+            // Enforce participant limit using server-side aggregate summary (blank/empty defaults to 100)
             if (!alreadySubmitted && isMounted) {
-              const parsedLimit = parseInt(data.participantLimit, 10);
-              const effectiveLimit = !isNaN(parsedLimit) && parsedLimit > 0 ? parsedLimit : 100;
+              const effectiveLimit = resolveEffectiveParticipantLimit(data);
               try {
-                const seenIds = new Set();
-                try {
-                  const countSnap = await getDocs(
-                    query(collection(db, 'submissions'), where('activityId', '==', activityId))
-                  );
-                  countSnap.forEach((d) => seenIds.add(d.id));
-                } catch {
-                  // Ignore Firestore read error if restricted
-                }
-                const localSubKeys = Object.keys(localStorage).filter((k) => k.startsWith('quizora_sub_'));
-                localSubKeys.forEach((key) => {
-                  try {
-                    const item = JSON.parse(localStorage.getItem(key) || '{}');
-                    if (item.activityId === activityId) {
-                      seenIds.add(item.submissionId || key);
-                    }
-                  } catch {
-                    // Ignore
-                  }
-                });
-                if (seenIds.size >= effectiveLimit && isMounted) {
+                const [count, alreadyHasSlot] = await Promise.all([
+                  getActivityParticipantCount(activityId),
+                  user?.uid ? hasParticipantSlot(activityId, user.uid) : Promise.resolve(false)
+                ]);
+                if (!alreadyHasSlot && count >= effectiveLimit && isMounted) {
                   setLimitReached(effectiveLimit);
                 }
               } catch {
@@ -255,6 +291,57 @@ export default function StudentActivityScreen({
       isMounted = false;
     };
   }, [activityId, user, isPreviewQuery]);
+
+  // Real-time attempt subscription & auto-resume when pause countdown expires
+  useEffect(() => {
+    if (!activityId || !user?.uid || isAuthorizedAdminPreview) return () => {};
+    return subscribeParticipantAttempt(activityId, user.uid, (freshAttempt) => {
+      if (!freshAttempt) return;
+      setAttemptState(freshAttempt);
+      if (freshAttempt.attemptStatus === ATTEMPT_STATUSES.RESTART_REQUIRED) {
+        clearLocalAttemptAndSession(activityId, user.uid);
+        setSelectedSectionId(null);
+        setSelectedSectionName(null);
+        const pCfg = activity?.participantForm || [];
+        setScreenFlow(pCfg.length > 0 ? 'participant_form' : 'landing');
+      }
+    });
+  }, [activityId, user?.uid, isAuthorizedAdminPreview, activity?.participantForm]);
+
+  // Auto-resume from PAUSED state once server-synchronized pauseEndsAtMs elapses
+  useEffect(() => {
+    if (
+      isAuthorizedAdminPreview ||
+      !activityId ||
+      !user?.uid ||
+      attemptState?.attemptStatus !== ATTEMPT_STATUSES.PAUSED
+    ) {
+      return;
+    }
+    const endsMs = Number(attemptState.pauseEndsAtMs || 0);
+    if (endsMs > 0 && syncedTimestamp >= endsMs) {
+      resumeFromPauseAttempt(activityId, user.uid).then((resumed) => {
+        if (resumed) {
+          setAttemptState(resumed);
+          if (resumed.participantData) {
+            setParticipantValues((prev) => ({ ...prev, ...resumed.participantData }));
+          }
+          if (resumed.selectedSectionId) {
+            setSelectedSectionId(resumed.selectedSectionId);
+            setSelectedSectionName(resumed.selectedSectionName || null);
+          }
+          setScreenFlow('attending');
+        }
+      });
+    }
+  }, [
+    isAuthorizedAdminPreview,
+    activityId,
+    user?.uid,
+    attemptState?.attemptStatus,
+    attemptState?.pauseEndsAtMs,
+    syncedTimestamp
+  ]);
 
   // Log password protection check
   useEffect(() => {
@@ -340,7 +427,7 @@ export default function StudentActivityScreen({
   };
 
   // Validate Participant Form and Start Exam
-  const handleStartExamFlow = () => {
+  const handleStartExamFlow = async () => {
     if (requiresPasswordVerification) {
       return;
     }
@@ -385,12 +472,33 @@ export default function StudentActivityScreen({
         return;
       }
 
-      // All participant details are valid -> enter questions attendance directly
+      // All participant details are valid -> claim participant slot & enter questions attendance
+      if (user?.uid) {
+        const slotCheck = await ensureParticipantSlotWithinLimit(activityId, user.uid, activity);
+        if (slotCheck && slotCheck.allowed === false) {
+          if (slotCheck.migrationInProgress) {
+            alert('Activity participant records are currently being synchronized. Please try again in a moment.');
+          } else {
+            setLimitReached(slotCheck.limitReached);
+          }
+          return;
+        }
+      }
+      if (attemptState?.attemptStatus === ATTEMPT_STATUSES.RESTART_REQUIRED && user?.uid) {
+        completeRestartAttempt(activityId, user.uid).then((fresh) => {
+          if (fresh) setAttemptState(fresh);
+        });
+      }
       setScreenFlow('attending');
       return;
     }
 
     // Fallback
+    if (attemptState?.attemptStatus === ATTEMPT_STATUSES.RESTART_REQUIRED && user?.uid) {
+      completeRestartAttempt(activityId, user.uid).then((fresh) => {
+        if (fresh) setAttemptState(fresh);
+      });
+    }
     setScreenFlow('attending');
   };
 
@@ -458,6 +566,7 @@ export default function StudentActivityScreen({
         isAutoSubmit
       });
 
+      await markAttemptSubmitted(activityId, user.uid);
       setSubmittedData(result);
       if (isAutoSubmit) {
         setExpiredReason("This activity has reached its end time. Your valid answers have been automatically saved and submitted.");
@@ -717,6 +826,179 @@ export default function StudentActivityScreen({
     );
   }
 
+  // 3.4 Activity-Specific BLOCKED Screen (Option 4)
+  if (!isAuthorizedAdminPreview && attemptState?.attemptStatus === ATTEMPT_STATUSES.BLOCKED) {
+    return (
+      <div className="student-access-viewport fade-in">
+        <div className="student-access-container">
+          <div className="access-brand-header text-center mb-6">
+            <img src={logoImg} alt="Task Grade" className="access-brand-logo" />
+            <h2 className="access-brand-title">Task Grade</h2>
+          </div>
+
+          <div className="access-status-card blocked-restriction-card text-center">
+            <div className="blocked-icon-circle mx-auto mb-4">⛔</div>
+            <h2 className="text-2xl font-extrabold text-danger mb-2">
+              YOU HAVE BEEN BLOCKED FROM THIS ACTIVITY!
+            </h2>
+            <p className="text-dark text-sm font-medium mb-4">
+              Your access to this activity has been restricted by the examination rules.
+            </p>
+            <p className="text-xs text-muted mb-6">
+              Reason: {attemptState.blockedReason || 'Tab Change / Examination Exit'}
+            </p>
+            <button
+              type="button"
+              className="btn btn-secondary btn-lg w-full"
+              onClick={() => {
+                if (onNavigateHome) onNavigateHome();
+                else window.location.href = '/dashboard';
+              }}
+            >
+              Return to Dashboard
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 3.4.1 Examination PAUSED Screen (Option 3)
+  if (!isAuthorizedAdminPreview && attemptState?.attemptStatus === ATTEMPT_STATUSES.PAUSED) {
+    const pauseRemainingSec = Math.max(
+      0,
+      Math.ceil((Number(attemptState.pauseEndsAtMs || 0) - syncedTimestamp) / 1000)
+    );
+    const pMin = String(Math.floor(pauseRemainingSec / 60)).padStart(2, '0');
+    const pSec = String(pauseRemainingSec % 60).padStart(2, '0');
+
+    return (
+      <div className="student-access-viewport fade-in">
+        <div className="student-access-container">
+          <div className="access-brand-header text-center mb-6">
+            <img src={logoImg} alt="Task Grade" className="access-brand-logo" />
+            <h2 className="access-brand-title">Task Grade</h2>
+          </div>
+
+          <div className="access-status-card text-center">
+            <div className="pause-badge-pill mb-4">⏸ PAUSED</div>
+            <h2 className="text-2xl font-extrabold text-dark mb-2">
+              EXAMINATION PAUSED
+            </h2>
+            <p className="text-muted text-sm mb-6">
+              Your examination has been temporarily paused because a tab change or exit was detected.
+            </p>
+
+            <div className="pause-countdown-card mb-6">
+              <span className="text-xs font-bold uppercase text-muted block mb-1">
+                Remaining Pause Duration
+              </span>
+              <div className="pause-countdown-digits font-mono">
+                {pMin}:{pSec}
+              </div>
+              <span className="text-xs text-muted block mt-2">
+                Your saved answers and examination time are preserved. You will resume automatically when the countdown reaches zero.
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // 3.4.2 Re-registration & Continue Screen (Option 1)
+  if (!isAuthorizedAdminPreview && attemptState?.attemptStatus === ATTEMPT_STATUSES.RE_REGISTRATION_REQUIRED) {
+    const participantConfig = activity?.participantForm || [];
+    const handleCompleteReRegistration = async (e) => {
+      e.preventDefault();
+      setReRegError('');
+      const errs = {};
+      participantConfig.forEach((field) => {
+        const isRequired = field.isOptional !== true;
+        const val = participantValues[field.label || field.id];
+        if (isRequired && (!val || !String(val).trim())) {
+          errs[field.label || field.id] = `${field.label || 'This field'} is required.`;
+        }
+      });
+      if (Object.keys(errs).length > 0) {
+        setFormErrors(errs);
+        return;
+      }
+
+      setReRegBusy(true);
+      try {
+        const resumed = await completeReRegistrationAttempt(activityId, user.uid, participantValues);
+        setAttemptState(resumed);
+        if (resumed?.selectedSectionId) {
+          setSelectedSectionId(resumed.selectedSectionId);
+          setSelectedSectionName(resumed.selectedSectionName || null);
+        }
+        setScreenFlow('attending');
+      } catch (err) {
+        setReRegError(err.message || 'Verification failed. Please try again.');
+      } finally {
+        setReRegBusy(false);
+      }
+    };
+
+    return (
+      <div className="student-access-viewport fade-in">
+        <div className="student-access-container" style={{ maxWidth: '580px' }}>
+          <div className="access-brand-header text-center mb-6">
+            <img src={logoImg} alt="Task Grade" className="access-brand-logo" />
+            <h2 className="access-brand-title">Task Grade</h2>
+          </div>
+
+          <div className="access-status-card bg-white p-6 rounded-2xl shadow-lg border">
+            <h2 className="text-xl font-extrabold text-dark mb-2">
+              Re-registration &amp; Account Verification Required
+            </h2>
+            <p className="text-xs text-muted mb-4">
+              A tab change or exit was detected. Verify with the same Task Grade account (<strong>{user?.email}</strong>) to continue from the exact question and saved progress where you left off.
+            </p>
+
+            {reRegError && (
+              <div className="alert alert-error mb-3 text-xs">
+                <span>{reRegError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleCompleteReRegistration} className="flex flex-col gap-3">
+              {participantConfig.map((field) => {
+                const key = field.label || field.id;
+                const isReq = field.isOptional !== true;
+                return (
+                  <div key={field.id || key} className="form-group mb-0 text-left">
+                    <label className="form-label text-xs font-bold">
+                      {field.label} {isReq && <span className="req-star">*</span>}
+                    </label>
+                    <input
+                      type="text"
+                      className="form-input"
+                      value={participantValues[key] || ''}
+                      onChange={(e) => handleParticipantChange(key, e.target.value)}
+                    />
+                    {formErrors[key] && (
+                      <span className="field-error-text">{formErrors[key]}</span>
+                    )}
+                  </div>
+                );
+              })}
+
+              <button
+                type="submit"
+                className="btn btn-primary btn-lg w-full mt-2"
+                disabled={reRegBusy}
+              >
+                {reRegBusy ? 'Verifying & Restoring Progress...' : 'Verify & Continue Examination →'}
+              </button>
+            </form>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   // 3.5 Participant Limit Reached Screen
   if (limitReached && !isAuthorizedAdminPreview && screenFlow !== 'submitted') {
     return (
@@ -823,16 +1105,93 @@ export default function StudentActivityScreen({
 
   // 5. Active Questions Attendance Screen
   if (screenFlow === 'attending') {
+    if (!isAuthorizedAdminPreview && examMonitoring.faceAndDeviceDetection && !cameraConsentReady) {
+      const handleGrantCamera = async () => {
+        setCameraDeniedError('');
+        setCheckingCamera(true);
+        try {
+          if (!navigator.mediaDevices?.getUserMedia) {
+            setCameraDeniedError('Camera access is not supported in this browser.');
+            return;
+          }
+          const testStream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: 'user', width: { ideal: 320 }, height: { ideal: 240 } },
+            audio: false
+          });
+          testStream.getTracks().forEach((t) => t.stop());
+          setCameraConsentReady(true);
+        } catch {
+          setCameraDeniedError(
+            'Camera permission was denied. This activity requires local Face & Smart Device Detection to proceed. Please allow camera access in your browser settings and retry.'
+          );
+        } finally {
+          setCheckingCamera(false);
+        }
+      };
+
+      return (
+        <div className="student-access-viewport fade-in">
+          <div className="student-access-container">
+            <div className="access-brand-header text-center mb-6">
+              <img src={logoImg} alt="Task Grade" className="access-brand-logo" />
+              <h2 className="access-brand-title">Task Grade</h2>
+            </div>
+
+            <div className="access-status-card text-center">
+              <h2 className="text-xl font-extrabold text-dark mb-2">
+                Camera Access Required for Monitoring
+              </h2>
+              <p className="text-sm text-muted mb-4">
+                This activity uses on-device Face &amp; Smart Device Detection. All processing happens locally in your browser — no photos, screenshots, or videos are ever captured or uploaded.
+              </p>
+
+              {cameraDeniedError && (
+                <div className="alert alert-error mb-4 text-xs text-left">
+                  <span>{cameraDeniedError}</span>
+                </div>
+              )}
+
+              <div className="flex flex-col gap-2">
+                <button
+                  type="button"
+                  className="btn btn-primary btn-lg w-full"
+                  onClick={handleGrantCamera}
+                  disabled={checkingCamera}
+                >
+                  {checkingCamera ? 'Requesting Camera Access...' : 'Allow Camera & Begin Examination'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary w-full"
+                  onClick={() => {
+                    if (onNavigateHome) onNavigateHome();
+                    else window.location.href = '/dashboard';
+                  }}
+                >
+                  Return Home
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <StudentAttendancePaper
         activity={activity}
         activityId={activityId}
+        user={user}
         participantData={participantValues}
         selectedSectionId={selectedSectionId}
         selectedSectionName={selectedSectionName}
         onSubmit={handleActivitySubmit}
         onExpire={handleSessionExpired}
         isAdminPreview={isAuthorizedAdminPreview}
+        attemptState={attemptState}
+        onAttemptStateChanged={(nextAttempt) => {
+          if (nextAttempt) setAttemptState(nextAttempt);
+        }}
         onExitPreview={() => {
           if (onNavigateHome) onNavigateHome();
           else window.location.href = '/admin';

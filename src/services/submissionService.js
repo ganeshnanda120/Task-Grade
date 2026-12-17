@@ -1,7 +1,354 @@
-import { doc, setDoc } from 'firebase/firestore';
+import {
+  doc,
+  getDoc,
+  setDoc,
+  collection,
+  query,
+  where,
+  getDocs,
+  runTransaction,
+  writeBatch
+} from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
-import { db, storage } from '../firebase';
-import { normalizeActivityQuestions, isQuestionAnswered } from '../utils/questionUtils';
+import { db, storage } from '../firebase.js';
+import { normalizeActivityQuestions, isQuestionAnswered } from '../utils/questionUtils.js';
+import { ACTIVITY_PERMISSIONS, hasActivityPermission } from './activityPermissionService.js';
+
+export const resolveEffectiveParticipantLimit = (activity) => {
+  const parsedLimit = parseInt(activity?.participantLimit, 10);
+  return !isNaN(parsedLimit) && parsedLimit > 0 ? parsedLimit : 100;
+};
+
+/**
+ * Reads the aggregate participant count summary (contains no PII/UIDs).
+ * Returns { count, reconciled } so enforcement only activates after reconciliation.
+ */
+export const getActivityParticipantStats = async (activityId) => {
+  if (!activityId) return { count: 0, reconciled: false };
+  try {
+    const summarySnap = await getDoc(
+      doc(db, 'activities', activityId, 'participantStats', 'summary')
+    );
+    if (summarySnap.exists()) {
+      const data = summarySnap.data() || {};
+      return {
+        count: Number(data.count || 0),
+        reconciled: data.reconciled === true
+      };
+    }
+  } catch {
+    // Ignore if unavailable/offline
+  }
+  return { count: 0, reconciled: false };
+};
+
+/**
+ * Returns the authoritative aggregate participant count when reconciled,
+ * or 0 before legacy reconciliation is completed.
+ */
+export const getActivityParticipantCount = async (activityId) => {
+  const stats = await getActivityParticipantStats(activityId);
+  return stats.reconciled ? stats.count : 0;
+};
+
+/**
+ * Checks whether a specific user already holds a participant slot for an activity.
+ */
+export const hasParticipantSlot = async (activityId, userUid) => {
+  if (!activityId || !userUid) return false;
+  try {
+    const slotSnap = await getDoc(
+      doc(db, 'activities', activityId, 'participantSlots', userUid)
+    );
+    return slotSnap.exists();
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Atomically claims a participant slot and increments participantStats/summary
+ * inside a single Firestore transaction (enforced by Firestore Security Rules).
+ * Never trusts localStorage for authoritative limit enforcement.
+ */
+export const ensureParticipantSlotWithinLimit = async (activityId, userUid, activity) => {
+  if (!activityId || !userUid) return { allowed: true };
+  const effectiveLimit = resolveEffectiveParticipantLimit(activity);
+
+  const summaryRef = doc(db, 'activities', activityId, 'participantStats', 'summary');
+  const slotRef = doc(db, 'activities', activityId, 'participantSlots', userUid);
+  const now = new Date().toISOString();
+
+  try {
+    return await runTransaction(db, async (tx) => {
+      const [summarySnap, slotSnap] = await Promise.all([
+        tx.get(summaryRef),
+        tx.get(slotRef)
+      ]);
+
+      // Do not enforce new slot limits on legacy activities until reconciled,
+      // and block registration while a migration is actively running.
+      if (summarySnap.exists() && summarySnap.data()?.migrating === true) {
+        return { allowed: false, migrationInProgress: true, effectiveLimit };
+      }
+      if (!summarySnap.exists() || summarySnap.data()?.reconciled !== true) {
+        return { allowed: true, enforcementPendingReconciliation: true, effectiveLimit };
+      }
+
+      if (slotSnap.exists()) {
+        return { allowed: true, alreadyRegistered: true, effectiveLimit };
+      }
+
+      const currentCount = Number(summarySnap.data()?.count || 0);
+      if (currentCount >= effectiveLimit) {
+        return { allowed: false, limitReached: effectiveLimit };
+      }
+
+      tx.set(slotRef, {
+        participantUid: userUid,
+        activityId,
+        registeredAt: now
+      });
+      tx.update(summaryRef, {
+        count: currentCount + 1,
+        reconciled: true,
+        updatedAt: now
+      });
+
+      return {
+        allowed: true,
+        alreadyRegistered: false,
+        effectiveLimit,
+        count: currentCount + 1
+      };
+    });
+  } catch (err) {
+    if (err?.code === 'permission-denied') {
+      // Never blindly report limitReached on permission-denied: verify actual summary state first.
+      try {
+        const verifySnap = await getDoc(summaryRef);
+        if (verifySnap.exists()) {
+          const vData = verifySnap.data() || {};
+          if (vData.migrating === true) {
+            return { allowed: false, migrationInProgress: true, effectiveLimit };
+          }
+          if (vData.reconciled === true && Number(vData.count || 0) >= effectiveLimit) {
+            return { allowed: false, limitReached: effectiveLimit };
+          }
+        }
+      } catch (verifyErr) {
+        if (verifyErr?.code === 'permission-denied') {
+          // Rules for participantStats/participantSlots are not active on this project yet;
+          // do not falsely block participants with a misleading "Limit Reached" error.
+          return { allowed: true, enforcementUnavailable: true, effectiveLimit };
+        }
+      }
+    }
+    throw new Error('Unable to verify activity participant capacity. Please check your connection and try again.', { cause: err });
+  }
+};
+
+/**
+ * Idempotent legacy backfill/reconciliation for an activity's participantSlots & participantStats/summary.
+ * Supports dryRun=true to preview how many records would be created, skipped, or removed.
+ */
+export const reconcileLegacyParticipantSlots = async (activityId, adminUid, { dryRun = false } = {}) => {
+  if (!activityId || !adminUid) {
+    throw new Error('Activity ID and Admin UID are required for reconciliation.');
+  }
+
+  const actSnap = await getDoc(doc(db, 'activities', activityId));
+  if (!actSnap.exists()) {
+    throw new Error('Activity not found.');
+  }
+  const activity = { activityId, ...actSnap.data() };
+  const canReconcile =
+    hasActivityPermission(activity, adminUid, ACTIVITY_PERMISSIONS.EVALUATION) ||
+    activity.ownerUid === adminUid ||
+    activity.adminUid === adminUid;
+  if (!canReconcile) {
+    throw new Error('Unauthorized: Evaluation or Owner permission is required to reconcile participant slots.');
+  }
+
+  const [subsSnap, slotsSnap] = await Promise.all([
+    getDocs(query(collection(db, 'submissions'), where('activityId', '==', activityId))),
+    getDocs(collection(db, 'activities', activityId, 'participantSlots'))
+  ]);
+
+  const validParticipants = new Map();
+  let invalidOrDeletedCount = 0;
+
+  subsSnap.forEach((docSnap) => {
+    const sub = docSnap.data() || {};
+    const uid = String(sub.userUid || '').trim();
+    if (!uid || sub.deletedByAdmin === true) {
+      invalidOrDeletedCount++;
+      return;
+    }
+    if (!validParticipants.has(uid)) {
+      validParticipants.set(uid, sub.submittedAt || new Date().toISOString());
+    }
+  });
+
+  const existingSlotUids = new Set();
+  slotsSnap.forEach((docSnap) => {
+    existingSlotUids.add(docSnap.id);
+  });
+
+  const toCreate = [];
+  let skippedCount = 0;
+  validParticipants.forEach((registeredAt, uid) => {
+    if (existingSlotUids.has(uid)) {
+      skippedCount++;
+    } else {
+      toCreate.push({ uid, registeredAt });
+    }
+  });
+
+  const toRemove = [];
+  existingSlotUids.forEach((uid) => {
+    if (!validParticipants.has(uid)) {
+      toRemove.push(uid);
+    }
+  });
+
+  if (!dryRun) {
+    const summaryRef = doc(db, 'activities', activityId, 'participantStats', 'summary');
+    const lockId = `mig_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const lockStartedAt = new Date().toISOString();
+    const STALE_LOCK_MS = 90 * 1000; // 90-second renewable lease
+
+    const renewMigrationLease = async () => {
+      const renewedAt = new Date().toISOString();
+      await runTransaction(db, async (tx) => {
+        const summarySnap = await tx.get(summaryRef);
+        const cur = summarySnap.exists() ? summarySnap.data() || {} : {};
+        if (cur.migrating !== true || cur.migrationLockId !== lockId) {
+          throw new Error('Migration lock lost or superseded by a newer migration.');
+        }
+        tx.set(summaryRef, {
+          count: Number(cur.count || 0),
+          reconciled: false,
+          migrating: true,
+          migrationLockId: lockId,
+          migrationStartedAt: renewedAt,
+          updatedAt: renewedAt
+        });
+      });
+    };
+
+    // Acquire migration lock and mark reconciled: false before any batch writes
+    await runTransaction(db, async (tx) => {
+      const summarySnap = await tx.get(summaryRef);
+      const existing = summarySnap.exists() ? summarySnap.data() || {} : {};
+      if (existing.migrating === true && existing.migrationStartedAt) {
+        const ageMs = Date.now() - new Date(existing.migrationStartedAt).getTime();
+        if (!Number.isNaN(ageMs) && ageMs < STALE_LOCK_MS) {
+          throw new Error('Migration already in progress for this activity.');
+        }
+      }
+      tx.set(summaryRef, {
+        count: Number(existing.count || 0),
+        reconciled: false,
+        migrating: true,
+        migrationLockId: lockId,
+        migrationStartedAt: lockStartedAt,
+        updatedAt: lockStartedAt
+      });
+    });
+
+    try {
+      const BATCH_MAX_OPS = 450;
+      const ops = [
+        ...toCreate.map(({ uid, registeredAt }) => ({
+          type: 'set',
+          ref: doc(db, 'activities', activityId, 'participantSlots', uid),
+          data: { participantUid: uid, activityId, registeredAt }
+        })),
+        ...toRemove.map((uid) => ({
+          type: 'delete',
+          ref: doc(db, 'activities', activityId, 'participantSlots', uid)
+        }))
+      ];
+
+      for (let i = 0; i < ops.length; i += BATCH_MAX_OPS) {
+        const batch = writeBatch(db);
+        const chunk = ops.slice(i, i + BATCH_MAX_OPS);
+        chunk.forEach((op) => {
+          if (op.type === 'set') {
+            batch.set(op.ref, op.data);
+          } else {
+            batch.delete(op.ref);
+          }
+        });
+        await batch.commit();
+        // Renew lease after every successful 450-op batch while verifying lock ownership
+        await renewMigrationLease();
+      }
+
+      // Verify actual participantSlots match expected count before finalizing
+      const verifySlotsSnap = await getDocs(collection(db, 'activities', activityId, 'participantSlots'));
+      const verifiedSlotCount = verifySlotsSnap.size;
+      if (verifiedSlotCount !== validParticipants.size) {
+        throw new Error(
+          `Migration verification mismatch: expected ${validParticipants.size} slots, found ${verifiedSlotCount}.`
+        );
+      }
+
+      const finalizedAt = new Date().toISOString();
+      await runTransaction(db, async (tx) => {
+        const summarySnap = await tx.get(summaryRef);
+        const cur = summarySnap.exists() ? summarySnap.data() || {} : {};
+        if (cur.migrationLockId !== lockId) {
+          throw new Error('Migration lock lost before finalization.');
+        }
+        tx.set(summaryRef, {
+          count: verifiedSlotCount,
+          reconciled: true,
+          migrating: false,
+          migrationLockId: null,
+          migrationStartedAt: null,
+          updatedAt: finalizedAt
+        });
+      });
+    } catch (migErr) {
+      // Release lock on failure while keeping reconciled: false so retry is safe
+      try {
+        await runTransaction(db, async (tx) => {
+          const summarySnap = await tx.get(summaryRef);
+          const cur = summarySnap.exists() ? summarySnap.data() || {} : {};
+          if (cur.migrationLockId === lockId) {
+            tx.set(summaryRef, {
+              count: Number(cur.count || 0),
+              reconciled: false,
+              migrating: false,
+              migrationLockId: null,
+              migrationStartedAt: null,
+              updatedAt: new Date().toISOString()
+            });
+          }
+        });
+      } catch {
+        // Ignore lock cleanup error
+      }
+      throw migErr;
+    }
+  }
+
+  return {
+    activityId,
+    dryRun,
+    totalValidParticipants: validParticipants.size,
+    invalidOrDeletedSubmissions: invalidOrDeletedCount,
+    existingSlotsCount: existingSlotUids.size,
+    createdCount: dryRun ? 0 : toCreate.length,
+    wouldCreateCount: toCreate.length,
+    removedStaleSlotsCount: dryRun ? 0 : toRemove.length,
+    wouldRemoveStaleSlotsCount: toRemove.length,
+    skippedCount,
+    reconciled: !dryRun
+  };
+};
 
 /**
  * Uploads a student answer file (e.g. photo or PDF of written work) to Firebase Storage
@@ -150,8 +497,32 @@ export const submitStudentActivity = async (activityId, submissionPayload) => {
     throw new Error("Authentication required: submission must include authenticated userUid");
   }
 
-  const submissionId = `sub_${Date.now()}_${Math.random().toString(36).substr(2, 7)}`;
+  // Deterministic per-participant-per-activity ID prevents duplicate submissions on retry/double-click
+  const submissionId = `sub_${activityId}_${submissionPayload.userUid}`;
   const now = new Date().toISOString();
+  const existingSubRef = doc(db, 'submissions', submissionId);
+
+  try {
+    const existingSnap = await getDoc(existingSubRef);
+    if (existingSnap.exists() && existingSnap.data()?.deletedByAdmin !== true) {
+      return { ...existingSnap.data(), submissionId, duplicatePrevented: true };
+    }
+  } catch {
+    // Proceed to standard submission flow if offline
+  }
+
+  // Enforce participant slot limit before saving a new submission
+  const slotCheck = await ensureParticipantSlotWithinLimit(
+    activityId,
+    submissionPayload.userUid,
+    submissionPayload.activity
+  );
+  if (slotCheck && slotCheck.allowed === false) {
+    if (slotCheck.migrationInProgress) {
+      throw new Error('Activity participant records are currently being synchronized. Please try again in a moment.');
+    }
+    throw new Error(`Participant limit (${slotCheck.limitReached}) reached for this activity.`);
+  }
 
   // Normalize questions & sections
   const normalized = normalizeActivityQuestions(submissionPayload.activity);

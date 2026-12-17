@@ -1,4 +1,20 @@
-import { doc, getDoc, setDoc, deleteDoc, collection, query, where, getDocs, onSnapshot } from 'firebase/firestore';
+import {
+  doc,
+  getDoc,
+  setDoc,
+  deleteDoc,
+  collection,
+  query,
+  where,
+  orderBy,
+  limit,
+  startAfter,
+  getDocs,
+  getCountFromServer,
+  onSnapshot,
+  documentId
+} from 'firebase/firestore';
+import { onAuthStateChanged } from 'firebase/auth';
 import { auth, db } from '../firebase.js';
 import { generateActivityId } from './activityService.js';
 import {
@@ -8,6 +24,17 @@ import {
   ACTIVITY_PERMISSIONS
 } from './activityPermissionService.js';
 import { sortNewestFirst } from '../utils/timeUtils.js';
+import {
+  syncAdminCacheAuthUid,
+  getCachedAdminActivities,
+  setCachedAdminActivities,
+  getInFlightAdminActivities,
+  setInFlightAdminActivities,
+  deleteInFlightAdminActivities,
+  invalidateAdminActivitiesCache
+} from './adminCache.js';
+
+export { invalidateAdminActivitiesCache };
 
 /**
  * Computes activity status based on current time and start/end dates
@@ -59,28 +86,76 @@ const loadLocalAuthorizedActivities = (userUid) => {
   return map;
 };
 
-/**
- * Fetch all activities where current user is Owner OR Additional Admin from Firestore or local cache.
- * @param {string} adminUid 
- * @returns {Promise<Array>}
- */
-export const getAdminActivities = async (adminUid) => {
-  if (!adminUid) return [];
+export const ADMIN_ACTIVITIES_PAGE_SIZE = 100;
+export const SUBMISSIONS_PAGE_SIZE = 50;
 
-  const activityMap = loadLocalAuthorizedActivities(adminUid);
+try {
+  if (auth && typeof onAuthStateChanged === 'function') {
+    onAuthStateChanged(auth, (currentUser) => {
+      syncAdminCacheAuthUid(currentUser?.uid || null);
+    });
+  }
+} catch {
+  // Ignore in non-browser/test environments
+}
 
+const runPagedActivityQuery = async ({ field, op, value, pageSize, cursor }) => {
+  const constraints = [
+    where(field, op, value),
+    orderBy('createdAt', 'desc'),
+    orderBy(documentId(), 'desc'),
+    ...(cursor ? [startAfter(cursor)] : []),
+    limit(pageSize + 1)
+  ];
   try {
-    const ownedQuery = query(collection(db, 'activities'), where('adminUid', '==', adminUid));
-    const sharedQuery = query(collection(db, 'activities'), where('adminUids', 'array-contains', adminUid));
+    return await getDocs(query(collection(db, 'activities'), ...constraints));
+  } catch (indexErr) {
+    if (indexErr?.code === 'failed-precondition') {
+      const fallbackConstraints = [
+        where(field, op, value),
+        ...(cursor ? [startAfter(cursor)] : []),
+        limit(pageSize + 1)
+      ];
+      return await getDocs(query(collection(db, 'activities'), ...fallbackConstraints));
+    }
+    throw indexErr;
+  }
+};
 
-    const [ownedSnap, sharedSnap] = await Promise.all([
-      getDocs(ownedQuery),
-      getDocs(sharedQuery).catch(() => ({ forEach: () => {} }))
-    ]);
+/**
+ * Cursor-paginated admin activities fetcher using startAfter().
+ */
+export const getAdminActivitiesPage = async ({
+  adminUid,
+  pageSize = ADMIN_ACTIVITIES_PAGE_SIZE,
+  ownedCursor = null,
+  sharedCursor = null,
+  fetchOwned = true,
+  fetchShared = true
+}) => {
+  if (!adminUid) {
+    return { items: [], nextOwnedCursor: null, nextSharedCursor: null, hasMoreOwned: false, hasMoreShared: false };
+  }
 
-    const remoteIds = new Set();
+  const [ownedSnap, sharedSnap] = await Promise.all([
+    fetchOwned
+      ? runPagedActivityQuery({ field: 'adminUid', op: '==', value: adminUid, pageSize, cursor: ownedCursor })
+      : Promise.resolve({ docs: [] }),
+    fetchShared
+      ? runPagedActivityQuery({ field: 'adminUids', op: 'array-contains', value: adminUid, pageSize, cursor: sharedCursor })
+      : Promise.resolve({ docs: [] })
+  ]);
 
-    const mergeDoc = (docSnap) => {
+  const ownedDocs = ownedSnap.docs || [];
+  const sharedDocs = sharedSnap.docs || [];
+  const hasMoreOwned = ownedDocs.length > pageSize;
+  const hasMoreShared = sharedDocs.length > pageSize;
+  const slicedOwned = hasMoreOwned ? ownedDocs.slice(0, pageSize) : ownedDocs;
+  const slicedShared = hasMoreShared ? sharedDocs.slice(0, pageSize) : sharedDocs;
+
+  const pageMap = new Map();
+  const processDocs = (docs) => {
+    docs.forEach((docSnap) => {
       const data = docSnap.data();
       const id = docSnap.id;
       const mergedItem = {
@@ -89,31 +164,167 @@ export const getAdminActivities = async (adminUid) => {
         computedStatus: computeActivityStatus(data)
       };
       if (isAuthorizedActivityAdmin(mergedItem, adminUid)) {
-        remoteIds.add(id);
-        activityMap.set(id, mergedItem);
-        try {
-          localStorage.setItem(`quizora_activity_${id}`, JSON.stringify(mergedItem));
-        } catch {
-          // Ignore quota
-        }
-      }
-    };
-
-    ownedSnap.forEach(mergeDoc);
-    sharedSnap.forEach(mergeDoc);
-
-    // Prune stale local shared activities if remote Firestore confirms user was revoked
-    Array.from(activityMap.keys()).forEach((id) => {
-      const cached = activityMap.get(id);
-      if (cached && !isActivityOwner(cached, adminUid) && !remoteIds.has(id)) {
-        activityMap.delete(id);
+        pageMap.set(id, mergedItem);
       }
     });
-  } catch (err) {
-    console.warn("Firestore getAdminActivities notice:", err.message);
+  };
+
+  processDocs(slicedOwned);
+  processDocs(slicedShared);
+
+  return {
+    items: Array.from(pageMap.values()),
+    nextOwnedCursor: slicedOwned.length > 0 ? slicedOwned[slicedOwned.length - 1] : null,
+    nextSharedCursor: slicedShared.length > 0 ? slicedShared[slicedShared.length - 1] : null,
+    hasMoreOwned,
+    hasMoreShared
+  };
+};
+
+/**
+ * Fetch all activities where current user is Owner OR Additional Admin from Firestore or local cache.
+ * Paginates via startAfter() so admins with >100 activities never lose access to older activities,
+ * and uses short-TTL user-isolated caching + in-flight request deduplication.
+ * @param {string} adminUid 
+ * @returns {Promise<Array>}
+ */
+export const getAdminActivities = async (adminUid) => {
+  if (!adminUid) return [];
+
+  const cachedData = getCachedAdminActivities(adminUid);
+  if (cachedData) {
+    return cachedData;
   }
 
-  return sortNewestFirst(Array.from(activityMap.values()));
+  const existingInFlight = getInFlightAdminActivities(adminUid);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const fetchPromise = (async () => {
+    const activityMap = loadLocalAuthorizedActivities(adminUid);
+    let hadRemoteError = false;
+
+    try {
+      const remoteIds = new Set();
+      let ownedCursor = null;
+      let sharedCursor = null;
+      let fetchOwned = true;
+      let fetchShared = true;
+
+      while (fetchOwned || fetchShared) {
+        const page = await getAdminActivitiesPage({
+          adminUid,
+          pageSize: ADMIN_ACTIVITIES_PAGE_SIZE,
+          ownedCursor,
+          sharedCursor,
+          fetchOwned,
+          fetchShared
+        });
+
+        page.items.forEach((mergedItem) => {
+          remoteIds.add(mergedItem.activityId);
+          activityMap.set(mergedItem.activityId, mergedItem);
+          try {
+            localStorage.setItem(`quizora_activity_${mergedItem.activityId}`, JSON.stringify(mergedItem));
+          } catch {
+            // Ignore quota
+          }
+        });
+
+        const nextOwned = page.nextOwnedCursor;
+        const nextShared = page.nextSharedCursor;
+        fetchOwned =
+          page.hasMoreOwned &&
+          Boolean(nextOwned) &&
+          nextOwned?.id !== ownedCursor?.id;
+        fetchShared =
+          page.hasMoreShared &&
+          Boolean(nextShared) &&
+          nextShared?.id !== sharedCursor?.id;
+        ownedCursor = nextOwned;
+        sharedCursor = nextShared;
+      }
+
+      // Legacy timestamp compatibility: if any owned/shared activities lack createdAt,
+      // sweep via documentId() pagination so historical records are never silently excluded.
+      try {
+        const [ownedCountSnap, sharedCountSnap] = await Promise.all([
+          getCountFromServer(query(collection(db, 'activities'), where('adminUid', '==', adminUid))),
+          getCountFromServer(query(collection(db, 'activities'), where('adminUids', 'array-contains', adminUid)))
+        ]);
+        const expectedOwned = Number(ownedCountSnap.data()?.count || 0);
+        const expectedShared = Number(sharedCountSnap.data()?.count || 0);
+        const actualOwned = Array.from(activityMap.values()).filter((a) => a.adminUid === adminUid).length;
+        const actualShared = Array.from(activityMap.values()).filter(
+          (a) => Array.isArray(a.adminUids) && a.adminUids.includes(adminUid)
+        ).length;
+
+        const sweepMissingByDocId = async (field, op) => {
+          let sweepCursor = null;
+          let sweepMore = true;
+          while (sweepMore) {
+            const sweepSnap = await getDocs(
+              query(
+                collection(db, 'activities'),
+                where(field, op, adminUid),
+                orderBy(documentId()),
+                ...(sweepCursor ? [startAfter(sweepCursor)] : []),
+                limit(ADMIN_ACTIVITIES_PAGE_SIZE + 1)
+              )
+            );
+            const sDocs = sweepSnap.docs || [];
+            const hasMoreSweep = sDocs.length > ADMIN_ACTIVITIES_PAGE_SIZE;
+            const slice = hasMoreSweep ? sDocs.slice(0, ADMIN_ACTIVITIES_PAGE_SIZE) : sDocs;
+            slice.forEach((docSnap) => {
+              const data = docSnap.data();
+              const item = { ...data, activityId: docSnap.id, computedStatus: computeActivityStatus(data) };
+              if (isAuthorizedActivityAdmin(item, adminUid)) {
+                remoteIds.add(docSnap.id);
+                activityMap.set(docSnap.id, item);
+              }
+            });
+            const nextCursor = slice.length > 0 ? slice[slice.length - 1] : null;
+            sweepMore = hasMoreSweep && Boolean(nextCursor) && nextCursor?.id !== sweepCursor?.id;
+            sweepCursor = nextCursor;
+          }
+        };
+
+        if (expectedOwned > actualOwned) {
+          await sweepMissingByDocId('adminUid', '==');
+        }
+        if (expectedShared > actualShared) {
+          await sweepMissingByDocId('adminUids', 'array-contains');
+        }
+      } catch {
+        // Ignore if count aggregation is unavailable
+      }
+
+      // Prune stale local shared activities if remote Firestore confirms user was revoked
+      Array.from(activityMap.keys()).forEach((id) => {
+        const cached = activityMap.get(id);
+        if (cached && !isActivityOwner(cached, adminUid) && !remoteIds.has(id)) {
+          activityMap.delete(id);
+        }
+      });
+    } catch (err) {
+      hadRemoteError = true;
+      console.warn("Firestore getAdminActivities notice:", err.message);
+    }
+
+    const sorted = sortNewestFirst(Array.from(activityMap.values()));
+    if (!hadRemoteError) {
+      setCachedAdminActivities(adminUid, sorted);
+    }
+    return sorted;
+  })();
+
+  setInFlightAdminActivities(adminUid, fetchPromise);
+  try {
+    return await fetchPromise;
+  } finally {
+    deleteInFlightAdminActivities(adminUid);
+  }
 };
 
 /**
@@ -246,6 +457,7 @@ export const deleteAdminActivity = async (activityId, adminUid) => {
   }
 
   localStorage.removeItem(`quizora_activity_${activityId}`);
+  invalidateAdminActivitiesCache(adminUid);
 };
 
 /**
@@ -292,6 +504,7 @@ export const duplicateAdminActivity = async (sourceActivity, adminUid) => {
     console.warn("Firestore duplicateAdminActivity notice:", err.message);
   }
 
+  invalidateAdminActivitiesCache(adminUid);
   return clonedPayload;
 };
 
@@ -385,6 +598,141 @@ export const getAdminSubmissions = async (adminUid, targetActivityId = null) => 
   }
 
   return Array.from(submissionMap.values());
+};
+
+/**
+ * Cursor-paginated submissions fetcher (loads pageSize=50 per page using startAfter).
+ * Prevents downloading all submissions simultaneously for large activities.
+ */
+export const getAdminSubmissionsPage = async ({
+  adminUid,
+  targetActivityId = null,
+  pageSize = SUBMISSIONS_PAGE_SIZE,
+  cursorDoc = null
+}) => {
+  if (!adminUid) return { items: [], nextCursor: null, hasMore: false };
+
+  if (!targetActivityId || targetActivityId === 'all') {
+    const allItems = await getAdminSubmissions(adminUid, targetActivityId);
+    return { items: allItems, nextCursor: null, hasMore: false };
+  }
+
+  const activities = await getAdminActivities(adminUid);
+  const authorized = activities.some(
+    (act) => act.activityId === targetActivityId && hasActivityPermission(act, adminUid, ACTIVITY_PERMISSIONS.EVALUATION)
+  );
+
+  if (!authorized) {
+    const snap = await getDoc(doc(db, 'activities', targetActivityId));
+    if (!snap.exists()) {
+      return { items: [], nextCursor: null, hasMore: false };
+    }
+    const act = { activityId: targetActivityId, ...snap.data() };
+    if (!hasActivityPermission(act, adminUid, ACTIVITY_PERMISSIONS.EVALUATION)) {
+      throw new Error('Unauthorized: Evaluation permission is required to access submissions for this activity.');
+    }
+  }
+
+  const pageMap = new Map();
+  let nextCursor = null;
+  let hasMore = false;
+
+  if (!cursorDoc) {
+    const localKeys = Object.keys(localStorage).filter((k) => k.startsWith('quizora_sub_'));
+    localKeys.forEach((key) => {
+      try {
+        const item = JSON.parse(localStorage.getItem(key) || '{}');
+        if (item.submissionId && item.activityId === targetActivityId) {
+          pageMap.set(item.submissionId, item);
+        }
+      } catch {
+        // Ignore
+      }
+    });
+  }
+
+  const parsedCursor = cursorDoc?.mode ? cursorDoc : (cursorDoc ? { mode: 'ts', doc: cursorDoc } : null);
+
+  try {
+    let snap;
+    let activeMode = parsedCursor?.mode || 'ts';
+
+    if (activeMode === 'ts') {
+      const constraints = [
+        where('activityId', '==', targetActivityId),
+        orderBy('submittedAt', 'desc'),
+        orderBy(documentId(), 'desc'),
+        ...(parsedCursor?.doc ? [startAfter(parsedCursor.doc)] : []),
+        limit(pageSize + 1)
+      ];
+      try {
+        snap = await getDocs(query(collection(db, 'submissions'), ...constraints));
+      } catch (indexErr) {
+        // Fallback if composite index (activityId, submittedAt) is not yet deployed
+        if (indexErr?.code === 'failed-precondition') {
+          activeMode = 'legacy';
+          const fallbackConstraints = [
+            where('activityId', '==', targetActivityId),
+            ...(parsedCursor?.doc ? [startAfter(parsedCursor.doc)] : []),
+            limit(pageSize + 1)
+          ];
+          snap = await getDocs(query(collection(db, 'submissions'), ...fallbackConstraints));
+        } else {
+          throw indexErr;
+        }
+      }
+    } else {
+      const legacyConstraints = [
+        where('activityId', '==', targetActivityId),
+        orderBy(documentId(), 'desc'),
+        ...(parsedCursor?.doc ? [startAfter(parsedCursor.doc)] : []),
+        limit(pageSize + 1)
+      ];
+      snap = await getDocs(query(collection(db, 'submissions'), ...legacyConstraints));
+    }
+
+    const docs = snap.docs || [];
+    hasMore = docs.length > pageSize;
+    const sliceDocs = hasMore ? docs.slice(0, pageSize) : docs;
+    const lastDoc = sliceDocs.length > 0 ? sliceDocs[sliceDocs.length - 1] : null;
+    nextCursor = lastDoc ? { mode: activeMode, doc: lastDoc } : null;
+
+    sliceDocs.forEach((docSnap) => {
+      const data = docSnap.data();
+      pageMap.set(docSnap.id, {
+        ...data,
+        submissionId: docSnap.id
+      });
+    });
+
+    // Legacy timestamp compatibility: if timestamp-ordered query finished on page 1 or end
+    // with fewer docs than total submissions, seamlessly switch cursor to legacy documentId sweep.
+    if (activeMode === 'ts' && !hasMore) {
+      try {
+        const totalSnap = await getCountFromServer(
+          query(collection(db, 'submissions'), where('activityId', '==', targetActivityId))
+        );
+        const totalSubs = Number(totalSnap.data()?.count || 0);
+        if (totalSubs > sliceDocs.length && !parsedCursor) {
+          hasMore = true;
+          nextCursor = { mode: 'legacy', doc: null };
+        } else if (totalSubs > 0 && sliceDocs.length === 0 && parsedCursor?.doc) {
+          hasMore = true;
+          nextCursor = { mode: 'legacy', doc: null };
+        }
+      } catch {
+        // Ignore count fallback error
+      }
+    }
+  } catch (err) {
+    console.warn('Firestore getAdminSubmissionsPage notice:', err.message);
+  }
+
+  return {
+    items: Array.from(pageMap.values()),
+    nextCursor,
+    hasMore
+  };
 };
 
 /**

@@ -1,20 +1,22 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, lazy, Suspense } from 'react';
 import { onAuthStateChanged, getRedirectResult, signOut } from 'firebase/auth';
 import { auth } from './firebase';
 import { getUserProfile, checkIsProfileComplete, subscribeUserProfile } from './services/userService';
 import { canAccessRoute } from './services/permissionService';
 import { RouterProvider, useRouter, matchRoute, getSafeRedirectUrl } from './router';
 import Login from './components/Auth/Login';
-import Register from './components/Auth/Register';
-import VerifyEmail from './components/Auth/VerifyEmail';
-import CompleteProfile from './components/Profile/CompleteProfile';
-import Dashboard from './pages/Dashboard';
-import StudentActivityScreen from './components/Student/StudentActivityScreen';
-import AdminInviteAcceptPage from './components/Admin/AdminInviteAcceptPage';
-import AccessDenied from './pages/AccessDenied';
-import NotFound from './pages/NotFound';
 import logoImg from './assets/logo.png';
 import './App.css';
+
+const Register = lazy(() => import('./components/Auth/Register'));
+const VerifyEmail = lazy(() => import('./components/Auth/VerifyEmail'));
+const CompleteProfile = lazy(() => import('./components/Profile/CompleteProfile'));
+const Dashboard = lazy(() => import('./pages/Dashboard'));
+const StudentActivityScreen = lazy(() => import('./components/Student/StudentActivityScreen'));
+const AdminInviteAcceptPage = lazy(() => import('./components/Admin/AdminInviteAcceptPage'));
+const SharedPapersPage = lazy(() => import('./components/Admin/SharedPapersPage'));
+const AccessDenied = lazy(() => import('./pages/AccessDenied'));
+const NotFound = lazy(() => import('./pages/NotFound'));
 
 /**
  * Checks whether user email is verified or authenticated via Google provider
@@ -145,7 +147,12 @@ function AppContent() {
         if (currentPath !== '/') {
           sessionStorage.setItem('quizora_redirect_after_auth', fullTarget);
         }
-        if (currentPath.startsWith('/activity/') || currentPath.startsWith('/invite/admin/')) {
+        if (
+          currentPath.startsWith('/activity/') ||
+          currentPath.startsWith('/invite/admin/') ||
+          currentPath.startsWith('/shared-papers/') ||
+          currentPath.startsWith('/shared-paper/')
+        ) {
           navigate(`/login?redirect=${encodeURIComponent(fullTarget)}`, { replace: true });
         } else {
           navigate('/login', { replace: true });
@@ -346,6 +353,35 @@ function AppContent() {
       );
     }
 
+    // Answer Sheet Sharing Routes (/shared-papers/:token and /shared-paper/:token)
+    const commonShareMatch = matchRoute('/shared-papers/:token', currentPath);
+    if (commonShareMatch?.token) {
+      return (
+        <Suspense fallback={<div className="full-page-loader"><div className="spinner large"></div></div>}>
+          <SharedPapersPage
+            rawToken={decodeURIComponent(commonShareMatch.token)}
+            expectedShareType="COMMON"
+            user={user}
+            onNavigateDashboard={() => navigate('/dashboard')}
+          />
+        </Suspense>
+      );
+    }
+
+    const individualShareMatch = matchRoute('/shared-paper/:token', currentPath);
+    if (individualShareMatch?.token) {
+      return (
+        <Suspense fallback={<div className="full-page-loader"><div className="spinner large"></div></div>}>
+          <SharedPapersPage
+            rawToken={decodeURIComponent(individualShareMatch.token)}
+            expectedShareType="INDIVIDUAL"
+            user={user}
+            onNavigateDashboard={() => navigate('/dashboard')}
+          />
+        </Suspense>
+      );
+    }
+
     // Admin access loading / verification guard:
     // If admin route is opened while profile is still loading or resolving, show loader rather than prematurely 403-ing!
     if (currentPath.startsWith('/admin') && (!profileData || profileLoading)) {
@@ -439,7 +475,19 @@ function AppContent() {
 export default function App() {
   return (
     <RouterProvider>
-      <AppContent />
+      <Suspense
+        fallback={
+          <div className="full-page-loader">
+            <div className="loader-brand">
+              <img src={logoImg} alt="Task Grade" className="loader-logo" />
+            </div>
+            <div className="spinner large"></div>
+            <p>Loading Task Grade...</p>
+          </div>
+        }
+      >
+        <AppContent />
+      </Suspense>
     </RouterProvider>
   );
 }

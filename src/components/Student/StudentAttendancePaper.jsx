@@ -1,6 +1,14 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef, lazy, Suspense } from 'react';
 import { uploadStudentAnswerFile } from '../../services/submissionService';
 import { getSynchronizedTime, parseActivityTime } from '../../services/timeSyncService';
+import {
+  saveParticipantAttemptProgress,
+  triggerTabRestrictionEvent
+} from '../../services/examAttemptService';
+import { useTabRestrictionMonitor } from '../../hooks/useTabRestrictionMonitor';
+import { normalizeExamMonitoring } from '../../utils/examMonitoringUtils';
+
+const ExamProctoringMonitor = lazy(() => import('./ExamProctoringMonitor'));
 import {
   normalizeActivityQuestions,
   getQuestionUploadedFiles,
@@ -11,15 +19,23 @@ import logoImg from '../../assets/logo.png';
 export default function StudentAttendancePaper({
   activity,
   activityId,
+  user = null,
   participantData,
   selectedSectionId = null,
   selectedSectionName = null,
   onSubmit,
   onExpire,
   isAdminPreview = false,
+  attemptState = null,
+  onAttemptStateChanged = null,
   onExitPreview = null
 }) {
   const enableNegativeMarking = !!activity?.enableNegativeMarking;
+  const examMonitoring = useMemo(
+    () => normalizeExamMonitoring(activity?.examMonitoring),
+    [activity]
+  );
+  const turnOffPaste = examMonitoring.turnOffPaste && !isAdminPreview;
 
   // Universal Single Source of Truth Question Normalizer
   const normalizedData = useMemo(() => normalizeActivityQuestions(activity), [activity]);
@@ -56,13 +72,18 @@ export default function StudentAttendancePaper({
     return idx !== -1 ? idx : null;
   }, [isSectionBased, sections, effectiveSectionId]);
 
-  // Raw Navigation indices from state
+  // Raw Navigation indices from state (preferring server attemptState when resuming)
   const [activeSecIdx, setActiveSecIdx] = useState(() => {
     if (lockedSecIdx !== null) return lockedSecIdx;
+    if (attemptState?.activeSecIdx !== undefined) return attemptState.activeSecIdx;
     return savedState?.activeSecIdx || 0;
   });
-  const [activePartIdx, setActivePartIdx] = useState(() => savedState?.activePartIdx || 0);
-  const [activeQIdx, setActiveQIdx] = useState(() => savedState?.activeQIdx || 0);
+  const [activePartIdx, setActivePartIdx] = useState(
+    () => attemptState?.activePartIdx ?? savedState?.activePartIdx ?? 0
+  );
+  const [activeQIdx, setActiveQIdx] = useState(
+    () => attemptState?.currentQuestionIndex ?? savedState?.activeQIdx ?? 0
+  );
 
   // Safe bounds indices - locked to selected section when applicable
   const safeSecIdx = useMemo(() => {
@@ -134,13 +155,19 @@ export default function StudentAttendancePaper({
     : null;
 
   // Answers Map: { [questionId]: value }
-  const [answers, setAnswers] = useState(() => savedState?.answers || {});
+  const [answers, setAnswers] = useState(
+    () => attemptState?.savedAnswers || savedState?.answers || {}
+  );
 
   // Visited questions tracking: { [questionId]: true }
-  const [visitedQuestions, setVisitedQuestions] = useState(() => savedState?.visitedQuestions || {});
+  const [visitedQuestions, setVisitedQuestions] = useState(
+    () => attemptState?.visitedQuestions || savedState?.visitedQuestions || {}
+  );
 
   // Completed parts tracking: { [`${secIdx}_${partIdx}`]: true }
-  const [completedParts, setCompletedParts] = useState(() => savedState?.completedParts || {});
+  const [completedParts, setCompletedParts] = useState(
+    () => attemptState?.completedParts || savedState?.completedParts || {}
+  );
 
   // Calculate Total Duration Seconds
   const totalDurationSec = useMemo(() => {
@@ -160,10 +187,11 @@ export default function StudentAttendancePaper({
   // Session start time tracking for accurate timer
   const [sessionStartTime] = useState(() => {
     const now = Date.now();
-    if (savedState?.sessionStartTime) {
-      const elapsed = Math.floor((now - savedState.sessionStartTime) / 1000);
+    const restoredStart = attemptState?.sessionStartTime || savedState?.sessionStartTime;
+    if (restoredStart) {
+      const elapsed = Math.floor((now - restoredStart) / 1000);
       if (elapsed < (totalDurationSec || 2700)) {
-        return savedState.sessionStartTime;
+        return restoredStart;
       }
     }
     try {
@@ -192,7 +220,9 @@ export default function StudentAttendancePaper({
   const [submissionValidationError, setSubmissionValidationError] = useState('');
 
   // Submitted parts tracking (specifically for individualTime mode where submitted parts cannot be edited)
-  const [submittedParts, setSubmittedParts] = useState(() => savedState?.submittedParts || {});
+  const [submittedParts, setSubmittedParts] = useState(
+    () => attemptState?.submittedParts || savedState?.submittedParts || {}
+  );
 
   // Part navigation mode ('sequential' | 'free' | 'individualTime')
   const partNavMode = useMemo(() => {
@@ -296,8 +326,9 @@ export default function StudentAttendancePaper({
     }
   }, [currentQuestion?.id]);
 
-  // Persist state to localStorage
+  // Persist state to localStorage + debounced server autosave
   useEffect(() => {
+    if (isAdminPreview) return;
     try {
       localStorage.setItem(cacheKey, JSON.stringify({
         activityId,
@@ -317,7 +348,141 @@ export default function StudentAttendancePaper({
     } catch {
       // Ignore quota
     }
-  }, [cacheKey, activityId, participantData, effectiveSectionId, selectedSectionName, activeSection?.name, answers, visitedQuestions, completedParts, submittedParts, sessionStartTime, activeSecIdx, activePartIdx, activeQIdx]);
+  }, [isAdminPreview, cacheKey, activityId, participantData, effectiveSectionId, selectedSectionName, activeSection?.name, answers, visitedQuestions, completedParts, submittedParts, sessionStartTime, activeSecIdx, activePartIdx, activeQIdx]);
+
+  const buildAttemptSnapshot = useCallback(() => {
+    const elapsedSec = Math.floor((getSynchronizedTime() - sessionStartTime) / 1000);
+    const remainingSec = totalDurationSec ? Math.max(0, totalDurationSec - elapsedSec) : null;
+    return {
+      attemptId: attemptState?.attemptId,
+      participantName: participantData?.Name || user?.displayName || '',
+      participantEmail: user?.email || participantData?.['Email Address'] || '',
+      participantData,
+      selectedSectionId: effectiveSectionId,
+      selectedSectionName: selectedSectionName || activeSection?.name || null,
+      currentQuestionId: currentQuestion?.id || null,
+      currentQuestionIndex: safeQIdx,
+      activeSecIdx: safeSecIdx,
+      activePartIdx: safePartIdx,
+      savedAnswers: answers,
+      completedParts,
+      submittedParts,
+      visitedQuestions,
+      sessionStartTime,
+      remainingExamTimeSec: remainingSec
+    };
+  }, [
+    attemptState?.attemptId,
+    participantData,
+    user?.displayName,
+    user?.email,
+    effectiveSectionId,
+    selectedSectionName,
+    activeSection?.name,
+    currentQuestion?.id,
+    safeQIdx,
+    safeSecIdx,
+    safePartIdx,
+    answers,
+    completedParts,
+    submittedParts,
+    visitedQuestions,
+    sessionStartTime,
+    totalDurationSec
+  ]);
+
+  const lastSyncedSignatureRef = useRef('');
+
+  // Debounced server autosave + periodic 30s dirty-checked sync
+  useEffect(() => {
+    if (isAdminPreview || !user?.uid || !activityId) return () => {};
+    const snapshot = buildAttemptSnapshot();
+    const signature = JSON.stringify({
+      savedAnswers: snapshot.savedAnswers,
+      currentQuestionId: snapshot.currentQuestionId,
+      currentQuestionIndex: snapshot.currentQuestionIndex,
+      activeSecIdx: snapshot.activeSecIdx,
+      activePartIdx: snapshot.activePartIdx,
+      completedParts: snapshot.completedParts,
+      submittedParts: snapshot.submittedParts
+    });
+    if (signature === lastSyncedSignatureRef.current) return () => {};
+
+    const debounceId = setTimeout(() => {
+      lastSyncedSignatureRef.current = signature;
+      saveParticipantAttemptProgress(activityId, user.uid, snapshot);
+    }, 1200);
+    return () => clearTimeout(debounceId);
+  }, [isAdminPreview, user?.uid, activityId, buildAttemptSnapshot]);
+
+  useEffect(() => {
+    if (isAdminPreview || !user?.uid || !activityId) return () => {};
+    const syncId = setInterval(() => {
+      const snapshot = buildAttemptSnapshot();
+      const signature = JSON.stringify({
+        savedAnswers: snapshot.savedAnswers,
+        currentQuestionId: snapshot.currentQuestionId,
+        currentQuestionIndex: snapshot.currentQuestionIndex,
+        activeSecIdx: snapshot.activeSecIdx,
+        activePartIdx: snapshot.activePartIdx,
+        completedParts: snapshot.completedParts,
+        submittedParts: snapshot.submittedParts
+      });
+      if (signature !== lastSyncedSignatureRef.current) {
+        lastSyncedSignatureRef.current = signature;
+        saveParticipantAttemptProgress(activityId, user.uid, snapshot);
+      }
+    }, 30000);
+    return () => clearInterval(syncId);
+  }, [isAdminPreview, user?.uid, activityId, buildAttemptSnapshot]);
+
+  // Tab Change & Exit Monitoring
+  const handleTabViolation = useCallback(async () => {
+    if (isAdminPreview || !user?.uid || !activityId) return;
+    const nextAttempt = await triggerTabRestrictionEvent({
+      activityId,
+      activity,
+      participantUid: user.uid,
+      participantName: participantData?.Name || user.displayName || '',
+      participantEmail: user.email || participantData?.['Email Address'] || '',
+      snapshot: buildAttemptSnapshot()
+    });
+    if (nextAttempt && onAttemptStateChanged) {
+      onAttemptStateChanged(nextAttempt);
+    }
+  }, [
+    isAdminPreview,
+    user,
+    activityId,
+    activity,
+    participantData,
+    buildAttemptSnapshot,
+    onAttemptStateChanged
+  ]);
+
+  const handleBeforeUnloadSave = useCallback(() => {
+    if (isAdminPreview || !user?.uid || !activityId) return;
+    saveParticipantAttemptProgress(activityId, user.uid, buildAttemptSnapshot());
+  }, [isAdminPreview, user, activityId, buildAttemptSnapshot]);
+
+  useTabRestrictionMonitor({
+    enabled: examMonitoring.restrictTabChange && !isAdminPreview,
+    onTabChangeOrExit: handleTabViolation,
+    onBeforeUnloadSave: handleBeforeUnloadSave
+  });
+
+  const handleAnswerPasteKeyDown = (e) => {
+    if (!turnOffPaste) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+      e.preventDefault();
+    }
+  };
+
+  const handleAnswerPasteBlock = (e) => {
+    if (turnOffPaste) {
+      e.preventDefault();
+    }
+  };
 
   // Helper to extract clean array of uploaded answer files for a question
   const getUploadedAnswerFiles = useCallback((questionId) => {
@@ -1309,6 +1474,9 @@ export default function StudentAttendancePaper({
                       placeholder="Type your response here clearly..."
                       value={answers[currentQuestion.id] || ''}
                       onChange={(e) => handleWrittenChange(currentQuestion.id, e.target.value)}
+                      onPaste={handleAnswerPasteBlock}
+                      onDrop={handleAnswerPasteBlock}
+                      onKeyDown={handleAnswerPasteKeyDown}
                     ></textarea>
                   </div>
                 </div>
@@ -1390,6 +1558,9 @@ export default function StudentAttendancePaper({
                       placeholder="Add any additional notes or details about your uploaded solution..."
                       value={answers[`${currentQuestion.id}_notes`] ?? answers[`${currentQuestion.id}_description`] ?? answers[`${currentQuestion.id}_text`] ?? ''}
                       onChange={(e) => setAnswers((prev) => ({ ...prev, [`${currentQuestion.id}_notes`]: e.target.value }))}
+                      onPaste={handleAnswerPasteBlock}
+                      onDrop={handleAnswerPasteBlock}
+                      onKeyDown={handleAnswerPasteKeyDown}
                     />
                   </div>
                 </div>
@@ -1682,6 +1853,12 @@ export default function StudentAttendancePaper({
             </div>
           </div>
         </div>
+      )}
+      {/* On-Device Face & Smart Device Detection Monitor (lazy-loaded only when enabled) */}
+      {examMonitoring.faceAndDeviceDetection && !isAdminPreview && (
+        <Suspense fallback={null}>
+          <ExamProctoringMonitor enabled={true} />
+        </Suspense>
       )}
     </div>
   );

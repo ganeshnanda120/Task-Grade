@@ -1,6 +1,7 @@
 import { doc, setDoc, getDoc, onSnapshot, runTransaction } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { auth, db, storage } from '../firebase.js';
+import { invalidateAdminActivitiesCache } from './adminCache.js';
 import {
   getActivityOwnerUid,
   getActivityPermissionsForUser,
@@ -236,7 +237,8 @@ const BASIC_INFO_KEYS = [
   'autoGradeMCQ',
   'enableNegativeMarking',
   'negativeMarkValue',
-  'showPercentageScore'
+  'showPercentageScore',
+  'examMonitoring'
 ];
 
 const hasChangedJson = (a, b) => JSON.stringify(a ?? null) !== JSON.stringify(b ?? null);
@@ -457,6 +459,7 @@ export const saveActivityDraft = async (activityId, activityData, user = null) =
     // Ignore quota issues
   }
 
+  invalidateAdminActivitiesCache();
   return payloadToReturn;
 };
 
@@ -857,11 +860,27 @@ export const publishActivity = async (activityId, fullPayload, user = null) => {
   }
 
   try {
+    const summaryRef = doc(db, 'activities', activityId, 'participantStats', 'summary');
+    const summarySnap = await getDoc(summaryRef);
+    if (!summarySnap.exists()) {
+      await setDoc(summaryRef, {
+        count: 0,
+        reconciled: true,
+        migrating: false,
+        updatedAt: new Date().toISOString()
+      });
+    }
+  } catch {
+    // Non-fatal if offline or rules not yet deployed
+  }
+
+  try {
     localStorage.setItem(`quizora_activity_${activityId}`, JSON.stringify(finalPayload));
   } catch {
     // Ignore quota issues
   }
 
+  invalidateAdminActivitiesCache();
   return finalPayload;
 };
 
@@ -1006,6 +1025,7 @@ export const updateExistingActivity = async (activityId, updatedData, user) => {
     // Ignore quota issues
   }
 
+  invalidateAdminActivitiesCache();
   return finalPayload;
 };
 

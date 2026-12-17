@@ -7,6 +7,11 @@ import {
 } from '../../services/evaluationService';
 import { subscribeActivityById } from '../../services/activityService';
 import {
+  acquireSubmissionEditLease,
+  recordShareAuditEvent,
+  releaseSubmissionEditLease
+} from '../../services/answerSheetShareService';
+import {
   ACTIVITY_PERMISSIONS,
   hasActivityPermission
 } from '../../services/activityPermissionService';
@@ -17,10 +22,24 @@ import {
 } from '../../utils/questionUtils';
 import ActivityAccessDenied from './ActivityAccessDenied';
 
-export default function SubmissionChecker({ submission, activity: initialActivity, user, onClose, onGraded }) {
+export default function SubmissionChecker({
+  submission,
+  activity: initialActivity,
+  user,
+  onClose,
+  onGraded,
+  shareContext = null,
+  onReloadSubmission = null
+}) {
   const [liveActivity, setLiveActivity] = useState(initialActivity);
   const activity = liveActivity || initialActivity;
   const activityId = activity?.activityId || submission?.activityId;
+  const isSharedSession = Boolean(shareContext?.tokenHash);
+  const isReadOnlyShare = isSharedSession && !shareContext?.canEdit;
+  const [leaseConflict, setLeaseConflict] = useState(null);
+  const [expectedVersion, setExpectedVersion] = useState(() =>
+    Number(submission?.evaluationVersion || 0)
+  );
 
   useEffect(() => {
     if (!activityId) return () => {};
@@ -30,10 +49,73 @@ export default function SubmissionChecker({ submission, activity: initialActivit
     return () => unsub();
   }, [activityId]);
 
+  // Record open event & acquire temporary editing lease when editing is allowed
+  useEffect(() => {
+    if (!submission?.submissionId || !user?.uid) return () => {};
+    let active = true;
+
+    if (isSharedSession && activityId) {
+      recordShareAuditEvent({
+        activityId,
+        submissionId: submission.submissionId,
+        shareId: shareContext?.tokenHash || null,
+        eventType: 'SUBMISSION_OPENED',
+        actorUid: user.uid,
+        actorName: user.displayName || user.email || 'Recipient',
+        details: { canEdit: Boolean(shareContext?.canEdit) }
+      });
+    }
+
+    if (!isReadOnlyShare) {
+      acquireSubmissionEditLease(
+        submission.submissionId,
+        {
+          uid: user.uid,
+          name: user.displayName || user.email?.split('@')[0] || 'Checker',
+          email: user.email || ''
+        },
+        {
+          shareId: shareContext?.tokenHash || null,
+          shareTokenHash: shareContext?.tokenHash || null
+        }
+      )
+        .then((res) => {
+          if (!active) return;
+          if (res?.evaluationVersion !== undefined) {
+            setExpectedVersion(res.evaluationVersion);
+          }
+          if (!res?.acquired && res?.conflict) {
+            setLeaseConflict(res.conflict);
+          } else {
+            setLeaseConflict(null);
+          }
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      active = false;
+      if (!isReadOnlyShare) {
+        releaseSubmissionEditLease(submission.submissionId, user.uid);
+      }
+    };
+  }, [
+    submission?.submissionId,
+    user?.uid,
+    user?.displayName,
+    user?.email,
+    activityId,
+    isSharedSession,
+    isReadOnlyShare,
+    shareContext?.tokenHash,
+    shareContext?.canEdit
+  ]);
+
   const canEvaluate = useMemo(() => {
+    if (isSharedSession) return true;
     if (!activity || !user?.uid) return true;
     return hasActivityPermission(activity, user.uid, ACTIVITY_PERMISSIONS.EVALUATION);
-  }, [activity, user?.uid]);
+  }, [activity, user?.uid, isSharedSession]);
 
   const normalized = useMemo(() => normalizeActivityQuestions(activity), [activity]);
 
@@ -101,6 +183,7 @@ export default function SubmissionChecker({ submission, activity: initialActivit
 
   // Handle individual marks input with validation
   const handleMarksChange = (question, val) => {
+    if (isReadOnlyShare) return;
     setIsDirty(true);
     setSaveSuccessMsg('');
     setError('');
@@ -128,6 +211,7 @@ export default function SubmissionChecker({ submission, activity: initialActivit
 
   // Handle individual question feedback
   const handleFeedbackChange = (questionId, val) => {
+    if (isReadOnlyShare) return;
     setIsDirty(true);
     setSaveSuccessMsg('');
     setGrades((prev) => ({
@@ -150,6 +234,10 @@ export default function SubmissionChecker({ submission, activity: initialActivit
 
   // Save Evaluation (Draft / Progress)
   const handleSaveProgress = async () => {
+    if (isReadOnlyShare) {
+      setError('View Only permission: You cannot modify marks or feedback.');
+      return;
+    }
     setError('');
     setSaveSuccessMsg('');
 
@@ -167,6 +255,8 @@ export default function SubmissionChecker({ submission, activity: initialActivit
         grades,
         overallRemark,
         isPublishing: false,
+        shareTokenHash: shareContext?.tokenHash || null,
+        expectedVersion,
         evaluator: {
           uid: user?.uid,
           name: user?.displayName || user?.email?.split('@')[0] || activity?.adminName || 'Admin',
@@ -174,8 +264,14 @@ export default function SubmissionChecker({ submission, activity: initialActivit
         }
       });
 
+      setExpectedVersion(Number(updated?.evaluationVersion || expectedVersion + 1));
+      setLeaseConflict(null);
       setIsDirty(false);
-      setSaveSuccessMsg('Evaluation progress saved successfully!');
+      setSaveSuccessMsg(
+        isSharedSession
+          ? 'Evaluation saved successfully!'
+          : 'Evaluation progress saved successfully!'
+      );
       if (onGraded) onGraded(updated);
       setTimeout(() => setSaveSuccessMsg(''), 4000);
     } catch (err) {
@@ -349,7 +445,10 @@ export default function SubmissionChecker({ submission, activity: initialActivit
           </div>
 
           <div className="checker-header-right flex-align-center gap-2">
-            {isPublished && (
+            {isReadOnlyShare && (
+              <span className="badge badge-secondary text-xs">View Only</span>
+            )}
+            {!isSharedSession && isPublished && (
               <button
                 type="button"
                 className="btn btn-ghost btn-sm text-danger"
@@ -360,23 +459,27 @@ export default function SubmissionChecker({ submission, activity: initialActivit
                 Unpublish
               </button>
             )}
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={handleSaveProgress}
-              disabled={saving}
-            >
-              {saving ? 'Saving...' : 'Save Draft'}
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={() => setShowPublishModal(true)}
-              disabled={saving || !evaluationResult.isComplete}
-              title={!evaluationResult.isComplete ? 'Complete all questions before publishing' : 'Publish result to student'}
-            >
-              {isPublished ? 'Update & Republish' : 'Publish Result'} &rarr;
-            </button>
+            {!isReadOnlyShare && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={handleSaveProgress}
+                disabled={saving}
+              >
+                {saving ? 'Saving...' : isSharedSession ? 'Save Evaluation' : 'Save Draft'}
+              </button>
+            )}
+            {!isSharedSession && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => setShowPublishModal(true)}
+                disabled={saving || !evaluationResult.isComplete}
+                title={!evaluationResult.isComplete ? 'Complete all questions before publishing' : 'Publish result to student'}
+              >
+                {isPublished ? 'Update & Republish' : 'Publish Result'} &rarr;
+              </button>
+            )}
             <button className="modal-close-btn" onClick={handleRequestClose} aria-label="Close modal">
               &times;
             </button>
@@ -384,7 +487,52 @@ export default function SubmissionChecker({ submission, activity: initialActivit
         </div>
 
         {/* Alerts / Feedback Message */}
-        {error && <div className="alert alert-error m-4 mb-0">{error}</div>}
+        {leaseConflict && (
+          <div className="alert alert-error m-4 mb-0 flex-between flex-wrap gap-2">
+            <span>
+              ⚠️ <strong>{leaseConflict.name || 'Another checker'}</strong> is currently editing this paper. Reload to see the latest saved marks before making changes.
+            </span>
+            <div className="flex gap-2">
+              {onReloadSubmission && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  onClick={() => onReloadSubmission(submission.submissionId)}
+                >
+                  Reload Latest
+                </button>
+              )}
+              {!isSharedSession && (
+                <button
+                  type="button"
+                  className="btn btn-danger btn-xs"
+                  onClick={async () => {
+                    await releaseSubmissionEditLease(submission.submissionId, user?.uid, {
+                      forceAdminRelease: true
+                    });
+                    setLeaseConflict(null);
+                  }}
+                >
+                  Release Stale Lock
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+        {error && (
+          <div className="alert alert-error m-4 mb-0 flex-between flex-wrap gap-2">
+            <span>{error}</span>
+            {String(error).startsWith('CONFLICT:') && onReloadSubmission && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                onClick={() => onReloadSubmission(submission.submissionId)}
+              >
+                Reload Latest
+              </button>
+            )}
+          </div>
+        )}
         {saveSuccessMsg && <div className="alert alert-success m-4 mb-0">{saveSuccessMsg}</div>}
 
         <div className="checker-workspace-layout">
@@ -703,6 +851,7 @@ export default function SubmissionChecker({ submission, activity: initialActivit
                                       placeholder="Enter marks..."
                                       step="0.25"
                                       value={currentMarksAwarded}
+                                      disabled={isReadOnlyShare}
                                       onChange={(e) => handleMarksChange(q, e.target.value)}
                                     />
                                     <span className="marks-suffix">/ {q.marks || 0}</span>
@@ -720,6 +869,7 @@ export default function SubmissionChecker({ submission, activity: initialActivit
                                     className="form-input feedback-text-input"
                                     placeholder="Add constructive feedback for participant..."
                                     value={currentFeedback}
+                                    disabled={isReadOnlyShare}
                                     onChange={(e) => handleFeedbackChange(q.id, e.target.value)}
                                   />
                                 </div>
@@ -744,7 +894,9 @@ export default function SubmissionChecker({ submission, activity: initialActivit
                   rows="3"
                   placeholder="e.g. Excellent conceptual grasp on written questions. Review MCQ options carefully..."
                   value={overallRemark}
+                  disabled={isReadOnlyShare}
                   onChange={(e) => {
+                    if (isReadOnlyShare) return;
                     setIsDirty(true);
                     setOverallRemark(e.target.value);
                   }}
@@ -826,25 +978,29 @@ export default function SubmissionChecker({ submission, activity: initialActivit
               </div>
 
               {/* Action Buttons */}
-              <div className="sidebar-actions-stack flex flex-col gap-2">
-                <button
-                  type="button"
-                  className="btn btn-secondary w-full"
-                  onClick={handleSaveProgress}
-                  disabled={saving}
-                >
-                  {saving ? 'Saving...' : 'Save Draft Progress'}
-                </button>
+              {!isReadOnlyShare && (
+                <div className="sidebar-actions-stack flex flex-col gap-2">
+                  <button
+                    type="button"
+                    className="btn btn-secondary w-full"
+                    onClick={handleSaveProgress}
+                    disabled={saving}
+                  >
+                    {saving ? 'Saving...' : isSharedSession ? 'Save Evaluation' : 'Save Draft Progress'}
+                  </button>
 
-                <button
-                  type="button"
-                  className={`btn ${evaluationResult.isComplete ? 'btn-primary' : 'btn-disabled'} w-full`}
-                  onClick={() => setShowPublishModal(true)}
-                  disabled={saving || !evaluationResult.isComplete}
-                >
-                  {isPublished ? 'Update Published Result' : 'Publish Result'} →
-                </button>
-              </div>
+                  {!isSharedSession && (
+                    <button
+                      type="button"
+                      className={`btn ${evaluationResult.isComplete ? 'btn-primary' : 'btn-disabled'} w-full`}
+                      onClick={() => setShowPublishModal(true)}
+                      disabled={saving || !evaluationResult.isComplete}
+                    >
+                      {isPublished ? 'Update Published Result' : 'Publish Result'} →
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Audit History Toggle (Phase 8) */}

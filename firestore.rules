@@ -49,6 +49,81 @@ service cloud.firestore {
       return activityExists(activityId) && hasPerm(activityData(activityId), permKey);
     }
 
+    function shareGrantExists(activityId) {
+      return exists(/databases/$(database)/documents/activities/$(activityId)/sharedAccess/$(request.auth.uid));
+    }
+
+    function shareGrantData(activityId) {
+      return get(/databases/$(database)/documents/activities/$(activityId)/sharedAccess/$(request.auth.uid)).data;
+    }
+
+    function shareDocExists(shareHash) {
+      return exists(/databases/$(database)/documents/answerSheetShares/$(shareHash));
+    }
+
+    function shareDocData(shareHash) {
+      return get(/databases/$(database)/documents/answerSheetShares/$(shareHash)).data;
+    }
+
+    function isShareActive(share) {
+      return share.status == 'ACTIVE' &&
+        (!('expiresAtMs' in share) || share.expiresAtMs == null || request.time.toMillis() < share.expiresAtMs);
+    }
+
+    function hasActiveShareForActivity(activityId) {
+      return isSignedIn() &&
+        shareGrantExists(activityId) &&
+        shareDocExists(shareGrantData(activityId).shareHash) &&
+        isShareActive(shareDocData(shareGrantData(activityId).shareHash)) &&
+        shareDocData(shareGrantData(activityId).shareHash).activityId == activityId;
+    }
+
+    function canReadSubmissionViaShare(activityId, submissionId, subData) {
+      let share = shareDocData(shareGrantData(activityId).shareHash);
+      return hasActiveShareForActivity(activityId) &&
+        (
+          share.shareType == 'COMMON' ||
+          (
+            share.shareType == 'INDIVIDUAL' &&
+            share.submissionId == submissionId &&
+            (!('participantId' in share) || share.participantId == null || share.participantId == subData.userUid)
+          )
+        ) &&
+        (
+          share.shareType == 'INDIVIDUAL' ||
+          share.visibilityMode == 'BOTH' ||
+          (share.visibilityMode == 'CHECKED' && ('evaluationStatus' in subData) && subData.evaluationStatus == 'completed') ||
+          (share.visibilityMode == 'UNCHECKED' && (!('evaluationStatus' in subData) || subData.evaluationStatus != 'completed'))
+        );
+    }
+
+    function canListSubmissionsViaShare(activityId) {
+      return hasActiveShareForActivity(activityId) &&
+        shareDocData(shareGrantData(activityId).shareHash).shareType == 'COMMON';
+    }
+
+    function canUpdateSubmissionViaShare(activityId, submissionId) {
+      let share = shareDocData(shareGrantData(activityId).shareHash);
+      return canReadSubmissionViaShare(activityId, submissionId, resource.data) &&
+        share.editingPermission == 'ALLOW_CHANGES' &&
+        (share.shareType == 'INDIVIDUAL' || share.visibilityMode != 'CHECKED') &&
+        request.resource.data.userUid == resource.data.userUid &&
+        request.resource.data.activityId == resource.data.activityId &&
+        request.resource.data.answers == resource.data.answers &&
+        request.resource.data.participantData == resource.data.participantData &&
+        (!('isPublished' in resource.data) || request.resource.data.isPublished == resource.data.isPublished) &&
+        (!('publicationStatus' in resource.data) || request.resource.data.publicationStatus == resource.data.publicationStatus) &&
+        (!('resultsPublished' in resource.data) || request.resource.data.resultsPublished == resource.data.resultsPublished) &&
+        (!('deletedAt' in resource.data) || request.resource.data.deletedAt == resource.data.deletedAt) &&
+        (!('isDeleted' in resource.data) || request.resource.data.isDeleted == resource.data.isDeleted) &&
+        onlyKeysChanged([
+          'questionGrades', 'overallRemark', 'score', 'rawScore', 'totalMarks', 'percentage',
+          'partScores', 'sectionScores', 'correctAnswers', 'incorrectAnswers', 'partialAnswers',
+          'unansweredQuestions', 'evaluationStatus', 'status', 'lastEvaluatedAt', 'lastEvaluatedBy',
+          'lastEvaluatedByUid', 'evaluationHistory', 'evaluationVersion', 'activeEditor', 'updatedAt'
+        ]);
+    }
+
     function onlyKeysChanged(allowedKeys) {
       return request.resource.data.diff(resource.data).affectedKeys().hasOnly(allowedKeys);
     }
@@ -105,7 +180,8 @@ service cloud.firestore {
         'adminTimezone', 'adminTimezoneOffset', 'partMode',
         'partNavigationMode', 'isMultiPart', 'timeConfiguration',
         'duration', 'password', 'participantLimit', 'autoGradeMCQ',
-        'enableNegativeMarking', 'negativeMarkValue', 'showPercentageScore'
+        'enableNegativeMarking', 'negativeMarkValue', 'showPercentageScore',
+        'examMonitoring'
       ];
       let questionKeys = ['parts', 'sections'];
       let formKeys = ['participantForm'];
@@ -124,6 +200,7 @@ service cloud.firestore {
           'partNavigationMode', 'isMultiPart', 'timeConfiguration',
           'duration', 'password', 'participantLimit', 'autoGradeMCQ',
           'enableNegativeMarking', 'negativeMarkValue', 'showPercentageScore',
+          'examMonitoring',
           'parts', 'sections', 'participantForm',
           'updatedAt', 'lastModifiedByUid', 'lastModifiedByName'
         ]) &&
@@ -154,7 +231,8 @@ service cloud.firestore {
         resource == null ||
         isOwnerOf(resource.data) ||
         isActiveAdminOf(resource.data) ||
-        resource.data.status == 'published'
+        resource.data.status == 'published' ||
+        hasActiveShareForActivity(activityId)
       );
 
       allow list: if isSignedIn() && (
@@ -179,6 +257,45 @@ service cloud.firestore {
 
       allow delete: if isOwnerOf(resource.data);
 
+      // Active Answer Sheet Share Session Grants (bound to authenticated UID + valid share tokenHash)
+      match /sharedAccess/{uid} {
+        allow read: if isSignedIn() && (
+          request.auth.uid == uid ||
+          isOwnerOf(activityData(activityId)) ||
+          hasPerm(activityData(activityId), 'evaluation')
+        );
+        allow create, update: if isSignedIn() &&
+          request.auth.uid == uid &&
+          request.resource.data.uid == request.auth.uid &&
+          request.resource.data.activityId == activityId &&
+          request.resource.data.shareHash is string &&
+          shareDocExists(request.resource.data.shareHash) &&
+          shareDocData(request.resource.data.shareHash).activityId == activityId &&
+          isShareActive(shareDocData(request.resource.data.shareHash));
+        allow delete: if isSignedIn() && (
+          request.auth.uid == uid ||
+          isOwnerOf(activityData(activityId))
+        );
+      }
+
+      // Immutable Answer Sheet Sharing & Collaborative Evaluation Audit Logs
+      match /shareAuditLogs/{logId} {
+        allow read: if isSignedIn() && activityExists(activityId) && (
+          isOwnerOf(activityData(activityId)) ||
+          hasPerm(activityData(activityId), 'evaluation')
+        );
+        allow create: if isSignedIn() &&
+          activityExists(activityId) &&
+          request.resource.data.actorUid == request.auth.uid &&
+          request.resource.data.activityId == activityId &&
+          (
+            isOwnerOf(activityData(activityId)) ||
+            hasPerm(activityData(activityId), 'evaluation') ||
+            hasActiveShareForActivity(activityId)
+          );
+        allow update, delete: if false;
+      }
+
       // Immutable Activity Audit Logs
       match /auditLogs/{logId} {
         allow read: if isSignedIn() && activityExists(activityId) && (
@@ -193,6 +310,118 @@ service cloud.firestore {
             isActiveAdminOf(activityData(activityId))
           );
         allow update, delete: if false;
+      }
+
+      // Participant Exam Monitoring Attempts (Tab Restrictions, Pause, Block, Autosave)
+      match /attempts/{participantUid} {
+        allow read: if isSignedIn() && (
+          request.auth.uid == participantUid ||
+          (activityExists(activityId) && (
+            isOwnerOf(activityData(activityId)) ||
+            hasPerm(activityData(activityId), 'evaluation')
+          ))
+        );
+
+        allow create: if isSignedIn() &&
+          request.auth.uid == participantUid &&
+          request.resource.data.participantUid == request.auth.uid &&
+          request.resource.data.activityId == activityId;
+
+        allow update: if isSignedIn() &&
+          request.auth.uid == participantUid &&
+          request.resource.data.participantUid == resource.data.participantUid &&
+          request.resource.data.activityId == resource.data.activityId &&
+          resource.data.attemptStatus != 'BLOCKED' &&
+          (
+            resource.data.attemptStatus != 'PAUSED' ||
+            request.time.toMillis() >= resource.data.pauseEndsAtMs
+          );
+
+        allow delete: if false;
+      }
+
+      // Lightweight Participant Slot Registry (strictly private to owner, eval admin, and the slot's own user)
+      match /participantSlots/{participantUid} {
+        allow read: if isSignedIn() && (
+          request.auth.uid == participantUid ||
+          isOwnerOf(activityData(activityId)) ||
+          hasPerm(activityData(activityId), 'evaluation')
+        );
+        allow create: if isSignedIn() &&
+          request.resource.data.keys().hasOnly(['participantUid', 'activityId', 'registeredAt']) &&
+          request.resource.data.participantUid is string &&
+          request.resource.data.participantUid == participantUid &&
+          request.resource.data.activityId is string &&
+          request.resource.data.activityId == activityId &&
+          request.resource.data.registeredAt is string &&
+          (
+            (
+              request.auth.uid == participantUid &&
+              !exists(/databases/$(database)/documents/activities/$(activityId)/participantSlots/$(participantUid)) &&
+              exists(/databases/$(database)/documents/activities/$(activityId)/participantStats/summary) &&
+              get(/databases/$(database)/documents/activities/$(activityId)/participantStats/summary).data.reconciled == true &&
+              (
+                !('migrating' in get(/databases/$(database)/documents/activities/$(activityId)/participantStats/summary).data) ||
+                get(/databases/$(database)/documents/activities/$(activityId)/participantStats/summary).data.migrating != true
+              ) &&
+              existsAfter(/databases/$(database)/documents/activities/$(activityId)/participantStats/summary) &&
+              getAfter(/databases/$(database)/documents/activities/$(activityId)/participantStats/summary).data.count ==
+                get(/databases/$(database)/documents/activities/$(activityId)/participantStats/summary).data.count + 1
+            ) ||
+            isOwnerOf(activityData(activityId)) ||
+            hasPerm(activityData(activityId), 'evaluation')
+          );
+        allow update: if false;
+        allow delete: if isSignedIn() && (
+          isOwnerOf(activityData(activityId)) ||
+          hasPerm(activityData(activityId), 'evaluation')
+        );
+      }
+
+      // Aggregate-only Participant Count Summary (exposes count/reconciled only; zero PII/UIDs)
+      match /participantStats/{statId} {
+        allow read: if isSignedIn() && statId == 'summary';
+        // Only Owner or Evaluation Admin may initialize a missing summary
+        allow create: if isSignedIn() && statId == 'summary' &&
+          request.resource.data.keys().hasOnly(['count', 'reconciled', 'migrating', 'migrationLockId', 'migrationStartedAt', 'updatedAt']) &&
+          request.resource.data.count is int &&
+          request.resource.data.count >= 0 &&
+          request.resource.data.reconciled is bool &&
+          request.resource.data.updatedAt is string &&
+          (
+            isOwnerOf(activityData(activityId)) ||
+            hasPerm(activityData(activityId), 'evaluation')
+          );
+        allow update: if isSignedIn() && statId == 'summary' &&
+          request.resource.data.keys().hasOnly(['count', 'reconciled', 'migrating', 'migrationLockId', 'migrationStartedAt', 'updatedAt']) &&
+          request.resource.data.count is int &&
+          request.resource.data.count >= 0 &&
+          request.resource.data.reconciled is bool &&
+          request.resource.data.updatedAt is string &&
+          (
+            isOwnerOf(activityData(activityId)) ||
+            hasPerm(activityData(activityId), 'evaluation') ||
+            (
+              onlyKeysChanged(['count', 'reconciled', 'updatedAt']) &&
+              resource.data.reconciled == true &&
+              (!('migrating' in resource.data) || resource.data.migrating != true) &&
+              request.resource.data.reconciled == true &&
+              (!('migrating' in request.resource.data) || request.resource.data.migrating != true) &&
+              request.resource.data.count == resource.data.count + 1 &&
+              !exists(/databases/$(database)/documents/activities/$(activityId)/participantSlots/$(request.auth.uid)) &&
+              existsAfter(/databases/$(database)/documents/activities/$(activityId)/participantSlots/$(request.auth.uid)) &&
+              request.resource.data.count <= (
+                ('participantLimit' in activityData(activityId) && activityData(activityId).participantLimit is int && activityData(activityId).participantLimit > 0)
+                  ? activityData(activityId).participantLimit
+                  : (
+                    ('participantLimit' in activityData(activityId) && activityData(activityId).participantLimit is string && activityData(activityId).participantLimit.matches('^[1-9][0-9]*$'))
+                      ? int(activityData(activityId).participantLimit)
+                      : 100
+                  )
+              )
+            )
+          );
+        allow delete: if false;
       }
     }
 
@@ -243,22 +472,68 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Answer Sheet Sharing Links (Hashed token document IDs)
+    match /answerSheetShares/{tokenHash} {
+      allow get: if isSignedIn();
+      allow list: if isSignedIn() && (
+        isActivityOwnerById(resource.data.activityId) ||
+        hasActivityPermById(resource.data.activityId, 'evaluation')
+      );
+      allow create: if isSignedIn() &&
+        request.resource.data.createdBy == request.auth.uid &&
+        request.resource.data.tokenHash == tokenHash &&
+        request.resource.data.shareId == tokenHash &&
+        request.resource.data.status == 'ACTIVE' &&
+        hasActivityPermById(request.resource.data.activityId, 'evaluation');
+      allow update: if isSignedIn() && (
+        (
+          hasActivityPermById(resource.data.activityId, 'evaluation') &&
+          request.resource.data.activityId == resource.data.activityId &&
+          request.resource.data.tokenHash == resource.data.tokenHash &&
+          request.resource.data.shareType == resource.data.shareType
+        ) ||
+        (
+          isShareActive(resource.data) &&
+          onlyKeysChanged(['lastAccessedAt'])
+        )
+      );
+      allow delete: if false;
+    }
+
     // Participant Submissions & Evaluation Records
     match /submissions/{submissionId} {
-      allow read: if isSignedIn() && (
+      allow get: if isSignedIn() && (
         resource.data.userUid == request.auth.uid ||
-        hasActivityPermById(resource.data.activityId, 'evaluation')
+        hasActivityPermById(resource.data.activityId, 'evaluation') ||
+        canReadSubmissionViaShare(resource.data.activityId, submissionId, resource.data)
+      );
+
+      allow list: if isSignedIn() && (
+        resource.data.userUid == request.auth.uid ||
+        hasActivityPermById(resource.data.activityId, 'evaluation') ||
+        canListSubmissionsViaShare(resource.data.activityId)
       );
 
       allow create: if isSignedIn() &&
-        request.resource.data.userUid == request.auth.uid;
+        request.resource.data.userUid == request.auth.uid &&
+        (
+          !exists(/databases/$(database)/documents/activities/$(request.resource.data.activityId)/attempts/$(request.auth.uid)) ||
+          (
+            get(/databases/$(database)/documents/activities/$(request.resource.data.activityId)/attempts/$(request.auth.uid)).data.attemptStatus != 'BLOCKED' &&
+            get(/databases/$(database)/documents/activities/$(request.resource.data.activityId)/attempts/$(request.auth.uid)).data.attemptStatus != 'PAUSED'
+          )
+        );
 
-      allow update: if isSignedIn() &&
-        hasActivityPermById(resource.data.activityId, 'evaluation') &&
-        request.resource.data.userUid == resource.data.userUid &&
-        request.resource.data.activityId == resource.data.activityId &&
-        request.resource.data.answers == resource.data.answers &&
-        request.resource.data.participantData == resource.data.participantData;
+      allow update: if isSignedIn() && (
+        (
+          hasActivityPermById(resource.data.activityId, 'evaluation') &&
+          request.resource.data.userUid == resource.data.userUid &&
+          request.resource.data.activityId == resource.data.activityId &&
+          request.resource.data.answers == resource.data.answers &&
+          request.resource.data.participantData == resource.data.participantData
+        ) ||
+        canUpdateSubmissionViaShare(resource.data.activityId, submissionId)
+      );
 
       allow delete: if isSignedIn() && isActivityOwnerById(resource.data.activityId);
     }

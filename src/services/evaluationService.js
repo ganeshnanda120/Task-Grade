@@ -1,4 +1,4 @@
-import { doc, getDoc, setDoc, deleteDoc, getDocs, collection, query, where } from 'firebase/firestore';
+import { doc, getDoc, setDoc, deleteDoc, getDocs, collection, query, where, runTransaction } from 'firebase/firestore';
 import { auth, db } from '../firebase.js';
 import {
   normalizeActivityQuestions,
@@ -9,6 +9,11 @@ import {
   hasActivityPermission,
   recordActivityAuditLog
 } from './activityPermissionService.js';
+import {
+  canEditSubmissionUnderShare,
+  recordShareAuditEvent,
+  revalidateShareAccess
+} from './answerSheetShareService.js';
 import { sortNewestFirst } from '../utils/timeUtils.js';
 
 /**
@@ -444,13 +449,31 @@ export const saveEvaluation = async (submissionId, {
   grades,
   overallRemark = '',
   isPublishing = false,
-  evaluator = {}
+  evaluator = {},
+  shareTokenHash = null,
+  expectedVersion = null,
+  forceOverwrite = false
 }) => {
   if (!submissionId) throw new Error("Submission ID is required");
 
   const targetActivityId = activity?.activityId || submission?.activityId;
-  const authoritativeActivity = await assertEvaluationAuthorization(targetActivityId, activity, evaluator?.uid);
-  const evalActivity = authoritativeActivity || activity;
+  let evalActivity = activity;
+
+  if (shareTokenHash) {
+    if (isPublishing) {
+      throw new Error('Unauthorized: Shared link recipients cannot publish results.');
+    }
+    await revalidateShareAccess(shareTokenHash, submission, { requireEdit: true });
+    if (targetActivityId) {
+      const actSnap = await getDoc(doc(db, 'activities', targetActivityId));
+      if (actSnap.exists()) {
+        evalActivity = { activityId: targetActivityId, ...actSnap.data() };
+      }
+    }
+  } else {
+    const authoritativeActivity = await assertEvaluationAuthorization(targetActivityId, activity, evaluator?.uid);
+    evalActivity = authoritativeActivity || activity;
+  }
 
   const now = new Date().toISOString();
   const evaluationResult = calculateSubmissionEvaluation(evalActivity, submission, grades);
@@ -526,27 +549,99 @@ export const saveEvaluation = async (submissionId, {
     lastEvaluatedAt: now,
     lastEvaluatedBy: actorName,
     lastEvaluatedByUid: actorUid,
-    evaluationHistory: updatedHistory
+    evaluationHistory: updatedHistory,
+    evaluationVersion: Number(submission.evaluationVersion || 0) + 1,
+    updatedAt: now
   };
 
-  try {
-    localStorage.setItem(`quizora_sub_${submissionId}`, JSON.stringify(updatedPayload));
-  } catch {
-    // Ignore quota issues
-  }
-
+  let persistedPayload;
   try {
     const docRef = doc(db, 'submissions', submissionId);
-    await setDoc(docRef, updatedPayload, { merge: true });
-    if (import.meta.env?.DEV) {
-      console.log(`[Task Grade Evaluation] Successfully persisted submission ${submissionId}. Status: ${newEvalStatus}, Published: ${updatedPayload.isPublished}`);
+    persistedPayload = await runTransaction(db, async (tx) => {
+      const freshSnap = await tx.get(docRef);
+      const freshData = freshSnap.exists() ? freshSnap.data() : null;
+      const freshVersion = Number(freshData?.evaluationVersion || 0);
+
+      if (
+        expectedVersion !== null &&
+        expectedVersion !== undefined &&
+        freshVersion !== Number(expectedVersion) &&
+        !forceOverwrite
+      ) {
+        throw new Error(
+          'CONFLICT: Another checker updated this paper. Please reload the latest evaluation before saving.'
+        );
+      }
+
+      const activeEd = freshData?.activeEditor;
+      if (
+        activeEd?.uid &&
+        activeEd.uid !== actorUid &&
+        Number(activeEd.expiresAtMs || 0) > Date.now() &&
+        !forceOverwrite
+      ) {
+        throw new Error(
+          `CONFLICT: ${activeEd.name || 'Another checker'} is currently editing this paper.`
+        );
+      }
+
+      const nextPayload = {
+        ...updatedPayload,
+        evaluationVersion: freshVersion + 1
+      };
+      if (shareTokenHash) {
+        // Shared recipients can only update evaluation fields (enforced by Firestore rules)
+        tx.update(docRef, {
+          questionGrades: nextPayload.questionGrades,
+          overallRemark: nextPayload.overallRemark,
+          score: nextPayload.score,
+          rawScore: nextPayload.rawScore,
+          totalMarks: nextPayload.totalMarks,
+          percentage: nextPayload.percentage,
+          partScores: nextPayload.partScores,
+          sectionScores: nextPayload.sectionScores,
+          correctAnswers: nextPayload.correctAnswers,
+          incorrectAnswers: nextPayload.incorrectAnswers,
+          partialAnswers: nextPayload.partialAnswers,
+          unansweredQuestions: nextPayload.unansweredQuestions,
+          evaluationStatus: nextPayload.evaluationStatus,
+          status: nextPayload.status,
+          lastEvaluatedAt: nextPayload.lastEvaluatedAt,
+          lastEvaluatedBy: nextPayload.lastEvaluatedBy,
+          lastEvaluatedByUid: nextPayload.lastEvaluatedByUid,
+          evaluationHistory: nextPayload.evaluationHistory,
+          evaluationVersion: nextPayload.evaluationVersion,
+          updatedAt: nextPayload.updatedAt
+        });
+      } else {
+        tx.set(docRef, nextPayload, { merge: true });
+      }
+      return nextPayload;
+    });
+
+    try {
+      localStorage.setItem(`quizora_sub_${submissionId}`, JSON.stringify(persistedPayload));
+    } catch {
+      // Ignore quota issues
     }
   } catch (err) {
+    if (String(err?.message || '').startsWith('CONFLICT:')) {
+      await recordShareAuditEvent({
+        activityId: targetActivityId,
+        submissionId,
+        shareId: shareTokenHash || null,
+        eventType: 'CONFLICT_DETECTED',
+        actorUid,
+        actorName,
+        details: { message: err.message }
+      });
+      throw err;
+    }
     console.error("Firestore saveEvaluation error:", err);
     throw new Error(`Failed to save evaluation to Firestore: ${err.message}`, { cause: err });
   }
 
-  if (targetActivityId) {
+  if (targetActivityId && !shareTokenHash) {
     await recordActivityAuditLog(targetActivityId, {
       action: auditAction,
       actorUid,
@@ -556,7 +651,28 @@ export const saveEvaluation = async (submissionId, {
     });
   }
 
-  return updatedPayload;
+  if (targetActivityId && (shareTokenHash || canEditSubmissionUnderShare)) {
+    const eventType = previousStatus === 'pending' && newEvalStatus !== 'pending'
+      ? 'EVALUATION_CREATED'
+      : 'EVALUATION_SAVED';
+    await recordShareAuditEvent({
+      activityId: targetActivityId,
+      submissionId,
+      shareId: shareTokenHash || null,
+      eventType,
+      actorUid,
+      actorName,
+      details: {
+        previousScore: previousScore ?? null,
+        newScore: persistedPayload.score,
+        previousStatus,
+        newStatus: newEvalStatus,
+        evaluationVersion: persistedPayload.evaluationVersion
+      }
+    });
+  }
+
+  return persistedPayload;
 };
 
 /**
@@ -649,6 +765,29 @@ export const softDeleteSubmission = async (submissionId, evaluator = {}) => {
   }
 
   await setDoc(doc(db, 'submissions', submissionId), deleteMeta, { merge: true });
+
+  if (submission.activityId && submission.userUid) {
+    try {
+      const slotRef = doc(db, 'activities', submission.activityId, 'participantSlots', submission.userUid);
+      const summaryRef = doc(db, 'activities', submission.activityId, 'participantStats', 'summary');
+      await runTransaction(db, async (tx) => {
+        const [slotSnap, summarySnap] = await Promise.all([tx.get(slotRef), tx.get(summaryRef)]);
+        if (slotSnap.exists()) {
+          tx.delete(slotRef);
+          if (summarySnap.exists()) {
+            const cur = Number(summarySnap.data()?.count || 0);
+            tx.update(summaryRef, {
+              count: Math.max(0, cur - 1),
+              updatedAt: new Date().toISOString()
+            });
+          }
+        }
+      });
+    } catch {
+      // Ignore slot cleanup notice
+    }
+  }
+
   return updatedPayload;
 };
 
@@ -689,6 +828,33 @@ export const restoreDeletedSubmission = async (submissionId, evaluator = {}) => 
   }
 
   await setDoc(doc(db, 'submissions', submissionId), restoreMeta, { merge: true });
+
+  if (submission.activityId && submission.userUid) {
+    try {
+      const slotRef = doc(db, 'activities', submission.activityId, 'participantSlots', submission.userUid);
+      const summaryRef = doc(db, 'activities', submission.activityId, 'participantStats', 'summary');
+      await runTransaction(db, async (tx) => {
+        const [slotSnap, summarySnap] = await Promise.all([tx.get(slotRef), tx.get(summaryRef)]);
+        if (!slotSnap.exists()) {
+          tx.set(slotRef, {
+            participantUid: submission.userUid,
+            activityId: submission.activityId,
+            registeredAt: submission.submittedAt || new Date().toISOString()
+          });
+          if (summarySnap.exists()) {
+            const cur = Number(summarySnap.data()?.count || 0);
+            tx.update(summaryRef, {
+              count: cur + 1,
+              updatedAt: new Date().toISOString()
+            });
+          }
+        }
+      });
+    } catch {
+      // Ignore slot restore notice
+    }
+  }
+
   return updatedPayload;
 };
 
@@ -725,6 +891,28 @@ export const permanentlyDeleteSubmission = async (submissionId, evaluator = {}) 
     await deleteDoc(doc(db, 'submissions', submissionId));
   } catch (err) {
     console.warn('Permanent submission delete notice:', err.message);
+  }
+
+  if (submission?.activityId && submission?.userUid) {
+    try {
+      const slotRef = doc(db, 'activities', submission.activityId, 'participantSlots', submission.userUid);
+      const summaryRef = doc(db, 'activities', submission.activityId, 'participantStats', 'summary');
+      await runTransaction(db, async (tx) => {
+        const [slotSnap, summarySnap] = await Promise.all([tx.get(slotRef), tx.get(summaryRef)]);
+        if (slotSnap.exists()) {
+          tx.delete(slotRef);
+          if (summarySnap.exists()) {
+            const cur = Number(summarySnap.data()?.count || 0);
+            tx.update(summaryRef, {
+              count: Math.max(0, cur - 1),
+              updatedAt: new Date().toISOString()
+            });
+          }
+        }
+      });
+    } catch {
+      // Ignore slot cleanup notice
+    }
   }
 };
 

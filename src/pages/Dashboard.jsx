@@ -1,14 +1,15 @@
-import { useState, useEffect, useRef, useMemo } from 'react';
+import { useState, useEffect, useRef, useMemo, lazy, Suspense } from 'react';
 import { signOut } from 'firebase/auth';
 import { auth } from '../firebase';
 import { useRouter, matchRoute } from '../router';
 import { getTimeBasedGreeting } from '../utils/greetingUtils';
-import ProfileModal from '../components/Profile/ProfileModal';
-import CreateActivityWizard from '../components/Admin/CreateActivityWizard';
-import AdminHome from '../components/Admin/AdminHome';
-import Step5FinalizeShare from '../components/Admin/Step5FinalizeShare';
 import ActivityAccessDenied from '../components/Admin/ActivityAccessDenied';
-import StudentSubmissionResult from '../components/Student/StudentSubmissionResult';
+
+const ProfileModal = lazy(() => import('../components/Profile/ProfileModal'));
+const CreateActivityWizard = lazy(() => import('../components/Admin/CreateActivityWizard'));
+const AdminHome = lazy(() => import('../components/Admin/AdminHome'));
+const Step5FinalizeShare = lazy(() => import('../components/Admin/Step5FinalizeShare'));
+const StudentSubmissionResult = lazy(() => import('../components/Student/StudentSubmissionResult'));
 import { getActivityById, subscribeActivityById } from '../services/activityService';
 import {
   ACTIVITY_PERMISSIONS,
@@ -199,6 +200,21 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
     return { activityId: invActivityId, token };
   };
 
+  // Shared Answer Sheet URL extraction helper (/shared-papers/:token or /shared-paper/:token)
+  const extractSharedPaperRoute = (urlInput) => {
+    if (!urlInput || !urlInput.trim()) return null;
+    const trimmed = urlInput.trim();
+    const commonMatch = trimmed.match(/\/shared-papers\/([^/?#]+)/i);
+    if (commonMatch && commonMatch[1]) {
+      return `/shared-papers/${encodeURIComponent(decodeURIComponent(commonMatch[1]))}`;
+    }
+    const individualMatch = trimmed.match(/\/shared-paper\/([^/?#]+)/i);
+    if (individualMatch && individualMatch[1]) {
+      return `/shared-paper/${encodeURIComponent(decodeURIComponent(individualMatch[1]))}`;
+    }
+    return null;
+  };
+
   // URL extraction helper
   const extractExamId = (urlInput) => {
     if (!urlInput || !urlInput.trim()) return '';
@@ -231,6 +247,12 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
     if (e) e.preventDefault();
     setUrlError('');
     setJoinedActivity(null);
+
+    const sharedRoute = extractSharedPaperRoute(examUrl);
+    if (sharedRoute) {
+      navigate(sharedRoute);
+      return;
+    }
 
     const inviteParams = extractAdminInviteParams(examUrl);
     if (inviteParams?.activityId) {
@@ -374,6 +396,7 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
 
   return (
     <div className="dashboard-layout">
+      <Suspense fallback={<div className="loading-center py-8"><div className="spinner"></div></div>}>
       {/* DASHBOARD HEADER */}
       <header className="dashboard-header">
         <div className="dashboard-header-inner">
@@ -1125,6 +1148,7 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
           </div>
         </div>
       )}
+      </Suspense>
     </div>
   );
 }

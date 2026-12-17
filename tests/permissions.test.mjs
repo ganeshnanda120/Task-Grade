@@ -52,8 +52,8 @@ const buildSampleActivity = () => ({
   subject: 'Computer Science',
   purpose: 'Exam',
   totalMarks: '50',
-  startTime: '2026-12-15T10:00',
-  endTime: '2026-12-15T12:00',
+  startTime: new Date(Date.now() - 3600000).toISOString(),
+  endTime: new Date(Date.now() + 86400000).toISOString(),
   partMode: 'parts',
   status: 'draft',
   parts: [

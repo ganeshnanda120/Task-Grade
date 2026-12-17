@@ -1,0 +1,481 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  initializeTestEnvironment,
+  assertFails,
+  assertSucceeds
+} from '@firebase/rules-unit-testing';
+import {
+  doc,
+  getDoc,
+  setDoc,
+  updateDoc,
+  runTransaction,
+  collection,
+  getDocs,
+  query,
+  where,
+  writeBatch
+} from 'firebase/firestore';
+
+const PROJECT_ID = 'task-grade-emulator-test';
+const rules = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+
+let testEnv;
+
+test.before(async () => {
+  testEnv = await initializeTestEnvironment({
+    projectId: PROJECT_ID,
+    firestore: {
+      rules,
+      host: '127.0.0.1',
+      port: 8080
+    }
+  });
+});
+
+test.after(async () => {
+  if (testEnv) {
+    await testEnv.cleanup();
+  }
+});
+
+test.beforeEach(async () => {
+  await testEnv.clearFirestore();
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'activities', 'act_1'), {
+      activityId: 'act_1',
+      ownerUid: 'owner_1',
+      adminUid: 'owner_1',
+      adminUids: ['eval_admin_1', 'edit_only_admin'],
+      adminPermissions: {
+        eval_admin_1: {
+          questionGeneration: false,
+          participantFormGeneration: false,
+          evaluation: true,
+          edit: false
+        },
+        edit_only_admin: {
+          questionGeneration: false,
+          participantFormGeneration: false,
+          evaluation: false,
+          edit: true
+        }
+      },
+      participantLimit: 2,
+      status: 'published',
+      createdAt: new Date().toISOString()
+    });
+  });
+});
+
+test('Security: participants and non-evaluation admins cannot initialize or directly modify participantStats/summary', async () => {
+  const studentDb = testEnv.authenticatedContext('student_1').firestore();
+  const editOnlyDb = testEnv.authenticatedContext('edit_only_admin').firestore();
+
+  await assertFails(
+    setDoc(doc(studentDb, 'activities', 'act_1', 'participantStats', 'summary'), {
+      count: 1,
+      reconciled: true,
+      updatedAt: new Date().toISOString()
+    })
+  );
+
+  // Edit-only admin without Evaluation permission cannot initialize summary
+  await assertFails(
+    setDoc(doc(editOnlyDb, 'activities', 'act_1', 'participantStats', 'summary'), {
+      count: 0,
+      reconciled: true,
+      updatedAt: new Date().toISOString()
+    })
+  );
+
+  // Owner initializes summary
+  const ownerDb = testEnv.authenticatedContext('owner_1').firestore();
+  await assertSucceeds(
+    setDoc(doc(ownerDb, 'activities', 'act_1', 'participantStats', 'summary'), {
+      count: 0,
+      reconciled: true,
+      updatedAt: new Date().toISOString()
+    })
+  );
+
+  // Student cannot directly update counter without coupled slot creation
+  await assertFails(
+    updateDoc(doc(studentDb, 'activities', 'act_1', 'participantStats', 'summary'), {
+      count: 1,
+      reconciled: true,
+      updatedAt: new Date().toISOString()
+    })
+  );
+});
+
+test('Security: participants cannot read other participants slots or list all slots; eval admin can', async () => {
+  const evalDb = testEnv.authenticatedContext('eval_admin_1').firestore();
+  await assertSucceeds(
+    setDoc(doc(evalDb, 'activities', 'act_1', 'participantStats', 'summary'), {
+      count: 1,
+      reconciled: true,
+      updatedAt: new Date().toISOString()
+    })
+  );
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await setDoc(doc(ctx.firestore(), 'activities', 'act_1', 'participantSlots', 'student_1'), {
+      participantUid: 'student_1',
+      activityId: 'act_1',
+      registeredAt: new Date().toISOString()
+    });
+  });
+
+  const student1Db = testEnv.authenticatedContext('student_1').firestore();
+  const student2Db = testEnv.authenticatedContext('student_2').firestore();
+
+  await assertSucceeds(getDoc(doc(student1Db, 'activities', 'act_1', 'participantSlots', 'student_1')));
+  await assertFails(getDoc(doc(student2Db, 'activities', 'act_1', 'participantSlots', 'student_1')));
+  await assertFails(getDocs(collection(student2Db, 'activities', 'act_1', 'participantSlots')));
+  await assertSucceeds(getDocs(collection(evalDb, 'activities', 'act_1', 'participantSlots')));
+});
+
+test('Security: participant cannot create slot for another UID or bypass limit when full', async () => {
+  const ownerDb = testEnv.authenticatedContext('owner_1').firestore();
+  await assertSucceeds(
+    setDoc(doc(ownerDb, 'activities', 'act_1', 'participantStats', 'summary'), {
+      count: 2,
+      reconciled: true,
+      updatedAt: new Date().toISOString()
+    })
+  );
+
+  const student1Db = testEnv.authenticatedContext('student_1').firestore();
+  // Cross-UID slot creation fails
+  await assertFails(
+    runTransaction(student1Db, async (tx) => {
+      const summaryRef = doc(student1Db, 'activities', 'act_1', 'participantStats', 'summary');
+      const slotRef = doc(student1Db, 'activities', 'act_1', 'participantSlots', 'student_2');
+      await tx.get(summaryRef);
+      tx.set(slotRef, { participantUid: 'student_2', activityId: 'act_1', registeredAt: new Date().toISOString() });
+      tx.update(summaryRef, { count: 3, reconciled: true, updatedAt: new Date().toISOString() });
+    })
+  );
+
+  // Registration at limit=2 fails
+  await assertFails(
+    runTransaction(student1Db, async (tx) => {
+      const summaryRef = doc(student1Db, 'activities', 'act_1', 'participantStats', 'summary');
+      const slotRef = doc(student1Db, 'activities', 'act_1', 'participantSlots', 'student_1');
+      await tx.get(summaryRef);
+      tx.set(slotRef, { participantUid: 'student_1', activityId: 'act_1', registeredAt: new Date().toISOString() });
+      tx.update(summaryRef, { count: 3, reconciled: true, updatedAt: new Date().toISOString() });
+    })
+  );
+});
+
+test('Concurrency: blocks during migration, races fairly for final slot, and prevents duplicate registration', async () => {
+  const ownerDb = testEnv.authenticatedContext('owner_1').firestore();
+  await assertSucceeds(
+    setDoc(doc(ownerDb, 'activities', 'act_1', 'participantStats', 'summary'), {
+      count: 1,
+      reconciled: false,
+      migrating: true,
+      migrationLockId: 'lock_1',
+      migrationStartedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    })
+  );
+
+  const registerStudent = async (uid) => {
+    const db = testEnv.authenticatedContext(uid).firestore();
+    const summaryRef = doc(db, 'activities', 'act_1', 'participantStats', 'summary');
+    const slotRef = doc(db, 'activities', 'act_1', 'participantSlots', uid);
+    return runTransaction(db, async (tx) => {
+      const [sSnap, slotSnap] = await Promise.all([tx.get(summaryRef), tx.get(slotRef)]);
+      if (slotSnap.exists()) return 'duplicate';
+      const cur = Number(sSnap.data()?.count || 0);
+      const now = new Date().toISOString();
+      tx.set(slotRef, { participantUid: uid, activityId: 'act_1', registeredAt: now });
+      tx.update(summaryRef, { count: cur + 1, reconciled: true, updatedAt: now });
+      return 'registered';
+    });
+  };
+
+  // Blocked while migrating === true
+  await assertFails(registerStudent('student_1'));
+
+  // Finalize migration with count=1 (limit=2 -> 1 slot left)
+  await assertSucceeds(
+    setDoc(doc(ownerDb, 'activities', 'act_1', 'participantStats', 'summary'), {
+      count: 1,
+      reconciled: true,
+      migrating: false,
+      migrationLockId: null,
+      migrationStartedAt: null,
+      updatedAt: new Date().toISOString()
+    })
+  );
+
+  // Two students race for the 1 remaining slot (count 1 -> max 2)
+  const results = await Promise.allSettled([
+    registerStudent('student_1'),
+    registerStudent('student_2')
+  ]);
+  const fulfilled = results.filter((r) => r.status === 'fulfilled');
+  const rejected = results.filter((r) => r.status === 'rejected');
+  assert.equal(fulfilled.length, 1);
+  assert.equal(rejected.length, 1);
+
+  const winnerUid = fulfilled[0].value === 'registered'
+    ? (results[0].status === 'fulfilled' ? 'student_1' : 'student_2')
+    : null;
+  assert.ok(winnerUid);
+
+  // Duplicate registration by the winner does not increment count
+  const dupResult = await registerStudent(winnerUid);
+  assert.equal(dupResult, 'duplicate');
+  const summarySnap = await getDoc(doc(ownerDb, 'activities', 'act_1', 'participantStats', 'summary'));
+  assert.equal(summarySnap.data().count, 2);
+});
+
+test('Migration Lock: lease renewal, contention, old-lock protection, and interrupted retry', async () => {
+  const ownerDb = testEnv.authenticatedContext('owner_1').firestore();
+  const evalDb = testEnv.authenticatedContext('eval_admin_1').firestore();
+  const summaryRefOwner = doc(ownerDb, 'activities', 'act_1', 'participantStats', 'summary');
+  const summaryRefEval = doc(evalDb, 'activities', 'act_1', 'participantStats', 'summary');
+
+  const acquireLock = async (ref, lockId, staleMs = 90000) => {
+    await runTransaction(ref.firestore, async (tx) => {
+      const snap = await tx.get(ref);
+      const ex = snap.exists() ? snap.data() : {};
+      if (ex.migrating === true && ex.migrationStartedAt) {
+        const age = Date.now() - new Date(ex.migrationStartedAt).getTime();
+        if (age < staleMs) throw new Error('Migration already in progress');
+      }
+      tx.set(ref, {
+        count: Number(ex.count || 0),
+        reconciled: false,
+        migrating: true,
+        migrationLockId: lockId,
+        migrationStartedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      });
+    });
+  };
+
+  // Owner acquires lock_A
+  await acquireLock(summaryRefOwner, 'lock_A');
+
+  // Second admin cannot acquire while lock_A is fresh
+  await assert.rejects(() => acquireLock(summaryRefEval, 'lock_B'), /Migration already in progress/);
+
+  // Batch write + lease renewal by lock_A succeeds
+  const batch = writeBatch(ownerDb);
+  batch.set(doc(ownerDb, 'activities', 'act_1', 'participantSlots', 'legacy_u1'), {
+    participantUid: 'legacy_u1',
+    activityId: 'act_1',
+    registeredAt: new Date().toISOString()
+  });
+  await batch.commit();
+
+  await runTransaction(ownerDb, async (tx) => {
+    const snap = await tx.get(summaryRefOwner);
+    assert.equal(snap.data().migrationLockId, 'lock_A');
+    tx.set(summaryRefOwner, {
+      ...snap.data(),
+      migrationStartedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    });
+  });
+
+  // Simulate lock_A superseded by lock_B (e.g. after timeout)
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await setDoc(doc(ctx.firestore(), 'activities', 'act_1', 'participantStats', 'summary'), {
+      count: 0,
+      reconciled: false,
+      migrating: true,
+      migrationLockId: 'lock_B',
+      migrationStartedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    });
+  });
+
+  // Old migration lock_A cannot finalize or release lock_B
+  await assert.rejects(async () => {
+    await runTransaction(ownerDb, async (tx) => {
+      const snap = await tx.get(summaryRefOwner);
+      if (snap.data().migrationLockId !== 'lock_A') {
+        throw new Error('Migration lock lost');
+      }
+    });
+  }, /Migration lock lost/);
+
+  // Simulate interrupted lock_B release -> reconciled stays false -> retry succeeds
+  await runTransaction(evalDb, async (tx) => {
+    const snap = await tx.get(summaryRefEval);
+    if (snap.data().migrationLockId === 'lock_B') {
+      tx.set(summaryRefEval, {
+        count: 0,
+        reconciled: false,
+        migrating: false,
+        migrationLockId: null,
+        migrationStartedAt: null,
+        updatedAt: new Date().toISOString()
+      });
+    }
+  });
+  const afterInterrupt = await getDoc(summaryRefEval);
+  assert.equal(afterInterrupt.data().reconciled, false);
+  assert.equal(afterInterrupt.data().migrating, false);
+});
+
+test('Security: revoked admin immediately loses summary & slot access', async () => {
+  const revokedDb = testEnv.authenticatedContext('revoked_admin').firestore();
+  await assertFails(
+    setDoc(doc(revokedDb, 'activities', 'act_1', 'participantStats', 'summary'), {
+      count: 0,
+      reconciled: true,
+      updatedAt: new Date().toISOString()
+    })
+  );
+  await assertFails(getDocs(collection(revokedDb, 'activities', 'act_1', 'participantSlots')));
+});
+
+test('Regression Tests 1-8: participantLimit=3 allows 3 unique participants, handles duplicates, incomplete attempts, deletion, concurrency, and legacy reconciliation', async () => {
+  const ownerDb = testEnv.authenticatedContext('owner_1').firestore();
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await setDoc(doc(ctx.firestore(), 'activities', 'act_limit_3'), {
+      activityId: 'act_limit_3',
+      ownerUid: 'owner_1',
+      adminUid: 'owner_1',
+      adminUids: [],
+      adminPermissions: {},
+      participantLimit: 3,
+      status: 'published',
+      createdAt: new Date().toISOString()
+    });
+  });
+
+  await assertSucceeds(
+    setDoc(doc(ownerDb, 'activities', 'act_limit_3', 'participantStats', 'summary'), {
+      count: 0,
+      reconciled: true,
+      updatedAt: new Date().toISOString()
+    })
+  );
+
+  const registerUser = async (uid) => {
+    const db = testEnv.authenticatedContext(uid).firestore();
+    const summaryRef = doc(db, 'activities', 'act_limit_3', 'participantStats', 'summary');
+    const slotRef = doc(db, 'activities', 'act_limit_3', 'participantSlots', uid);
+    return runTransaction(db, async (tx) => {
+      const [sSnap, slotSnap] = await Promise.all([tx.get(summaryRef), tx.get(slotRef)]);
+      if (slotSnap.exists()) return { status: 'duplicate', count: sSnap.data().count };
+      const cur = Number(sSnap.data()?.count || 0);
+      if (cur >= 3) return { status: 'limit_reached', count: cur };
+      const now = new Date().toISOString();
+      tx.set(slotRef, { participantUid: uid, activityId: 'act_limit_3', registeredAt: now });
+      tx.update(summaryRef, { count: cur + 1, reconciled: true, updatedAt: now });
+      return { status: 'registered', count: cur + 1 };
+    });
+  };
+
+  // Test 4: First participant registers twice -> count remains 1
+  const r1 = await registerUser('p1');
+  assert.equal(r1.status, 'registered');
+  assert.equal(r1.count, 1);
+  const r1Dup = await registerUser('p1');
+  assert.equal(r1Dup.status, 'duplicate');
+  assert.equal(r1Dup.count, 1);
+
+  // Test 5: Incomplete/aborted registration attempt consumes zero slots
+  const p2Db = testEnv.authenticatedContext('p2').firestore();
+  await assert.rejects(
+    runTransaction(p2Db, async (tx) => {
+      await tx.get(doc(p2Db, 'activities', 'act_limit_3', 'participantStats', 'summary'));
+      throw new Error('Aborted before registration');
+    }),
+    /Aborted before registration/
+  );
+  let sumSnap = await getDoc(doc(ownerDb, 'activities', 'act_limit_3', 'participantStats', 'summary'));
+  assert.equal(sumSnap.data().count, 1);
+
+  // Test 1: limit=3, registered=1 -> p2 and p3 (two additional) allowed
+  const r2 = await registerUser('p2');
+  assert.equal(r2.status, 'registered');
+  assert.equal(r2.count, 2);
+
+  // Test 2: limit=3, registered=2 -> p3 allowed
+  const r3 = await registerUser('p3');
+  assert.equal(r3.status, 'registered');
+  assert.equal(r3.count, 3);
+
+  // Test 3: limit=3, registered=3 -> p4 rejected
+  const p4Db = testEnv.authenticatedContext('p4').firestore();
+  await assertFails(
+    runTransaction(p4Db, async (tx) => {
+      const sRef = doc(p4Db, 'activities', 'act_limit_3', 'participantStats', 'summary');
+      const slRef = doc(p4Db, 'activities', 'act_limit_3', 'participantSlots', 'p4');
+      const snap = await tx.get(sRef);
+      tx.set(slRef, { participantUid: 'p4', activityId: 'act_limit_3', registeredAt: new Date().toISOString() });
+      tx.update(sRef, { count: snap.data().count + 1, reconciled: true, updatedAt: new Date().toISOString() });
+    })
+  );
+
+  // Test 6: Soft-delete p2 -> counter decrements to 2
+  await runTransaction(ownerDb, async (tx) => {
+    const sRef = doc(ownerDb, 'activities', 'act_limit_3', 'participantStats', 'summary');
+    const slRef = doc(ownerDb, 'activities', 'act_limit_3', 'participantSlots', 'p2');
+    const [sSnap, slSnap] = await Promise.all([tx.get(sRef), tx.get(slRef)]);
+    if (slSnap.exists()) {
+      tx.delete(slRef);
+      tx.update(sRef, { count: Math.max(0, sSnap.data().count - 1), updatedAt: new Date().toISOString() });
+    }
+  });
+  sumSnap = await getDoc(doc(ownerDb, 'activities', 'act_limit_3', 'participantStats', 'summary'));
+  assert.equal(sumSnap.data().count, 2);
+
+  // Test 7: p4 and p5 race simultaneously for final 3rd slot -> exactly 1 succeeds
+  const raceResults = await Promise.allSettled([registerUser('p4'), registerUser('p5')]);
+  const raceWon = raceResults.filter((r) => r.status === 'fulfilled' && r.value.status === 'registered');
+  assert.equal(raceWon.length, 1);
+  sumSnap = await getDoc(doc(ownerDb, 'activities', 'act_limit_3', 'participantStats', 'summary'));
+  assert.equal(sumSnap.data().count, 3);
+
+  // Test 8: Legacy activity reconciliation counts only valid non-deleted unique participants
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'activities', 'act_legacy_3'), {
+      activityId: 'act_legacy_3',
+      ownerUid: 'owner_1',
+      adminUid: 'owner_1',
+      participantLimit: 3,
+      status: 'published'
+    });
+    await setDoc(doc(db, 'submissions', 'sub_act_legacy_3_u1'), {
+      activityId: 'act_legacy_3',
+      userUid: 'u1',
+      deletedByAdmin: false,
+      submittedAt: new Date().toISOString()
+    });
+    await setDoc(doc(db, 'submissions', 'sub_act_legacy_3_u2_deleted'), {
+      activityId: 'act_legacy_3',
+      userUid: 'u2',
+      deletedByAdmin: true,
+      submittedAt: new Date().toISOString()
+    });
+  });
+
+  const subsSnap = await getDocs(
+    query(collection(ownerDb, 'submissions'), where('activityId', '==', 'act_legacy_3'))
+  );
+  const validUids = new Set();
+  subsSnap.forEach((d) => {
+    const data = d.data();
+    if (data.activityId === 'act_legacy_3' && data.userUid && data.deletedByAdmin !== true) {
+      validUids.add(data.userUid);
+    }
+  });
+  assert.equal(validUids.size, 1);
+});

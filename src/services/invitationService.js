@@ -12,6 +12,7 @@ import {
   arrayUnion
 } from 'firebase/firestore';
 import { db } from '../firebase.js';
+import { invalidateAdminActivitiesCache } from './adminCache.js';
 import {
   ACTIVITY_PERMISSIONS,
   getActivityOwnerUid,
@@ -1317,6 +1318,7 @@ export const acceptAdminInvitation = async (activityId, rawToken, currentUser, c
     permissions: result.grantedPermissions
   });
 
+  invalidateAdminActivitiesCache(currentUser.uid);
   return result;
 };
 
@@ -1418,6 +1420,8 @@ export const updateAdditionalAdminPermissions = async (
 
   const cleanResult = { ...updatedActivity };
   delete cleanResult._targetAdmin;
+  invalidateAdminActivitiesCache(targetAdminUid);
+  invalidateAdminActivitiesCache(ownerUser.uid);
   return cleanResult;
 };
 
@@ -1501,6 +1505,8 @@ export const revokeAdditionalAdminAccess = async (activityId, targetAdminUid, ow
 
   const cleanResult = { ...updatedActivity };
   delete cleanResult._revokedTarget;
+  invalidateAdminActivitiesCache(targetAdminUid);
+  invalidateAdminActivitiesCache(ownerUser.uid);
   return cleanResult;
 };
 

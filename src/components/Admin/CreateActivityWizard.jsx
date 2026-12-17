@@ -22,6 +22,7 @@ import {
   getAuthorizedWizardSteps
 } from '../../services/activityPermissionService';
 import { getValidParticipantFields, isParticipantFormValid } from '../../utils/participantFormUtils';
+import { normalizeExamMonitoring } from '../../utils/examMonitoringUtils';
 
 export default function CreateActivityWizard({
   user,
@@ -97,6 +98,7 @@ export default function CreateActivityWizard({
         enableNegativeMarking: initialActivity.enableNegativeMarking ?? false,
         negativeMarkValue: initialActivity.negativeMarkValue ?? '0.25',
         showPercentageScore: initialActivity.showPercentageScore ?? false,
+        examMonitoring: normalizeExamMonitoring(initialActivity.examMonitoring),
         participantForm: (Array.isArray(initialActivity.participantForm) && initialActivity.participantForm.length > 0)
           ? initialActivity.participantForm
           : [
@@ -147,6 +149,7 @@ export default function CreateActivityWizard({
       enableNegativeMarking: false,
       negativeMarkValue: '0.25',
       showPercentageScore: false,
+      examMonitoring: normalizeExamMonitoring(null),
       participantForm: [
         { id: 'field_name', label: 'Name', isOptional: false, required: true }
       ]
@@ -200,6 +203,9 @@ export default function CreateActivityWizard({
           if (remoteAct.totalMarks !== undefined) next.totalMarks = remoteAct.totalMarks;
           if (remoteAct.startTime !== undefined) next.startTime = remoteAct.startTime;
           if (remoteAct.endTime !== undefined) next.endTime = remoteAct.endTime;
+          if (remoteAct.examMonitoring !== undefined) {
+            next.examMonitoring = normalizeExamMonitoring(remoteAct.examMonitoring);
+          }
           if (remoteAct.partMode !== undefined) next.partMode = remoteAct.partMode;
         }
 
