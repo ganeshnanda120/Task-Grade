@@ -1447,7 +1447,8 @@ export default function StudentAttendancePaper({
                     </div>
                   )}
 
-                  {answers[currentQuestion.id] !== undefined && (
+                  {(answers[currentQuestion.id] !== undefined ||
+                    Boolean(answers[`${currentQuestion.id}_description`])) && (
                     <div className="mt-3 flex-end">
                       <button
                         type="button"
@@ -1456,6 +1457,31 @@ export default function StudentAttendancePaper({
                       >
                         Clear Selection
                       </button>
+                    </div>
+                  )}
+
+                  {/* Participant Answer Description / Explanation Box (when enabled by admin) */}
+                  {currentQuestion.enableExplanation && (
+                    <div className="mcq-description-box mt-4 pt-4 border-top">
+                      <label
+                        htmlFor={`mcq_desc_${currentQuestion.id}`}
+                        className="form-label font-bold text-sm text-dark mb-2 block"
+                      >
+                        Answer Description / Explanation:
+                      </label>
+                      <textarea
+                        id={`mcq_desc_${currentQuestion.id}`}
+                        rows="3"
+                        className="form-input written-textarea p-3.5 text-sm leading-relaxed"
+                        placeholder="Write your explanation or description here..."
+                        value={answers[`${currentQuestion.id}_description`] || ''}
+                        onChange={(e) =>
+                          handleWrittenChange(`${currentQuestion.id}_description`, e.target.value)
+                        }
+                        onPaste={handleAnswerPasteBlock}
+                        onDrop={handleAnswerPasteBlock}
+                        onKeyDown={handleAnswerPasteKeyDown}
+                      ></textarea>
                     </div>
                   )}
                 </div>

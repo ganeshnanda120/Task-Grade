@@ -568,31 +568,29 @@ export default function MCQEditorPage({
 
           {/* BOX 2: OPTIONS WITH SPACIOUS VERTICAL MARGIN BEFORE OPTION 1 */}
           <div className="mcq-section-card mt-4">
-            <div className="options-header-row flex-between align-center mb-5">
+            <div className="options-header-row mb-4" style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start' }}>
               <h3 className="section-subtitle-sm m-0">Options</h3>
 
-              {/* EXPLICIT ON/OFF TOGGLE WITH 32px MARGIN ON LEFT */}
-              {autoGradeMCQ && (
-                <div className="toggle-switch-row-sm flex-align-center ml-auto">
-                  <span className="toggle-title text-xs font-semibold text-muted pr-2">
-                    Allow selecting multiple correct options
-                  </span>
-                  <button
-                    type="button"
-                    className={`btn-onoff-toggle ${allowMultipleChoices ? 'on' : 'off'}`}
-                    onClick={() => {
-                      const nextVal = !allowMultipleChoices;
-                      setAllowMultipleChoices(nextVal);
-                      if (!nextVal && correctOptionIndices.length > 1) {
-                        setCorrectOptionIndices([correctOptionIndices[0]]);
-                      }
-                    }}
-                  >
-                    <span className="onoff-text">{allowMultipleChoices ? 'ON' : 'OFF'}</span>
-                    <span className="onoff-slider"></span>
-                  </button>
-                </div>
-              )}
+              {/* EXPLICIT ON/OFF TOGGLE FOR MULTI-SELECT (Below Options, Left-Aligned) */}
+              <div className="toggle-switch-row-sm flex-align-center mt-3" style={{ justifyContent: 'flex-start', gap: '12px' }}>
+                <span className="toggle-title text-xs font-semibold text-muted">
+                  Allow selecting multiple options
+                </span>
+                <button
+                  type="button"
+                  className={`btn-onoff-toggle ${allowMultipleChoices ? 'on' : 'off'}`}
+                  onClick={() => {
+                    const nextVal = !allowMultipleChoices;
+                    setAllowMultipleChoices(nextVal);
+                    if (!nextVal && correctOptionIndices.length > 1) {
+                      setCorrectOptionIndices([correctOptionIndices[0]]);
+                    }
+                  }}
+                >
+                  <span className="onoff-text">{allowMultipleChoices ? 'ON' : 'OFF'}</span>
+                  <span className="onoff-slider"></span>
+                </button>
+              </div>
             </div>
 
             {/* Options List - Spacious layout */}
