@@ -1,24 +1,84 @@
 import { useEffect, useRef } from 'react';
 
+export const FOCUS_EVENT_TYPES = {
+  TAB_SWITCHED: 'TAB_SWITCHED',
+  WINDOW_FOCUS_LOST: 'WINDOW_FOCUS_LOST',
+  WINDOW_FOCUS_RESTORED: 'WINDOW_FOCUS_RESTORED'
+};
+
 /**
- * Monitors browser tab switches, window minimize, pagehide, and exit events.
- * Uses document.visibilitychange as the primary reliable signal and applies
- * deduplication + cooldown so simultaneous events never trigger twice.
+ * Pure coordinator for deduplicating simultaneous browser focus/visibility events
+ * (e.g. window.blur + document.visibilitychange for the same app/tab switch).
+ */
+export const createFocusEventCoordinator = ({
+  cooldownMs = 1500,
+  onFocusLost,
+  onFocusRestored
+} = {}) => {
+  let isAway = false;
+  let lastLostAtMs = -Infinity;
+
+  const handleFocusLost = (eventType, nowMs = Date.now()) => {
+    if (isAway) {
+      return { triggered: false, reason: 'already_away' };
+    }
+    if (nowMs - lastLostAtMs < cooldownMs) {
+      isAway = true;
+      return { triggered: false, reason: 'cooldown_deduplicated' };
+    }
+    isAway = true;
+    lastLostAtMs = nowMs;
+    const payload = {
+      eventType,
+      timestamp: nowMs
+    };
+    onFocusLost?.(payload);
+    return { triggered: true, payload };
+  };
+
+  const handleFocusRestored = (nowMs = Date.now()) => {
+    if (!isAway) {
+      return { triggered: false, reason: 'already_focused' };
+    }
+    isAway = false;
+    const payload = {
+      eventType: FOCUS_EVENT_TYPES.WINDOW_FOCUS_RESTORED,
+      timestamp: nowMs
+    };
+    onFocusRestored?.(payload);
+    return { triggered: true, payload };
+  };
+
+  return {
+    handleFocusLost,
+    handleFocusRestored,
+    isAway: () => isAway
+  };
+};
+
+/**
+ * Monitors browser tab switches, application switching (window.blur / !document.hasFocus()),
+ * window minimize, pagehide/pageshow, fullscreen exit, and focus restoration.
+ * Prevents duplicate incidents when blur and visibilitychange describe the same event.
  */
 export function useTabRestrictionMonitor({
   enabled = false,
   onTabChangeOrExit,
+  onFocusRestored,
   onBeforeUnloadSave
 }) {
-  const lastTriggerRef = useRef(0);
-  const processingRef = useRef(false);
   const blurTimerRef = useRef(null);
   const callbackRef = useRef(onTabChangeOrExit);
+  const restoredCallbackRef = useRef(onFocusRestored);
   const unloadSaveRef = useRef(onBeforeUnloadSave);
 
   useEffect(() => {
     callbackRef.current = onTabChangeOrExit;
   }, [onTabChangeOrExit]);
+
+  useEffect(() => {
+    restoredCallbackRef.current = onFocusRestored;
+  }, [onFocusRestored]);
 
   useEffect(() => {
     unloadSaveRef.current = onBeforeUnloadSave;
@@ -27,36 +87,56 @@ export function useTabRestrictionMonitor({
   useEffect(() => {
     if (!enabled) return () => {};
 
-    const triggerOnce = (reason) => {
-      const now = Date.now();
-      if (processingRef.current || now - lastTriggerRef.current < 1500) {
-        return;
+    let processing = false;
+    const coordinator = createFocusEventCoordinator({
+      cooldownMs: 1500,
+      onFocusLost: (payload) => {
+        if (processing) return;
+        processing = true;
+        Promise.resolve(callbackRef.current?.(payload.eventType, payload)).finally(() => {
+          setTimeout(() => {
+            processing = false;
+          }, 800);
+        });
+      },
+      onFocusRestored: (payload) => {
+        restoredCallbackRef.current?.(payload);
       }
-      processingRef.current = true;
-      lastTriggerRef.current = now;
+    });
 
-      Promise.resolve(callbackRef.current?.(reason)).finally(() => {
-        setTimeout(() => {
-          processingRef.current = false;
-        }, 800);
-      });
+    const clearBlurTimer = () => {
+      if (blurTimerRef.current) {
+        clearTimeout(blurTimerRef.current);
+        blurTimerRef.current = null;
+      }
     };
+
+    const isPageActiveAndFocused = () =>
+      !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus());
 
     const handleVisibilityChange = () => {
       if (document.hidden) {
-        if (blurTimerRef.current) {
-          clearTimeout(blurTimerRef.current);
-          blurTimerRef.current = null;
-        }
-        triggerOnce('visibilitychange');
+        clearBlurTimer();
+        coordinator.handleFocusLost(FOCUS_EVENT_TYPES.TAB_SWITCHED, Date.now());
+      } else if (isPageActiveAndFocused()) {
+        clearBlurTimer();
+        coordinator.handleFocusRestored(Date.now());
       }
     };
 
     const handlePageHide = () => {
+      clearBlurTimer();
       if (unloadSaveRef.current) {
         unloadSaveRef.current();
       }
-      triggerOnce('pagehide');
+      coordinator.handleFocusLost(FOCUS_EVENT_TYPES.TAB_SWITCHED, Date.now());
+    };
+
+    const handlePageShow = () => {
+      clearBlurTimer();
+      if (isPageActiveAndFocused()) {
+        coordinator.handleFocusRestored(Date.now());
+      }
     };
 
     const handleBeforeUnload = () => {
@@ -66,32 +146,46 @@ export function useTabRestrictionMonitor({
     };
 
     const handleBlur = () => {
-      // Do not treat brief OS/permission/accessibility focus shifts as confirmed tab changes
-      if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
+      clearBlurTimer();
+      // Short debounce avoids transient OS/permission-prompt focus blips, while reliably
+      // catching desktop app switches, browser window switches, and minimizations.
       blurTimerRef.current = setTimeout(() => {
-        if (document.hidden || !document.hasFocus()) {
-          triggerOnce('window_blur');
+        if (document.hidden) {
+          coordinator.handleFocusLost(FOCUS_EVENT_TYPES.TAB_SWITCHED, Date.now());
+        } else if (typeof document.hasFocus === 'function' && !document.hasFocus()) {
+          coordinator.handleFocusLost(FOCUS_EVENT_TYPES.WINDOW_FOCUS_LOST, Date.now());
         }
-      }, 450);
+      }, 300);
     };
 
     const handleFocus = () => {
-      if (blurTimerRef.current) {
-        clearTimeout(blurTimerRef.current);
-        blurTimerRef.current = null;
+      clearBlurTimer();
+      if (isPageActiveAndFocused()) {
+        coordinator.handleFocusRestored(Date.now());
+      }
+    };
+
+    const handleFullscreenChange = () => {
+      if (!document.fullscreenElement && (document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus()))) {
+        clearBlurTimer();
+        coordinator.handleFocusLost(FOCUS_EVENT_TYPES.WINDOW_FOCUS_LOST, Date.now());
       }
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
     window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('pageshow', handlePageShow);
     window.addEventListener('beforeunload', handleBeforeUnload);
     window.addEventListener('blur', handleBlur);
     window.addEventListener('focus', handleFocus);
 
     return () => {
-      if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
+      clearBlurTimer();
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
       window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('pageshow', handlePageShow);
       window.removeEventListener('beforeunload', handleBeforeUnload);
       window.removeEventListener('blur', handleBlur);
       window.removeEventListener('focus', handleFocus);

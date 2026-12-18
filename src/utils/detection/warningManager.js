@@ -1,4 +1,5 @@
 import {
+  CAMERA_MONITORING_STATES,
   WARNING_EVENT_TYPES,
   WARNING_TEMPLATES
 } from './modelRegistry.js';
@@ -6,8 +7,9 @@ import { OBSTRUCTION_STATES } from './obstructionAnalyzer.js';
 import { HEAD_DIRECTIONS, estimateHorizontalHeadDirection } from './headPoseEstimator.js';
 import { FACE_TRACK_STATES, isConfirmedFaceState, updateFaceTracks } from './faceTracker.js';
 import { updateObjectTracks } from './objectTracker.js';
-import { updatePersonTracks } from './personTracker.js';
+import { PERSON_TRACK_STATES, updatePersonTracks } from './personTracker.js';
 import { verifyLiveFacesAgainstSpoofs } from './spoofVerifier.js';
+import { IDENTITY_STATES } from './identityVerifier.js';
 
 export const DEFAULT_DETECTION_CONFIG = {
   // Face detection & tracking thresholds (supports partial/edge faces >= 0.36)
@@ -46,8 +48,11 @@ export const DEFAULT_DETECTION_CONFIG = {
   sideLookDurationMs: 7000,
   sideLookGraceMs: 400,
 
-  // Episode clear hold for non-multi-face conditions
+  // Episode clear hold, popup visibility & repeating reminder interval
   warningClearHoldMs: 1000,
+  popupDurationMs: 2000,
+  reminderAfterDismissMs: null,
+  warningReminderIntervalMs: 6000,
 
   // Independent scheduling budgets
   faceBaseIntervalMs: 0,
@@ -99,13 +104,23 @@ export const createInitialDetectionState = () => ({
   emaObjectMs: 0
 });
 
-const updateEpisodeState = (episodes = {}, eventType, isActive, nowMs, clearHoldMs, nextEventSeqRef) => {
+const updateEpisodeState = (
+  episodes = {},
+  eventType,
+  isActive,
+  nowMs,
+  clearHoldMs,
+  reminderIntervalMs,
+  nextEventSeqRef,
+  popupDurationMs = 2000
+) => {
   const prev = episodes[eventType] || {
     active: false,
     eventId: null,
     status: 'IDLE',
     startedAtMs: null,
     lastActiveAtMs: null,
+    lastNotifiedAtMs: null,
     clearedSinceMs: null
   };
 
@@ -116,22 +131,35 @@ const updateEpisodeState = (episodes = {}, eventType, isActive, nowMs, clearHold
         episode: {
           active: true,
           eventId,
-          status: 'ACTIVE',
+          status: 'POPUP_VISIBLE',
           startedAtMs: nowMs,
           lastActiveAtMs: nowMs,
+          lastNotifiedAtMs: nowMs,
           clearedSinceMs: null
         },
-        newlyTriggered: true
+        newlyTriggered: true,
+        isReminder: false,
+        shouldNotify: true
       };
     }
+    const isReminder =
+      reminderIntervalMs > 0 &&
+      prev.lastNotifiedAtMs !== null &&
+      nowMs - prev.lastNotifiedAtMs >= reminderIntervalMs;
+    const nextNotifiedAtMs = isReminder ? nowMs : prev.lastNotifiedAtMs;
+    const isPopupVisible =
+      nextNotifiedAtMs !== null && nowMs - nextNotifiedAtMs < popupDurationMs;
     return {
       episode: {
         ...prev,
-        status: 'ACTIVE',
+        status: isPopupVisible ? 'POPUP_VISIBLE' : 'WAITING_FOR_REMINDER',
         lastActiveAtMs: nowMs,
+        lastNotifiedAtMs: nextNotifiedAtMs,
         clearedSinceMs: null
       },
-      newlyTriggered: false
+      newlyTriggered: false,
+      isReminder,
+      shouldNotify: isReminder
     };
   }
 
@@ -145,9 +173,12 @@ const updateEpisodeState = (episodes = {}, eventType, isActive, nowMs, clearHold
           status: 'IDLE',
           startedAtMs: null,
           lastActiveAtMs: prev.lastActiveAtMs,
+          lastNotifiedAtMs: null,
           clearedSinceMs: null
         },
-        newlyTriggered: false
+        newlyTriggered: false,
+        isReminder: false,
+        shouldNotify: false
       };
     }
     return {
@@ -156,11 +187,13 @@ const updateEpisodeState = (episodes = {}, eventType, isActive, nowMs, clearHold
         status: 'RECOVERING',
         clearedSinceMs
       },
-      newlyTriggered: false
+      newlyTriggered: false,
+      isReminder: false,
+      shouldNotify: false
     };
   }
 
-  return { episode: prev, newlyTriggered: false };
+  return { episode: prev, newlyTriggered: false, isReminder: false, shouldNotify: false };
 };
 
 /**
@@ -181,6 +214,7 @@ export const evaluateDetectionFrame = ({
   faces = null,
   objects = null,
   obstruction = null,
+  identity = null,
   cameraReady = true,
   modelReady = true,
   frameWidth = 640,
@@ -313,38 +347,6 @@ export const evaluateDetectionFrame = ({
     }
     nextState.multiFaceStartedAtMs = multiFaceStartedAtMs;
 
-    // No-person vs Face-covered detection:
-    // - If a person body is visible (uniquePersonCount >= 1) while 0 faces are visible
-    //   and camera is not covered/dark -> FACE_COVERED after faceCoveredHoldMs (1.2s).
-    // - If 0 person bodies and 0 faces are visible -> NO_PERSON_DETECTED after noPersonHoldMs (5s).
-    const activeVisibleFaces = faceTracks.filter((t) => t.missedFrames === 0).length;
-    const hasPersonPresence =
-      (state.uniquePersonCount || 0) >= 1 ||
-      (state.confirmedPersonCount || 0) >= 1 ||
-      (state.personTracks || []).length >= 1;
-    const sceneAllowsFaceCoverCheck =
-      cameraReady &&
-      obsState !== OBSTRUCTION_STATES.COVERED &&
-      obsState !== OBSTRUCTION_STATES.PARTIALLY_COVERED &&
-      !isPoorLighting;
-
-    if (activeVisibleFaces === 0 && confirmedFaceCount === 0 && sceneAllowsFaceCoverCheck) {
-      if (hasPersonPresence) {
-        nextState.noFaceSinceMs = null;
-      } else {
-        // Count toward NO_PERSON_DETECTED when scene is not UNCERTAIN.
-        if (obsState !== OBSTRUCTION_STATES.UNCERTAIN) {
-          const noSince = state.noFaceSinceMs ?? nowMs;
-          nextState.noFaceSinceMs = noSince;
-          if (nowMs - noSince >= (config.noPersonHoldMs ?? 5000)) {
-            confirmedNoPerson = true;
-          }
-        }
-      }
-    } else {
-      nextState.noFaceSinceMs = null;
-    }
-
     // Horizontal side-looking detection (only when exactly 1 face is visible)
     const visibleTracks = faceTracks.filter(
       (t) => t.missedFrames === 0 && t.state !== FACE_TRACK_STATES.TEMPORARILY_MISSING
@@ -374,6 +376,16 @@ export const evaluateDetectionFrame = ({
         state.lastSideLookSeenMs !== null &&
         nowMs - state.lastSideLookSeenMs > (config.sideLookGraceMs ?? 400)
       ) {
+        nextState.sideLookDirection = null;
+        nextState.sideLookSinceMs = null;
+        nextState.lastSideLookSeenMs = null;
+      }
+    } else if (visibleTracks.length === 0) {
+      // Preserve recent side-look direction briefly so turning away doesn't misclassify as FACE_OBSTRUCTED
+      const recentSideLook =
+        state.lastSideLookSeenMs !== null && nowMs - state.lastSideLookSeenMs <= 2000;
+      if (!recentSideLook) {
+        nextState.lastHeadDirection = HEAD_DIRECTIONS.UNKNOWN;
         nextState.sideLookDirection = null;
         nextState.sideLookSinceMs = null;
         nextState.lastSideLookSeenMs = null;
@@ -466,18 +478,46 @@ export const evaluateDetectionFrame = ({
 
   const confirmedMultipleFaces = spoofCheck.liveFaceCount >= 2;
 
-  // Evaluate FACE_COVERED using latest visible person & face state:
-  // Triggers when camera is not covered/dark and either:
-  //   (a) 0 faces are visible while a person body is present, OR
-  //   (b) the centered primary face drops to degraded confidence (< 0.70) or splits
-  //       due to hand/object occlusion while not looking sideways and not touching a frame edge.
+  // 3c. Independent NO_PERSON_DETECTED vs FACE_NOT_VISIBLE vs FACE_OBSTRUCTED (FACE_COVERED):
+  // - NO_PERSON_DETECTED: 0 currently visible persons and 0 currently visible faces (ignores stale/occluded tracks).
+  // - FACE_NOT_VISIBLE: A person is visible, but face is turned away, clipped outside frame, blurry, or poorly lit.
+  // - FACE_OBSTRUCTED (FACE_COVERED): A confirmed, currently visible person is inside the frame with clear lighting
+  //   and sharp image, yet their face is covered (0 visible faces or degraded centered face) for >= faceCoveredHoldMs.
   const visibleFacesList = faceTracks.filter((t) => t.missedFrames === 0);
   const visibleFacesNow = visibleFacesList.length;
+  const visibleConfirmedPersons = visiblePersons.filter(
+    (p) =>
+      p.state === PERSON_TRACK_STATES.CONFIRMED ||
+      p.state === PERSON_TRACK_STATES.PARTIALLY_VISIBLE
+  );
+  const hasVisiblePersonNow = visiblePersons.length >= 1;
+  const hasConfirmedVisiblePersonNow = visibleConfirmedPersons.length >= 1;
+
   const sceneAllowsFaceCoverNow =
     cameraReady &&
     obsState !== OBSTRUCTION_STATES.COVERED &&
     obsState !== OBSTRUCTION_STATES.PARTIALLY_COVERED &&
-    !isPoorLighting;
+    obsState !== OBSTRUCTION_STATES.UNCERTAIN &&
+    !isPoorLighting &&
+    !obstruction?.isBlurry;
+
+  if (
+    cameraReady &&
+    obsState !== OBSTRUCTION_STATES.COVERED &&
+    obsState !== OBSTRUCTION_STATES.PARTIALLY_COVERED &&
+    !isPoorLighting &&
+    obsState !== OBSTRUCTION_STATES.UNCERTAIN &&
+    visibleFacesNow === 0 &&
+    !hasVisiblePersonNow
+  ) {
+    const noSince = nextState.noFaceSinceMs ?? nowMs;
+    nextState.noFaceSinceMs = noSince;
+    if (nowMs - noSince >= (config.noPersonHoldMs ?? 5000)) {
+      confirmedNoPerson = true;
+    }
+  } else if (visibleFacesNow > 0 || hasVisiblePersonNow || !cameraReady || isPoorLighting) {
+    nextState.noFaceSinceMs = null;
+  }
 
   const primaryVisibleFace =
     spoofCheck.verifiedLiveFaces[0] || visibleFacesList[0] || null;
@@ -503,12 +543,29 @@ export const evaluateDetectionFrame = ({
       nextState.lastHeadDirection !== HEAD_DIRECTIONS.RIGHT
   );
 
+  // If the confirmed person's head is likely outside the frame boundary (top/side clipped),
+  // classify as FACE_NOT_VISIBLE rather than FACE_OBSTRUCTED.
+  const primaryPersonBox = visibleConfirmedPersons[0]?.boundingBox;
+  const personHeadOutOfFrame = Boolean(
+    primaryPersonBox &&
+      (primaryPersonBox.originY <= 2 ||
+        primaryPersonBox.originX <= 4 ||
+        primaryPersonBox.originX + primaryPersonBox.width >= frameWidth - 4)
+  );
+  const wasTurnedAway =
+    nextState.lastHeadDirection === HEAD_DIRECTIONS.LEFT ||
+    nextState.lastHeadDirection === HEAD_DIRECTIONS.RIGHT;
+
   let confirmedFaceCovered = false;
-  const hasPersonNow =
-    uniquePersonCount >= 1 || confirmedPersonCount >= 1 || personTracks.length >= 1;
   const hasFaceCoverEvidence =
     sceneAllowsFaceCoverNow &&
-    ((visibleFacesNow === 0 && confirmedFaceCount === 0 && hasPersonNow) || isCenteredFaceDegraded);
+    !confirmedNoPerson &&
+    ((visibleFacesNow === 0 &&
+      confirmedFaceCount === 0 &&
+      hasConfirmedVisiblePersonNow &&
+      !personHeadOutOfFrame &&
+      !wasTurnedAway) ||
+      (isCenteredFaceDegraded && hasVisiblePersonNow));
 
   if (hasFaceCoverEvidence) {
     const coveredSince = nextState.faceCoveredSinceMs ?? nowMs;
@@ -518,7 +575,7 @@ export const evaluateDetectionFrame = ({
     if (nowMs - coveredSince >= (config.faceCoveredHoldMs ?? 1200)) {
       confirmedFaceCovered = true;
     }
-  } else if (!sceneAllowsFaceCoverNow) {
+  } else if (!sceneAllowsFaceCoverNow || confirmedNoPerson || !hasVisiblePersonNow) {
     nextState.faceCoveredSinceMs = null;
     nextState.lastFaceCoveredEvidenceMs = null;
   } else if (
@@ -530,12 +587,46 @@ export const evaluateDetectionFrame = ({
     nextState.lastFaceCoveredEvidenceMs = null;
   }
 
-  // 4. Independent Per-Event Episode Lifecycle (prevents repeated popup flashing)
+  let cameraMonitoringState = CAMERA_MONITORING_STATES.CLEAR;
+  if (!cameraReady) {
+    cameraMonitoringState = CAMERA_MONITORING_STATES.CAMERA_UNAVAILABLE;
+  } else if (
+    confirmedCameraCovered ||
+    obsState === OBSTRUCTION_STATES.COVERED ||
+    obsState === OBSTRUCTION_STATES.PARTIALLY_COVERED
+  ) {
+    cameraMonitoringState = CAMERA_MONITORING_STATES.CAMERA_OBSTRUCTED;
+  } else if (confirmedNoPerson || (!hasVisiblePersonNow && visibleFacesNow === 0)) {
+    cameraMonitoringState = CAMERA_MONITORING_STATES.NO_PERSON_DETECTED;
+  } else if (confirmedFaceCovered) {
+    cameraMonitoringState = CAMERA_MONITORING_STATES.FACE_OBSTRUCTED;
+  } else if (
+    (hasVisiblePersonNow && visibleFacesNow === 0) ||
+    wasTurnedAway ||
+    obstruction?.isBlurry ||
+    isPoorLighting
+  ) {
+    cameraMonitoringState = CAMERA_MONITORING_STATES.FACE_NOT_VISIBLE;
+  }
+
+  const confirmedParticipantChanged = Boolean(
+    cameraReady &&
+      identity?.status === IDENTITY_STATES.PARTICIPANT_CHANGED &&
+      visibleFacesNow === 1 &&
+      !confirmedMultipleFaces
+  );
+
+  // 4. Independent Per-Event Episode Lifecycle (2s popup + configurable repeating reminders)
   const prevEpisodes = state.warningEpisodes || {};
   const nextEpisodes = { ...prevEpisodes };
   const nextEventSeqRef = { value: state.nextEventSeq || 1 };
   const newlyTriggeredWarnings = [];
   const activeWarnings = [];
+  const popupDurationMs = config.popupDurationMs ?? 2000;
+  const reminderIntervalMs =
+    config.reminderAfterDismissMs !== null && config.reminderAfterDismissMs !== undefined
+      ? popupDurationMs + Number(config.reminderAfterDismissMs)
+      : config.warningReminderIntervalMs ?? 6000;
 
   const processCondition = (eventType, isActive, clearHoldMs, buildPayload, emitToast = true) => {
     const res = updateEpisodeState(
@@ -544,17 +635,20 @@ export const evaluateDetectionFrame = ({
       isActive,
       nowMs,
       clearHoldMs,
-      nextEventSeqRef
+      reminderIntervalMs,
+      nextEventSeqRef,
+      popupDurationMs
     );
     nextEpisodes[eventType] = res.episode;
     if (isActive && emitToast) {
       const payload = {
         ...buildPayload(),
         eventId: res.episode.eventId,
-        episodeStatus: res.episode.status
+        episodeStatus: res.episode.status,
+        isReminder: res.isReminder
       };
       activeWarnings.push(payload);
-      if (res.newlyTriggered) {
+      if (res.shouldNotify) {
         newlyTriggeredWarnings.push(payload);
       }
     }
@@ -613,6 +707,18 @@ export const evaluateDetectionFrame = ({
     config.warningClearHoldMs ?? 1000,
     () => ({
       ...WARNING_TEMPLATES[WARNING_EVENT_TYPES.FACE_COVERED],
+      timestamp: nowMs,
+      confidence: 1
+    })
+  );
+
+  processCondition(
+    WARNING_EVENT_TYPES.PARTICIPANT_CHANGED,
+    confirmedParticipantChanged,
+    config.warningClearHoldMs ?? 1000,
+    () => ({
+      ...WARNING_TEMPLATES[WARNING_EVENT_TYPES.PARTICIPANT_CHANGED],
+      similarity: identity?.lastSimilarity ?? null,
       timestamp: nowMs,
       confidence: 1
     })
@@ -729,10 +835,12 @@ export const evaluateDetectionFrame = ({
     ),
     deviceBoxes: activeTracks.map((t) => t.shortBox).filter(Boolean),
     obstructionState: obsState,
+    cameraMonitoringState,
     headDirection: nextState.lastHeadDirection,
     sideLookElapsedMs,
     confirmedCameraCovered,
     confirmedFaceCovered,
+    confirmedParticipantChanged,
     confirmedMultipleFaces,
     confirmedSmartDevice,
     confirmedSideLooking,
@@ -744,7 +852,9 @@ export const evaluateDetectionFrame = ({
     newlyTriggeredWarnings,
     primaryWarning,
     warningDiagnostics,
-    cheatingDetected: cameraReady && (confirmedMultipleFaces || confirmedSmartDevice),
+    cheatingDetected:
+      cameraReady &&
+      (confirmedMultipleFaces || confirmedSmartDevice || confirmedParticipantChanged),
     warningSource: primaryWarning ? primaryWarning.eventType : 'NONE',
     shouldWarn
   };

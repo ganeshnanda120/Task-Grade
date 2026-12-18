@@ -437,7 +437,7 @@ export default function StudentAttendancePaper({
   }, [isAdminPreview, user?.uid, activityId, buildAttemptSnapshot]);
 
   // Tab Change & Exit Monitoring
-  const handleTabViolation = useCallback(async () => {
+  const handleTabViolation = useCallback(async (focusEventType = 'TAB_SWITCHED') => {
     if (isAdminPreview || !user?.uid || !activityId) return;
     const nextAttempt = await triggerTabRestrictionEvent({
       activityId,
@@ -445,7 +445,8 @@ export default function StudentAttendancePaper({
       participantUid: user.uid,
       participantName: participantData?.Name || user.displayName || '',
       participantEmail: user.email || participantData?.['Email Address'] || '',
-      snapshot: buildAttemptSnapshot()
+      snapshot: buildAttemptSnapshot(),
+      focusEventType
     });
     if (nextAttempt && onAttemptStateChanged) {
       onAttemptStateChanged(nextAttempt);

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { collection, query, where, getDocs } from 'firebase/firestore';
 import { db } from '../../firebase';
 import { getActivityById } from '../../services/activityService';
@@ -20,7 +20,18 @@ import {
   markAttemptSubmitted,
   clearLocalAttemptAndSession
 } from '../../services/examAttemptService';
-import { ATTEMPT_STATUSES, normalizeExamMonitoring } from '../../utils/examMonitoringUtils';
+import {
+  ATTEMPT_STATUSES,
+  getPauseDurationMs,
+  normalizeExamMonitoring
+} from '../../utils/examMonitoringUtils';
+import {
+  PAUSE_TIMER_STATES,
+  enterPausedState,
+  handlePauseFocusLost,
+  handlePauseFocusRestored,
+  tickPauseTimer
+} from '../../utils/pauseTimerStateMachine';
 import { normalizeActivityQuestions } from '../../utils/questionUtils';
 import StudentAttendancePaper from './StudentAttendancePaper';
 import StudentSubmissionResult from './StudentSubmissionResult';
@@ -42,6 +53,10 @@ export default function StudentActivityScreen({
   const [cameraConsentReady, setCameraConsentReady] = useState(false);
   const [cameraDeniedError, setCameraDeniedError] = useState('');
   const [checkingCamera, setCheckingCamera] = useState(false);
+  const [pauseTimerState, setPauseTimerState] = useState(null);
+  const pauseTimerRef = useRef(null);
+  const pauseIntervalRef = useRef(null);
+  const pauseResumingRef = useRef(false);
 
   const examMonitoring = useMemo(
     () => normalizeExamMonitoring(activity?.examMonitoring),
@@ -308,39 +323,159 @@ export default function StudentActivityScreen({
     });
   }, [activityId, user?.uid, isAuthorizedAdminPreview, activity?.participantForm]);
 
-  // Auto-resume from PAUSED state once server-synchronized pauseEndsAtMs elapses
+  // Focus-aware monotonic pause countdown:
+  // Never counts down in the background; cancels/resets on focus loss and starts
+  // a fresh full countdown only after the participant returns and focuses the exam.
   useEffect(() => {
+    const clearPauseInterval = () => {
+      if (pauseIntervalRef.current) {
+        clearInterval(pauseIntervalRef.current);
+        pauseIntervalRef.current = null;
+      }
+    };
+
     if (
       isAuthorizedAdminPreview ||
       !activityId ||
       !user?.uid ||
       attemptState?.attemptStatus !== ATTEMPT_STATUSES.PAUSED
     ) {
-      return;
+      clearPauseInterval();
+      pauseTimerRef.current = null;
+      pauseResumingRef.current = false;
+      return () => {};
     }
-    const endsMs = Number(attemptState.pauseEndsAtMs || 0);
-    if (endsMs > 0 && syncedTimestamp >= endsMs) {
-      resumeFromPauseAttempt(activityId, user.uid).then((resumed) => {
-        if (resumed) {
-          setAttemptState(resumed);
-          if (resumed.participantData) {
-            setParticipantValues((prev) => ({ ...prev, ...resumed.participantData }));
-          }
-          if (resumed.selectedSectionId) {
-            setSelectedSectionId(resumed.selectedSectionId);
-            setSelectedSectionName(resumed.selectedSectionName || null);
-          }
-          setScreenFlow('attending');
+
+    const configuredPauseMs = Math.max(
+      1000,
+      Number(
+        attemptState.pauseDurationMs ||
+          getPauseDurationMs(activity?.examMonitoring) ||
+          5000
+      )
+    );
+
+    const isPageFocused = () =>
+      !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus());
+
+    const startCountdownInterval = (expectedGen) => {
+      clearPauseInterval();
+      pauseIntervalRef.current = setInterval(() => {
+        if (!pauseTimerRef.current || pauseTimerRef.current.generation !== expectedGen) {
+          clearPauseInterval();
+          return;
         }
-      });
+        if (!isPageFocused()) {
+          clearPauseInterval();
+          const lost = handlePauseFocusLost(pauseTimerRef.current);
+          pauseTimerRef.current = lost;
+          setPauseTimerState(lost);
+          return;
+        }
+        const next = tickPauseTimer(pauseTimerRef.current, performance.now(), expectedGen);
+        pauseTimerRef.current = next;
+        setPauseTimerState(next);
+
+        if (next.status === PAUSE_TIMER_STATES.TIMER_COMPLETED && !pauseResumingRef.current) {
+          pauseResumingRef.current = true;
+          clearPauseInterval();
+          resumeFromPauseAttempt(activityId, user.uid, { completedOnReturn: true })
+            .then((resumed) => {
+              if (resumed) {
+                setAttemptState(resumed);
+                if (resumed.participantData) {
+                  setParticipantValues((prev) => ({ ...prev, ...resumed.participantData }));
+                }
+                if (resumed.selectedSectionId) {
+                  setSelectedSectionId(resumed.selectedSectionId);
+                  setSelectedSectionName(resumed.selectedSectionName || null);
+                }
+                setScreenFlow('attending');
+              }
+            })
+            .finally(() => {
+              pauseResumingRef.current = false;
+            });
+        }
+      }, 100);
+    };
+
+    let isEffectActive = true;
+    const initialFocused = isPageFocused();
+    const initialState = enterPausedState({
+      durationMs: configuredPauseMs,
+      isFocusedNow: initialFocused,
+      monotonicNowMs: performance.now(),
+      prevGeneration: pauseTimerRef.current?.generation || 0
+    });
+    pauseTimerRef.current = initialState;
+    queueMicrotask(() => {
+      if (isEffectActive) {
+        setPauseTimerState(initialState);
+      }
+    });
+    if (initialFocused && initialState.status === PAUSE_TIMER_STATES.RETURNED_TIMER_RUNNING) {
+      startCountdownInterval(initialState.generation);
     }
+
+    const onLost = () => {
+      clearPauseInterval();
+      if (!pauseTimerRef.current) return;
+      const lost = handlePauseFocusLost(pauseTimerRef.current);
+      pauseTimerRef.current = lost;
+      setPauseTimerState(lost);
+    };
+
+    const onRestored = () => {
+      if (!isPageFocused() || !pauseTimerRef.current) return;
+      if (pauseTimerRef.current.status === PAUSE_TIMER_STATES.RETURNED_TIMER_RUNNING) return;
+      clearPauseInterval();
+      const restored = handlePauseFocusRestored(pauseTimerRef.current, performance.now());
+      pauseTimerRef.current = restored;
+      setPauseTimerState(restored);
+      if (restored.status === PAUSE_TIMER_STATES.RETURNED_TIMER_RUNNING) {
+        startCountdownInterval(restored.generation);
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        onLost();
+      } else {
+        onRestored();
+      }
+    };
+
+    const onFullscreen = () => {
+      if (!isPageFocused()) {
+        onLost();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibility);
+    document.addEventListener('fullscreenchange', onFullscreen);
+    window.addEventListener('blur', onLost);
+    window.addEventListener('pagehide', onLost);
+    window.addEventListener('focus', onRestored);
+    window.addEventListener('pageshow', onRestored);
+
+    return () => {
+      isEffectActive = false;
+      clearPauseInterval();
+      document.removeEventListener('visibilitychange', onVisibility);
+      document.removeEventListener('fullscreenchange', onFullscreen);
+      window.removeEventListener('blur', onLost);
+      window.removeEventListener('pagehide', onLost);
+      window.removeEventListener('focus', onRestored);
+      window.removeEventListener('pageshow', onRestored);
+    };
   }, [
     isAuthorizedAdminPreview,
     activityId,
     user?.uid,
     attemptState?.attemptStatus,
-    attemptState?.pauseEndsAtMs,
-    syncedTimestamp
+    attemptState?.pauseDurationMs,
+    activity?.examMonitoring
   ]);
 
   // Log password protection check
@@ -865,12 +1000,24 @@ export default function StudentActivityScreen({
 
   // 3.4.1 Examination PAUSED Screen (Option 3)
   if (!isAuthorizedAdminPreview && attemptState?.attemptStatus === ATTEMPT_STATUSES.PAUSED) {
-    const pauseRemainingSec = Math.max(
-      0,
-      Math.ceil((Number(attemptState.pauseEndsAtMs || 0) - syncedTimestamp) / 1000)
+    const fallbackPauseMs = Math.max(
+      1000,
+      Number(
+        attemptState.pauseDurationMs ||
+          getPauseDurationMs(activity?.examMonitoring) ||
+          5000
+      )
     );
+    const activeRemainingMs =
+      pauseTimerState?.remainingMs !== undefined
+        ? pauseTimerState.remainingMs
+        : fallbackPauseMs;
+    const pauseRemainingSec = Math.max(0, Math.ceil(activeRemainingMs / 1000));
     const pMin = String(Math.floor(pauseRemainingSec / 60)).padStart(2, '0');
     const pSec = String(pauseRemainingSec % 60).padStart(2, '0');
+    const isWaitingForReturn =
+      pauseTimerState?.status === PAUSE_TIMER_STATES.WAITING_FOR_RETURN ||
+      pauseTimerState?.status === PAUSE_TIMER_STATES.EXAM_FOCUS_LOST;
 
     return (
       <div className="student-access-viewport fade-in">
@@ -897,7 +1044,9 @@ export default function StudentActivityScreen({
                 {pMin}:{pSec}
               </div>
               <span className="text-xs text-muted block mt-2">
-                Your saved answers and examination time are preserved. You will resume automatically when the countdown reaches zero.
+                {isWaitingForReturn
+                  ? 'Countdown is paused while you are away. Return and keep this exam window focused to start the full countdown.'
+                  : 'Your saved answers and examination time are preserved. You will resume automatically when the countdown reaches zero.'}
               </span>
             </div>
           </div>

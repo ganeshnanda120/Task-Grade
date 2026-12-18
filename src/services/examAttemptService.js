@@ -215,7 +215,8 @@ export const triggerTabRestrictionEvent = async ({
   participantUid,
   participantName = '',
   participantEmail = '',
-  snapshot = {}
+  snapshot = {},
+  focusEventType = 'TAB_SWITCHED'
 }) => {
   if (!activityId || !participantUid || !activity) return null;
 
@@ -237,6 +238,7 @@ export const triggerTabRestrictionEvent = async ({
       participantName: participantName || existing.participantName || '',
       participantEmail: participantEmail || existing.participantEmail || '',
       selectedAction: action,
+      lastFocusEventType: focusEventType,
       lastRestrictionEventAt: nowIso,
       lastRestrictionEventAtMs: nowMs,
       lastSavedAt: nowIso,
@@ -297,9 +299,10 @@ export const triggerTabRestrictionEvent = async ({
         remainingExamTimeSec: snapshot.remainingExamTimeSec ?? existing.remainingExamTimeSec ?? null,
         attemptStatus: ATTEMPT_STATUSES.PAUSED,
         restrictionStatus: ATTEMPT_STATUSES.PAUSED,
+        pauseCountdownState: 'WAITING_FOR_RETURN',
         pauseStartedAt: nowIso,
         pauseStartedAtMs: nowMs,
-        pauseEndsAtMs: nowMs + pauseMs,
+        pauseEndsAtMs: null,
         pauseDurationMs: pauseMs
       };
     }
@@ -460,7 +463,11 @@ export const completeRestartAttempt = async (activityId, participantUid) => {
  * Resumes Option 3 paused attempt once server-synchronized pauseEndsAtMs has elapsed.
  * Shifts sessionStartTime forward by the pause duration so the pause does not consume exam time.
  */
-export const resumeFromPauseAttempt = async (activityId, participantUid) => {
+export const resumeFromPauseAttempt = async (
+  activityId,
+  participantUid,
+  { completedOnReturn = false } = {}
+) => {
   if (!activityId || !participantUid) return null;
   const nowMs = getSynchronizedTime();
   const ref = doc(db, 'activities', activityId, 'attempts', participantUid);
@@ -473,7 +480,7 @@ export const resumeFromPauseAttempt = async (activityId, participantUid) => {
       if (cur.attemptStatus !== ATTEMPT_STATUSES.PAUSED) {
         return cur;
       }
-      if (Number(cur.pauseEndsAtMs || 0) > nowMs) {
+      if (!completedOnReturn && cur.pauseEndsAtMs && Number(cur.pauseEndsAtMs) > nowMs) {
         return cur;
       }
       const actualPauseMs = Math.max(0, nowMs - Number(cur.pauseStartedAtMs || nowMs));
@@ -494,7 +501,7 @@ export const resumeFromPauseAttempt = async (activityId, participantUid) => {
     writeLocalAttempt(activityId, participantUid, updated);
     return updated;
   } catch {
-    if (Number(existingLocal.pauseEndsAtMs || 0) > nowMs) {
+    if (!completedOnReturn && existingLocal.pauseEndsAtMs && Number(existingLocal.pauseEndsAtMs) > nowMs) {
       return existingLocal;
     }
     const actualPauseMs = Math.max(0, nowMs - Number(existingLocal.pauseStartedAtMs || nowMs));

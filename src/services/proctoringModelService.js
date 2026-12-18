@@ -1,4 +1,4 @@
-import { FilesetResolver, FaceDetector, ObjectDetector } from '@mediapipe/tasks-vision';
+import { FilesetResolver, FaceDetector, ObjectDetector, ImageEmbedder } from '@mediapipe/tasks-vision';
 import {
   MEDIAPIPE_WASM_ROOT,
   MODEL_URLS,
@@ -9,6 +9,7 @@ import { DEFAULT_DETECTION_CONFIG } from '../utils/detection/warningManager.js';
 let cachedVisionPromise = null;
 let cachedFacePromise = null;
 let cachedObjectPromise = null;
+let cachedEmbedderPromise = null;
 
 const getVisionResolver = async () => {
   if (!cachedVisionPromise) {
@@ -173,4 +174,34 @@ export const createObjectDetectorFallback = async () => {
   });
 
   return cachedObjectPromise;
+};
+
+/**
+ * Loads and caches singleton MediaPipe ImageEmbedder (MobileNet-V3-Small, Apache-2.0)
+ * for local in-memory participant face-embedding comparison.
+ */
+export const createFaceEmbedderSingleton = async () => {
+  if (cachedEmbedderPromise) return cachedEmbedderPromise;
+  const startMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+  cachedEmbedderPromise = (async () => {
+    const embedder = await withVisionModuleFallback((vision) =>
+      ImageEmbedder.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: MODEL_URLS.IMAGE_EMBEDDER_SMALL, delegate: 'CPU' },
+        runningMode: 'IMAGE',
+        l2Normalize: true
+      })
+    );
+    const endMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    return {
+      faceEmbedder: embedder,
+      embedderModelName: 'mobilenet_v3_small_embedder',
+      initTimeMs: Math.round(endMs - startMs)
+    };
+  })().catch((err) => {
+    cachedEmbedderPromise = null;
+    throw err;
+  });
+
+  return cachedEmbedderPromise;
 };

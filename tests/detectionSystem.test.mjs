@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
+  CAMERA_MONITORING_STATES,
   DETECTION_LIMITATIONS,
   OBJECT_DETECTOR_ALLOWLIST,
   SUPPORTED_DEVICE_CLASSES,
@@ -23,6 +24,13 @@ import {
   computeObjectIntervalMs,
   mapCropDetectionsToFrame
 } from '../src/utils/detection/frameScheduler.js';
+import {
+  IDENTITY_STATES,
+  createInitialIdentityState,
+  evaluateIdentitySample,
+  isFaceQualitySufficientForIdentity,
+  resetIdentityState
+} from '../src/utils/detection/identityVerifier.js';
 import {
   createInitialDetectionState,
   evaluateDetectionFrame
@@ -1071,4 +1079,383 @@ test('Phase 2-8 redesign: independent person tracking, photo-on-screen spoof sup
   assert.equal(remoteTrack.isCheatingDevice, false);
   assert.equal(customBackRes.confirmedSmartDevice, true);
   assert.equal(customBackRes.shouldWarn, true);
+});
+
+test('Feature 1 & 2: Participant identity verification (all 9 scenarios) and repeating cheating warning reminders (all 10 scenarios)', () => {
+  const makeEmbedding = (seed, dim = 16) => {
+    const vec = new Float32Array(dim);
+    for (let i = 0; i < dim; i += 1) {
+      vec[i] = Math.sin((i + 1) * seed);
+    }
+    let norm = 0;
+    for (let i = 0; i < dim; i += 1) norm += vec[i] * vec[i];
+    norm = Math.sqrt(norm) || 1;
+    for (let i = 0; i < dim; i += 1) vec[i] /= norm;
+    return vec;
+  };
+
+  const origVec = makeEmbedding(1.0);
+  const origMovedVec = makeEmbedding(1.05); // Slight expression/pose variation (high similarity)
+  const otherPersonVec = makeEmbedding(4.2); // Orthogonal / different person
+
+  // 1. Multi-sample enrollment (4 good-quality samples) -> stays UNINITIALIZED until 4 samples, then MATCHED
+  let idState = createInitialIdentityState();
+  idState = evaluateIdentitySample({ state: idState, embedding: origVec, qualityOk: true, nowMs: 1000, trackId: 't1' });
+  assert.equal(idState.status, IDENTITY_STATES.UNINITIALIZED);
+  assert.equal(idState.referenceEmbedding, null);
+  idState = evaluateIdentitySample({ state: idState, embedding: origVec, qualityOk: true, nowMs: 1600, trackId: 't1' });
+  idState = evaluateIdentitySample({ state: idState, embedding: origMovedVec, qualityOk: true, nowMs: 2200, trackId: 't1' });
+  idState = evaluateIdentitySample({ state: idState, embedding: origVec, qualityOk: true, nowMs: 2800, trackId: 't1' });
+  assert.equal(idState.status, IDENTITY_STATES.MATCHED);
+  assert.ok(idState.referenceEmbedding);
+
+  // 5. Same participant moving closer / slight movement -> MATCHED
+  idState = evaluateIdentitySample({ state: idState, embedding: origMovedVec, qualityOk: true, nowMs: 3400, trackId: 't1' });
+  assert.equal(idState.status, IDENTITY_STATES.MATCHED);
+
+  // 2-4, 6-8, 11-12: Quality gates reject left/right turn, looking down (pitch), too far (<64px),
+  // poor lighting, blurry image, covered/partial face, low confidence, and 0-face failure without overwriting reference
+  const goodBox = { originX: 200, originY: 100, width: 120, height: 120 };
+  assert.equal(
+    isFaceQualitySufficientForIdentity({
+      faceTrack: { confidence: 0.9, missedFrames: 0, isPartial: false, boundingBox: goodBox },
+      faceCount: 1,
+      obstructionState: OBSTRUCTION_STATES.CLEAR,
+      headDirection: HEAD_DIRECTIONS.LEFT
+    }),
+    false
+  );
+  assert.equal(
+    isFaceQualitySufficientForIdentity({
+      faceTrack: { confidence: 0.9, missedFrames: 0, isPartial: false, boundingBox: goodBox },
+      faceCount: 1,
+      obstructionState: OBSTRUCTION_STATES.CLEAR,
+      headDirection: HEAD_DIRECTIONS.RIGHT
+    }),
+    false
+  );
+  // Looking down (steep vertical pitch: nose near bottom of eye-mouth span -> pitchRatio > 0.95)
+  assert.equal(
+    isFaceQualitySufficientForIdentity({
+      faceTrack: {
+        confidence: 0.9,
+        missedFrames: 0,
+        isPartial: false,
+        boundingBox: goodBox,
+        keypoints: [
+          { x: 240, y: 120 }, // right eye
+          { x: 280, y: 120 }, // left eye
+          { x: 260, y: 179 }, // nose tip pushed down
+          { x: 260, y: 180 }  // mouth
+        ]
+      },
+      faceCount: 1,
+      obstructionState: OBSTRUCTION_STATES.CLEAR,
+      headDirection: HEAD_DIRECTIONS.FORWARD
+    }),
+    false
+  );
+  // Moving farther away (<64px)
+  assert.equal(
+    isFaceQualitySufficientForIdentity({
+      faceTrack: { confidence: 0.9, missedFrames: 0, isPartial: false, boundingBox: { originX: 200, originY: 100, width: 48, height: 48 } },
+      faceCount: 1,
+      obstructionState: OBSTRUCTION_STATES.CLEAR,
+      headDirection: HEAD_DIRECTIONS.FORWARD
+    }),
+    false
+  );
+  // Different/poor lighting & blurry frame
+  assert.equal(
+    isFaceQualitySufficientForIdentity({
+      faceTrack: { confidence: 0.9, missedFrames: 0, isPartial: false, boundingBox: goodBox },
+      faceCount: 1,
+      obstructionState: OBSTRUCTION_STATES.POOR_LIGHTING,
+      headDirection: HEAD_DIRECTIONS.FORWARD
+    }),
+    false
+  );
+  assert.equal(
+    isFaceQualitySufficientForIdentity({
+      faceTrack: { confidence: 0.9, missedFrames: 0, isPartial: false, boundingBox: goodBox },
+      faceCount: 1,
+      obstructionState: OBSTRUCTION_STATES.CLEAR,
+      headDirection: HEAD_DIRECTIONS.FORWARD,
+      isBlurry: true
+    }),
+    false
+  );
+  // Temporarily covering face & poor-quality confidence
+  assert.equal(
+    isFaceQualitySufficientForIdentity({
+      faceTrack: { confidence: 0.9, missedFrames: 0, isPartial: true, boundingBox: goodBox },
+      faceCount: 1,
+      obstructionState: OBSTRUCTION_STATES.FACE_COVERED,
+      headDirection: HEAD_DIRECTIONS.FORWARD
+    }),
+    false
+  );
+  assert.equal(
+    isFaceQualitySufficientForIdentity({
+      faceTrack: { confidence: 0.7, missedFrames: 0, isPartial: false, boundingBox: goodBox },
+      faceCount: 1,
+      obstructionState: OBSTRUCTION_STATES.CLEAR,
+      headDirection: HEAD_DIRECTIONS.FORWARD
+    }),
+    false
+  );
+  // Temporary face detection failure (0 faces)
+  assert.equal(
+    isFaceQualitySufficientForIdentity({
+      faceTrack: null,
+      faceCount: 0,
+      obstructionState: OBSTRUCTION_STATES.CLEAR,
+      headDirection: HEAD_DIRECTIONS.FORWARD
+    }),
+    false
+  );
+
+  idState = evaluateIdentitySample({ state: idState, embedding: null, qualityOk: false, nowMs: 4000 });
+  assert.equal(idState.status, IDENTITY_STATES.UNCERTAIN);
+  assert.equal(idState.consecutiveMismatches, 0);
+  assert.ok(idState.referenceEmbedding); // Original reference preserved
+
+  // 9. Another person replaces participant -> MISMATCH_SUSPECTED until 5 consecutive mismatches over >= 2800ms -> PARTICIPANT_CHANGED
+  idState = evaluateIdentitySample({ state: idState, embedding: otherPersonVec, qualityOk: true, nowMs: 5000, trackId: 't2' });
+  assert.equal(idState.status, IDENTITY_STATES.MISMATCH_SUSPECTED);
+  idState = evaluateIdentitySample({ state: idState, embedding: otherPersonVec, qualityOk: true, nowMs: 5700, trackId: 't2' });
+  assert.equal(idState.status, IDENTITY_STATES.MISMATCH_SUSPECTED);
+  idState = evaluateIdentitySample({ state: idState, embedding: otherPersonVec, qualityOk: true, nowMs: 6400, trackId: 't2' });
+  assert.equal(idState.status, IDENTITY_STATES.MISMATCH_SUSPECTED);
+  idState = evaluateIdentitySample({ state: idState, embedding: otherPersonVec, qualityOk: true, nowMs: 7100, trackId: 't2' });
+  assert.equal(idState.status, IDENTITY_STATES.MISMATCH_SUSPECTED);
+  idState = evaluateIdentitySample({ state: idState, embedding: otherPersonVec, qualityOk: true, nowMs: 7800, trackId: 't2' });
+  assert.equal(idState.status, IDENTITY_STATES.PARTICIPANT_CHANGED);
+
+  // 10. Reference is NEVER overwritten by the second person; when original returns, requires 2 consecutive matches to recover
+  idState = evaluateIdentitySample({ state: idState, embedding: origVec, qualityOk: true, nowMs: 8500, trackId: 't3' });
+  assert.equal(idState.status, IDENTITY_STATES.PARTICIPANT_CHANGED);
+  idState = evaluateIdentitySample({ state: idState, embedding: origVec, qualityOk: true, nowMs: 9100, trackId: 't3' });
+  assert.equal(idState.status, IDENTITY_STATES.MATCHED);
+  assert.equal(idState.consecutiveMismatches, 0);
+
+  // resetIdentityState clears memory cleanly
+  const clearedId = resetIdentityState();
+  assert.equal(clearedId.referenceEmbedding, null);
+  assert.equal(clearedId.status, IDENTITY_STATES.UNINITIALIZED);
+
+  // Repeating Warnings: continuous phone -> initial trigger, reminder after 6000ms, stops on recovery
+  let wState = createInitialDetectionState();
+  const phoneBox = { originX: 280, originY: 200, width: 70, height: 120 };
+  let wRes = evaluateDetectionFrame({
+    faces: [face(0.92)],
+    objects: [obj('cell phone', 0.78, phoneBox)],
+    nowMs: 10000,
+    state: wState
+  });
+  wState = wRes.nextState;
+  assert.equal(wRes.shouldWarn, true);
+  assert.equal(wRes.primaryWarning.eventType, WARNING_EVENT_TYPES.SMART_DEVICE_DETECTED);
+  const evt1 = wRes.primaryWarning.eventId;
+
+  // Before reminder interval (3s later) -> suppressed
+  wRes = evaluateDetectionFrame({
+    faces: [face(0.92)],
+    objects: [obj('cell phone', 0.79, phoneBox)],
+    nowMs: 13000,
+    state: wState
+  });
+  wState = wRes.nextState;
+  assert.equal(wRes.shouldWarn, false);
+
+  // At reminder interval (6s after 10000 -> 16000) -> reminder fires with SAME eventId
+  wRes = evaluateDetectionFrame({
+    faces: [face(0.92)],
+    objects: [obj('cell phone', 0.80, phoneBox)],
+    nowMs: 16000,
+    state: wState
+  });
+  wState = wRes.nextState;
+  assert.equal(wRes.shouldWarn, true);
+  assert.equal(wRes.primaryWarning.eventId, evt1);
+  assert.equal(wRes.primaryWarning.isReminder, true);
+
+  // Phone removed (>1200ms track TTL + >1000ms clearHoldMs) -> stops repeating & clears to IDLE
+  wRes = evaluateDetectionFrame({ faces: [face(0.92)], objects: [], nowMs: 18000, state: wState });
+  wState = wRes.nextState;
+  wRes = evaluateDetectionFrame({ faces: [face(0.92)], objects: [], nowMs: 19500, state: wState });
+  wState = wRes.nextState;
+  assert.equal(wRes.nextState.warningEpisodes.SMART_DEVICE_DETECTED.status, 'IDLE');
+  assert.equal(wRes.shouldWarn, false);
+
+  // Phone reappears -> starts a NEW warning cycle with new eventId
+  wRes = evaluateDetectionFrame({
+    faces: [face(0.92)],
+    objects: [obj('cell phone', 0.81, phoneBox)],
+    nowMs: 20500,
+    state: wState
+  });
+  assert.equal(wRes.shouldWarn, true);
+  assert.notEqual(wRes.primaryWarning.eventId, evt1);
+
+  // PARTICIPANT_CHANGED warning fires when PARTICIPANT_CHANGED with 1 visible face
+  const mismatchRes = evaluateDetectionFrame({
+    faces: [face(0.92)],
+    objects: [],
+    identity: { status: IDENTITY_STATES.PARTICIPANT_CHANGED, lastSimilarity: 0.41 },
+    nowMs: 30000,
+    state: createInitialDetectionState()
+  });
+  assert.equal(mismatchRes.confirmedParticipantChanged, true);
+  assert.equal(mismatchRes.primaryWarning.eventType, WARNING_EVENT_TYPES.PARTICIPANT_CHANGED);
+  assert.equal(mismatchRes.primaryWarning.title, 'PARTICIPANT CHANGED');
+  assert.equal(
+    mismatchRes.primaryWarning.reason,
+    'The person in front of the camera does not match the registered participant.'
+  );
+});
+
+test('Issue 1 Camera states: NO_PERSON_DETECTED, FACE_OBSTRUCTED, FACE_NOT_VISIBLE, CAMERA_OBSTRUCTED, CAMERA_UNAVAILABLE', () => {
+  const personBox = { originX: 180, originY: 60, width: 280, height: 400 };
+  const clippedTopPersonBox = { originX: 180, originY: 0, width: 280, height: 400 };
+
+  // 1 & 8. Person leaves -> stale/occluded person track must NEVER trigger FACE_OBSTRUCTED, and after 5s triggers NO_PERSON_DETECTED
+  let state = createInitialDetectionState();
+  let res = evaluateDetectionFrame({
+    faces: [face(0.92)],
+    objects: [obj('person', 0.9, personBox)],
+    obstruction: { state: OBSTRUCTION_STATES.CLEAR },
+    cameraReady: true,
+    nowMs: 1000,
+    state
+  });
+  state = res.nextState;
+  res = evaluateDetectionFrame({
+    faces: [face(0.92)],
+    objects: [obj('person', 0.9, personBox)],
+    obstruction: { state: OBSTRUCTION_STATES.CLEAR },
+    cameraReady: true,
+    nowMs: 1500,
+    state
+  });
+  state = res.nextState;
+  assert.equal(res.cameraMonitoringState, CAMERA_MONITORING_STATES.CLEAR);
+
+  // Person leaves completely (0 faces, 0 objects). Even during occluded person track TTL (1.2s) and up to 5s, never FACE_OBSTRUCTED
+  for (const t of [2000, 2600, 3500, 4500]) {
+    res = evaluateDetectionFrame({
+      faces: [],
+      objects: [],
+      obstruction: { state: OBSTRUCTION_STATES.CLEAR },
+      cameraReady: true,
+      nowMs: t,
+      state
+    });
+    state = res.nextState;
+    assert.equal(res.confirmedFaceCovered, false);
+  }
+  // 5. Temporarily disappears (< 5s) -> grace period (no NO_PERSON_DETECTED yet)
+  assert.equal(res.confirmedNoPerson, false);
+
+  // >= 5s with nobody visible -> NO_PERSON_DETECTED (never FACE_OBSTRUCTED)
+  res = evaluateDetectionFrame({
+    faces: [],
+    objects: [],
+    obstruction: { state: OBSTRUCTION_STATES.CLEAR },
+    cameraReady: true,
+    nowMs: 7200,
+    state
+  });
+  assert.equal(res.confirmedNoPerson, true);
+  assert.equal(res.confirmedFaceCovered, false);
+  assert.equal(res.cameraMonitoringState, CAMERA_MONITORING_STATES.NO_PERSON_DETECTED);
+  assert.equal(res.primaryWarning.eventType, WARNING_EVENT_TYPES.NO_PERSON_DETECTED);
+
+  // 4. Person present, face clipped outside frame / blurry -> FACE_NOT_VISIBLE, NOT FACE_OBSTRUCTED
+  let fnvState = createInitialDetectionState();
+  for (const t of [1000, 1500, 3200]) {
+    const fnvRes = evaluateDetectionFrame({
+      faces: [],
+      objects: [obj('person', 0.9, clippedTopPersonBox)],
+      obstruction: { state: OBSTRUCTION_STATES.CLEAR },
+      cameraReady: true,
+      nowMs: t,
+      state: fnvState
+    });
+    fnvState = fnvRes.nextState;
+    assert.equal(fnvRes.confirmedFaceCovered, false);
+    if (t === 3200) {
+      assert.equal(fnvRes.cameraMonitoringState, CAMERA_MONITORING_STATES.FACE_NOT_VISIBLE);
+    }
+  }
+
+  // Blurry scene with person present and 0 faces -> FACE_NOT_VISIBLE, NOT FACE_OBSTRUCTED
+  let blurState = createInitialDetectionState();
+  for (const t of [1000, 1500, 3200]) {
+    const blurRes = evaluateDetectionFrame({
+      faces: [],
+      objects: [obj('person', 0.9, personBox)],
+      obstruction: { state: OBSTRUCTION_STATES.CLEAR, isBlurry: true },
+      cameraReady: true,
+      nowMs: t,
+      state: blurState
+    });
+    blurState = blurRes.nextState;
+    assert.equal(blurRes.confirmedFaceCovered, false);
+    if (t === 3200) {
+      assert.equal(blurRes.cameraMonitoringState, CAMERA_MONITORING_STATES.FACE_NOT_VISIBLE);
+    }
+  }
+
+  // 3. Confirmed person inside frame with genuinely covered face -> FACE_OBSTRUCTED
+  let obsState = createInitialDetectionState();
+  for (const t of [1000, 1500, 3000]) {
+    const obsRes = evaluateDetectionFrame({
+      faces: [],
+      objects: [obj('person', 0.9, personBox)],
+      obstruction: { state: OBSTRUCTION_STATES.CLEAR, isBlurry: false },
+      cameraReady: true,
+      nowMs: t,
+      state: obsState
+    });
+    obsState = obsRes.nextState;
+    if (t === 3000) {
+      assert.equal(obsRes.confirmedFaceCovered, true);
+      assert.equal(obsRes.cameraMonitoringState, CAMERA_MONITORING_STATES.FACE_OBSTRUCTED);
+      assert.equal(obsRes.primaryWarning.title, 'FACE OBSTRUCTED');
+    }
+  }
+
+  // 6. Camera disconnected -> CAMERA_UNAVAILABLE
+  const camDown = evaluateDetectionFrame({
+    faces: [],
+    objects: [],
+    cameraReady: false,
+    nowMs: 10000,
+    state: createInitialDetectionState()
+  });
+  assert.equal(camDown.confirmedCameraUnavailable, true);
+  assert.equal(camDown.cameraMonitoringState, CAMERA_MONITORING_STATES.CAMERA_UNAVAILABLE);
+
+  // 7. Camera covered -> CAMERA_OBSTRUCTED
+  let camCovState = createInitialDetectionState();
+  let camCovRes = evaluateDetectionFrame({
+    faces: [],
+    objects: [],
+    obstruction: { state: OBSTRUCTION_STATES.COVERED },
+    cameraReady: true,
+    nowMs: 10000,
+    state: camCovState
+  });
+  camCovState = camCovRes.nextState;
+  camCovRes = evaluateDetectionFrame({
+    faces: [],
+    objects: [],
+    obstruction: { state: OBSTRUCTION_STATES.COVERED },
+    cameraReady: true,
+    nowMs: 12600,
+    state: camCovState
+  });
+  assert.equal(camCovRes.confirmedCameraCovered, true);
+  assert.equal(camCovRes.cameraMonitoringState, CAMERA_MONITORING_STATES.CAMERA_OBSTRUCTED);
 });

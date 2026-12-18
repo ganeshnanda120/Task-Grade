@@ -1,8 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   createFaceDetectorSingleton,
+  createFaceEmbedderSingleton,
   createObjectDetectorFallback
 } from '../../services/proctoringModelService.js';
+import {
+  createInitialIdentityState,
+  evaluateIdentitySample,
+  isFaceQualitySufficientForIdentity,
+  resetIdentityState
+} from '../../utils/detection/identityVerifier.js';
 import {
   buildAdaptiveFaceCrop,
   buildMultiScaleObjectCrop,
@@ -21,6 +28,7 @@ import {
   createInitialDetectionState,
   evaluateDetectionFrame
 } from '../../utils/detection/warningManager.js';
+import { createWarningPopupScheduler } from '../../utils/detection/warningPopupScheduler.js';
 import {
   CAMERA_LIFECYCLE_STATES,
   createCameraLifecycleController
@@ -34,7 +42,6 @@ const SHOW_DEV_DIAGNOSTICS =
 const OBSTRUCTION_SAMPLE_W = 64;
 const OBSTRUCTION_SAMPLE_H = 48;
 const POPUP_DURATION_MS = 2000;
-const WARNING_TOAST_COOLDOWN_MS = 2500;
 
 const LIVE_DETECTION_CONFIG = {
   ...DEFAULT_DETECTION_CONFIG,
@@ -116,6 +123,9 @@ export default function ExamProctoringMonitor({
   const cameraControllerRef = useRef(null);
   const faceDetectorRef = useRef(null);
   const tileFaceDetectorRef = useRef(null);
+  const faceEmbedderRef = useRef(null);
+  const identityStateRef = useRef(createInitialIdentityState());
+  const lastIdentityAtRef = useRef(0);
   const workerRef = useRef(null);
   const fallbackObjectRef = useRef(null);
   const detectionStateRef = useRef(createInitialDetectionState());
@@ -126,9 +136,7 @@ export default function ExamProctoringMonitor({
   const lastObjVideoTimeRef = useRef(-1);
   const nextFaceAtRef = useRef(0);
   const nextObjectAtRef = useRef(0);
-  const warningTimerRef = useRef(null);
-  const lastToastAtByTypeRef = useRef({});
-  const lastShownEventIdRef = useRef(null);
+  const popupSchedulerRef = useRef(null);
   const statusCallbackRef = useRef(onPermissionStatusChange);
 
   useEffect(() => {
@@ -141,32 +149,12 @@ export default function ExamProctoringMonitor({
   const [extraReasons, setExtraReasons] = useState([]);
   const [devDiagnostics, setDevDiagnostics] = useState(null);
 
-  const showWarningToast = (primaryWarning, allWarnings = []) => {
-    if (!primaryWarning) return;
-    if (primaryWarning.eventId && lastShownEventIdRef.current === primaryWarning.eventId) {
-      return;
-    }
-    const now = Date.now();
-    const eventType = primaryWarning.eventType || 'UNKNOWN';
-    const lastAt = lastToastAtByTypeRef.current[eventType] || 0;
-    if (now - lastAt < WARNING_TOAST_COOLDOWN_MS) {
-      return;
-    }
-    lastToastAtByTypeRef.current[eventType] = now;
-    lastShownEventIdRef.current = primaryWarning.eventId || null;
-    setActiveWarning(primaryWarning);
-    setExtraReasons(allWarnings.slice(1));
-    if (warningTimerRef.current) clearTimeout(warningTimerRef.current);
-    warningTimerRef.current = setTimeout(() => {
-      setActiveWarning(null);
-      setExtraReasons([]);
-    }, POPUP_DURATION_MS);
-  };
-
   useEffect(() => {
     if (!enabled) {
       cameraControllerRef.current?.dispose();
       cameraControllerRef.current = null;
+      popupSchedulerRef.current?.dispose();
+      popupSchedulerRef.current = null;
       return () => {};
     }
 
@@ -175,8 +163,22 @@ export default function ExamProctoringMonitor({
     let vfcId = null;
     let loopActive = false;
     detectionStateRef.current = createInitialDetectionState();
-    lastToastAtByTypeRef.current = {};
-    lastShownEventIdRef.current = null;
+    identityStateRef.current = resetIdentityState();
+    lastIdentityAtRef.current = 0;
+    popupSchedulerRef.current?.dispose();
+    popupSchedulerRef.current = createWarningPopupScheduler({
+      popupDurationMs: POPUP_DURATION_MS,
+      onShow: (primary, queued) => {
+        if (cancelled) return;
+        setActiveWarning(primary);
+        setExtraReasons(queued || []);
+      },
+      onHide: () => {
+        if (cancelled) return;
+        setActiveWarning(null);
+        setExtraReasons([]);
+      }
+    });
     isFaceInferringRef.current = false;
     isObjectInferringRef.current = false;
     lastFaceVideoTimeRef.current = -1;
@@ -251,25 +253,23 @@ export default function ExamProctoringMonitor({
         }
         vfcId = null;
       }
-      if (warningTimerRef.current) {
-        clearTimeout(warningTimerRef.current);
-        warningTimerRef.current = null;
-      }
-      setActiveWarning(null);
-      setExtraReasons([]);
+      popupSchedulerRef.current?.clear();
       isFaceInferringRef.current = false;
       isObjectInferringRef.current = false;
     };
 
     const stopAll = () => {
       stopLoops();
-      if (warningTimerRef.current) clearTimeout(warningTimerRef.current);
+      popupSchedulerRef.current?.dispose();
+      popupSchedulerRef.current = null;
       if (workerRef.current) {
         workerRef.current.terminate();
         workerRef.current = null;
       }
       faceDetectorRef.current = null;
       tileFaceDetectorRef.current = null;
+      faceEmbedderRef.current = null;
+      identityStateRef.current = resetIdentityState();
       fallbackObjectRef.current = null;
     };
 
@@ -283,12 +283,60 @@ export default function ExamProctoringMonitor({
     let lastFaceDetectTs = 0;
     let lastObjFallbackTs = 0;
     let lastObstructionAt = 0;
+    let lastObstructionSample = null;
     let faceZoomCanvas = null;
     let faceZoomCtx = null;
     let objFallbackCanvas = null;
     let objFallbackCtx = null;
     let obsCanvas = null;
     let obsCtx = null;
+    let identityCanvas = null;
+    let identityCtx = null;
+
+    const extractAlignedFaceEmbedding = (video, faceTrack) => {
+      if (!faceEmbedderRef.current || !faceTrack?.boundingBox || !video) return null;
+      try {
+        if (!identityCanvas) {
+          identityCanvas = document.createElement('canvas');
+          identityCanvas.width = 112;
+          identityCanvas.height = 112;
+          identityCtx = identityCanvas.getContext('2d', { willReadFrequently: false });
+        }
+        if (!identityCtx) return null;
+        const b = faceTrack.boundingBox;
+        const cx = b.originX + b.width / 2;
+        const cy = b.originY + b.height / 2;
+        // Tight inner-face crop (0.82x) excludes background/hair/shirt that skew MobileNet embeddings
+        const size = Math.min(b.width, b.height) * 0.82;
+
+        let angle = 0;
+        const kp = faceTrack.keypoints;
+        if (Array.isArray(kp) && kp.length >= 2 && kp[0] && kp[1]) {
+          const dx = (kp[1].x - kp[0].x) * video.videoWidth;
+          const dy = (kp[1].y - kp[0].y) * video.videoHeight;
+          if (Math.hypot(dx, dy) > 8) {
+            angle = Math.atan2(dy, dx);
+          }
+        }
+
+        identityCtx.save();
+        identityCtx.clearRect(0, 0, 112, 112);
+        identityCtx.filter = 'contrast(1.12) saturate(0.85)';
+        identityCtx.translate(56, 56);
+        if (Math.abs(angle) > 0.02 && Math.abs(angle) < 0.65) {
+          identityCtx.rotate(-angle);
+        }
+        const scale = 112 / Math.max(1, size);
+        identityCtx.scale(scale, scale);
+        identityCtx.drawImage(video, -cx, -cy);
+        identityCtx.restore();
+
+        const embedRes = faceEmbedderRef.current.embed(identityCanvas);
+        return embedRes?.embeddings?.[0]?.floatEmbedding || null;
+      } catch {
+        return null;
+      }
+    };
 
     const getFaceZoomContext = (w, h) => {
       if (!faceZoomCanvas) {
@@ -317,7 +365,7 @@ export default function ExamProctoringMonitor({
     };
 
     const sampleObstruction = (video, nowPerf) => {
-      if (nowPerf - lastObstructionAt < 450) return null;
+      if (nowPerf - lastObstructionAt < 450) return lastObstructionSample;
       lastObstructionAt = nowPerf;
       try {
         if (!obsCanvas) {
@@ -326,12 +374,17 @@ export default function ExamProctoringMonitor({
           obsCanvas.height = OBSTRUCTION_SAMPLE_H;
           obsCtx = obsCanvas.getContext('2d', { willReadFrequently: true });
         }
-        if (!obsCtx) return null;
+        if (!obsCtx) return lastObstructionSample;
         obsCtx.drawImage(video, 0, 0, OBSTRUCTION_SAMPLE_W, OBSTRUCTION_SAMPLE_H);
         const img = obsCtx.getImageData(0, 0, OBSTRUCTION_SAMPLE_W, OBSTRUCTION_SAMPLE_H);
-        return analyzeFrameObstruction(img.data, OBSTRUCTION_SAMPLE_W, OBSTRUCTION_SAMPLE_H);
+        lastObstructionSample = analyzeFrameObstruction(
+          img.data,
+          OBSTRUCTION_SAMPLE_W,
+          OBSTRUCTION_SAMPLE_H
+        );
+        return lastObstructionSample;
       } catch {
-        return null;
+        return lastObstructionSample;
       }
     };
 
@@ -413,6 +466,7 @@ export default function ExamProctoringMonitor({
         faces: faceDetections,
         objects: null,
         obstruction,
+        identity: identityStateRef.current,
         cameraReady: true,
         frameWidth,
         frameHeight,
@@ -421,6 +475,31 @@ export default function ExamProctoringMonitor({
         state: detectionStateRef.current,
         config: LIVE_DETECTION_CONFIG
       });
+
+      // Periodic local participant identity verification (every ~600ms on good-quality frames)
+      if (faceEmbedderRef.current && frameStartPerf - lastIdentityAtRef.current >= 600) {
+        lastIdentityAtRef.current = frameStartPerf;
+        const primaryTrack = result.faceTracks?.find((t) => t.missedFrames === 0) || null;
+        const qualityOk = isFaceQualitySufficientForIdentity({
+          faceTrack: primaryTrack,
+          faceCount: result.uniqueFaceCount,
+          obstructionState: result.obstructionState,
+          isBlurry: Boolean(obstruction?.isBlurry),
+          headDirection: result.headDirection,
+          frameWidth,
+          frameHeight
+        });
+        const embedding = qualityOk
+          ? extractAlignedFaceEmbedding(videoRef.current, primaryTrack)
+          : null;
+        identityStateRef.current = evaluateIdentitySample({
+          state: identityStateRef.current,
+          embedding,
+          qualityOk,
+          trackId: primaryTrack?.trackId || null,
+          nowMs: Date.now()
+        });
+      }
 
       const isWarmup = metrics.faceRuns < 2;
       const effectiveFaceMs = isWarmup ? Math.min(faceMs, 25) : faceMs;
@@ -459,12 +538,13 @@ export default function ExamProctoringMonitor({
         metrics.lastWarnEventId = result.warningDiagnostics.eventId;
       }
 
+      popupSchedulerRef.current?.syncActiveWarnings(result.activeWarnings);
       if (result.shouldWarn && result.primaryWarning) {
         metrics.lastWarnSource = result.warningSource;
         metrics.lastWarnReason = result.primaryWarning.reason;
         metrics.lastWarnEventId = result.primaryWarning.eventId || null;
         metrics.lastWarnTs = new Date().toLocaleTimeString();
-        showWarningToast(result.primaryWarning, result.activeWarnings);
+        popupSchedulerRef.current?.enqueueWarnings(result.newlyTriggeredWarnings);
       }
     };
 
@@ -472,6 +552,7 @@ export default function ExamProctoringMonitor({
       const result = evaluateDetectionFrame({
         faces: null,
         objects: objectDetections,
+        identity: identityStateRef.current,
         cameraReady: true,
         frameWidth: videoRef.current?.videoWidth || 640,
         frameHeight: videoRef.current?.videoHeight || 480,
@@ -524,12 +605,13 @@ export default function ExamProctoringMonitor({
         metrics.recoveryState = result.warningDiagnostics.recoveryState;
       }
 
+      popupSchedulerRef.current?.syncActiveWarnings(result.activeWarnings);
       if (result.shouldWarn && result.primaryWarning) {
         metrics.lastWarnSource = result.warningSource;
         metrics.lastWarnReason = result.primaryWarning.reason;
         metrics.lastWarnEventId = result.primaryWarning.eventId || null;
         metrics.lastWarnTs = new Date().toLocaleTimeString();
-        showWarningToast(result.primaryWarning, result.activeWarnings);
+        popupSchedulerRef.current?.enqueueWarnings(result.newlyTriggeredWarnings);
       }
     };
 
@@ -848,6 +930,10 @@ export default function ExamProctoringMonitor({
       detachStream,
       onStartLoops: () => {
         if (!cancelled && faceDetectorRef.current) {
+          lastFaceVideoTimeRef.current = -1;
+          lastObjVideoTimeRef.current = -1;
+          nextFaceAtRef.current = 0;
+          nextObjectAtRef.current = 0;
           startParallelLoop();
         }
       },
@@ -915,6 +1001,15 @@ export default function ExamProctoringMonitor({
         metrics.faceDelegate = faceInfo.delegate;
         metrics.faceModel = faceInfo.faceModelName;
         setModelState('ready');
+        createFaceEmbedderSingleton()
+          .then((embInfo) => {
+            if (!cancelled) {
+              faceEmbedderRef.current = embInfo.faceEmbedder;
+            }
+          })
+          .catch(() => {
+            // Keep monitoring active if optional identity embedder fails to load
+          });
         if (controller.getState() === CAMERA_LIFECYCLE_STATES.CAMERA_ACTIVE) {
           startParallelLoop();
         }
@@ -1163,8 +1258,7 @@ export default function ExamProctoringMonitor({
             type="button"
             className="cheating-warning-dismiss"
             onClick={() => {
-              setActiveWarning(null);
-              setExtraReasons([]);
+              popupSchedulerRef.current?.dismissCurrent();
             }}
             aria-label="Dismiss warning"
           >
