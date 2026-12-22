@@ -237,7 +237,12 @@ export default function StudentSubmissionResult({
                     const studentFiles = getQuestionUploadedFiles(q.id, submission.answers);
                     const studentNotes = getQuestionDescriptionText(q.id, submission.answers);
                     const qGrade = questionGrades[q.id] || {};
-                    const marksAwarded = qGrade.marksAwarded !== undefined ? qGrade.marksAwarded : '—';
+                    const isExcludedAlt = Boolean(qGrade.isExcludedAlternative);
+                    const marksAwarded = isExcludedAlt
+                      ? 'Not Selected'
+                      : qGrade.marksAwarded !== undefined
+                      ? qGrade.marksAwarded
+                      : '—';
                     const feedback = qGrade.feedback || '';
 
                     const formatOpt = (idx) => {

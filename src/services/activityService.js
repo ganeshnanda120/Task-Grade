@@ -856,6 +856,8 @@ export const publishActivity = async (activityId, fullPayload, user = null) => {
         console.error("Firestore publish retry failed:", retryErr.message);
         throw new Error("Activity contains documents that are too large for Firestore. Please upload smaller PDFs/images under 1MB.", { cause: retryErr });
       }
+    } else if (err.code !== 'unavailable' && !String(err.message || '').toLowerCase().includes('offline')) {
+      throw new Error(err.message || 'Failed to publish activity to database. Please try again.', { cause: err });
     }
   }
 

@@ -669,7 +669,11 @@ export default function SubmissionChecker({
                                     </span>
                                   )}
                                   <span className={`q-eval-state ${qEval.evalStatus}`}>
-                                    {qEval.evalStatus === 'evaluated' ? '✓ Evaluated' : '⏳ Pending Check'}
+                                    {qEval.isExcludedAlternative
+                                      ? 'OR Alternative (Not Selected)'
+                                      : qEval.evalStatus === 'evaluated'
+                                      ? '✓ Evaluated'
+                                      : '⏳ Pending Check'}
                                   </span>
                                 </div>
                               </div>
@@ -838,6 +842,11 @@ export default function SubmissionChecker({
                               </div>
 
                               {/* Evaluator Marks & Feedback Input */}
+                              {qEval.isExcludedAlternative ? (
+                                <div className="mt-4 p-3 rounded border text-xs text-muted bg-slate-50">
+                                  Unselected OR alternative — excluded from total marks and evaluation.
+                                </div>
+                              ) : (
                               <div className="evaluation-controls-grid mt-4">
                                 <div className="form-group marks-field mb-0">
                                   <label className="form-label font-bold text-xs" htmlFor={`marks_${q.id}`}>
@@ -874,6 +883,7 @@ export default function SubmissionChecker({
                                   />
                                 </div>
                               </div>
+                              )}
                             </div>
                           );
                         })}

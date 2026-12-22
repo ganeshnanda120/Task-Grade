@@ -11,6 +11,7 @@ import {
   isAuthorizedActivityAdmin
 } from '../../services/activityPermissionService';
 import { getActivityById } from '../../services/activityService';
+import { copyTextToClipboard } from '../../services/invitationService';
 import { sortNewestFirst } from '../../utils/timeUtils';
 import SubmissionsList from './SubmissionsList';
 import ManageAdminsModal from './ManageAdminsModal';
@@ -169,25 +170,14 @@ export default function AdminHome({
 
   const handleCopyLink = async (act) => {
     const link = act.shareUrl || `${window.location.origin}/activity/${act.activityId}`;
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(link);
-      } else {
-        const textarea = document.createElement('textarea');
-        textarea.value = link;
-        document.body.appendChild(textarea);
-        textarea.select();
-        document.execCommand('copy');
-        document.body.removeChild(textarea);
-      }
+    const copied = await copyTextToClipboard(link);
+    if (copied) {
       setCopiedId(act.activityId);
       setActionNotice({ type: 'success', message: `Copied link for "${act.title || 'Activity'}" to clipboard.` });
       setTimeout(() => {
         setCopiedId(null);
         setActionNotice(null);
       }, 3000);
-    } catch (err) {
-      console.warn("Copy link error:", err);
     }
   };
 
@@ -298,8 +288,19 @@ export default function AdminHome({
   const activeActivities = sortedActivities.filter((act) => isActivityActive(act) && isAuthorizedActivityAdmin(act, user?.uid));
   const completedActivities = sortedActivities.filter((act) => !isActivityActive(act) && isActivityCompleted(act) && filterActivityItem(act));
 
+  const submissionsByActivity = useMemo(() => {
+    const map = new Map();
+    for (const s of submissions) {
+      if (!s?.activityId) continue;
+      const list = map.get(s.activityId);
+      if (list) list.push(s);
+      else map.set(s.activityId, [s]);
+    }
+    return map;
+  }, [submissions]);
+
   const getSubmissionsForActivity = (activityId) => {
-    return submissions.filter((s) => s.activityId === activityId);
+    return submissionsByActivity.get(activityId) || [];
   };
 
   const getAverageScoreText = (activityId) => {

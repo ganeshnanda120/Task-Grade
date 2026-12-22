@@ -9,16 +9,22 @@ export default function WrittenEditorPage({
   partIndex,
   questionToEdit,
   editingQuestionIndex,
+  combinationContext = null,
   onSaveQuestion,
+  onSaveAndCombine = null,
   onCancel
 }) {
   const isExam = formData?.purpose === 'Exam';
+  const hasLockedMarks =
+    combinationContext?.lockedMarks !== undefined && combinationContext?.lockedMarks !== null;
 
   // Form states
   const [questionText, setQuestionText] = useState(questionToEdit?.questionText || '');
   const [marks, setMarks] = useState(
     questionToEdit?.marks !== undefined && questionToEdit?.marks !== null
       ? String(questionToEdit.marks)
+      : hasLockedMarks
+      ? String(combinationContext.lockedMarks)
       : ''
   );
 
@@ -243,6 +249,17 @@ export default function WrittenEditorPage({
     }
   };
 
+  const handleSaveAndCombine = async (operator) => {
+    const qObj = await validateAndBuildQuestion();
+    if (qObj) {
+      if (onSaveAndCombine) {
+        onSaveAndCombine(qObj, operator);
+      } else {
+        onSaveQuestion(qObj, false);
+      }
+    }
+  };
+
   const partTitle = part?.title || `Part ${partIndex + 1}`;
 
   return (
@@ -318,7 +335,7 @@ export default function WrittenEditorPage({
               </div>
 
               {/* Upload Image/PDF button (Admin can add one or more files) */}
-              <div className="upload-side-box">
+              <div className="upload-side-box" style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                 <input
                   type="file"
                   ref={fileInputRef}
@@ -335,6 +352,51 @@ export default function WrittenEditorPage({
                   </svg>
                   <span>+ Upload</span>
                 </label>
+
+                {onSaveAndCombine && (
+                  <div style={{ display: 'flex', gap: '8px', width: '100%' }}>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      style={{
+                        flex: 1,
+                        padding: '7px 10px',
+                        fontSize: '12px',
+                        fontWeight: 700,
+                        borderRadius: '8px',
+                        background: 'rgba(245, 158, 11, 0.12)',
+                        color: '#b45309',
+                        border: '1px solid rgba(245, 158, 11, 0.45)',
+                        whiteSpace: 'nowrap'
+                      }}
+                      onClick={() => handleSaveAndCombine('OR')}
+                      disabled={fileUploading}
+                      title="Save this question and add an OR alternative"
+                    >
+                      + OR
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      style={{
+                        flex: 1,
+                        padding: '7px 10px',
+                        fontSize: '12px',
+                        fontWeight: 700,
+                        borderRadius: '8px',
+                        background: 'rgba(14, 165, 233, 0.12)',
+                        color: '#0369a1',
+                        border: '1px solid rgba(14, 165, 233, 0.45)',
+                        whiteSpace: 'nowrap'
+                      }}
+                      onClick={() => handleSaveAndCombine('AND')}
+                      disabled={fileUploading}
+                      title="Save this question and add a compulsory AND question"
+                    >
+                      + AND
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -431,7 +493,9 @@ export default function WrittenEditorPage({
                   inputMode="decimal"
                   placeholder="e.g. 1"
                   value={marks}
+                  disabled={hasLockedMarks}
                   onChange={(e) => {
+                    if (hasLockedMarks) return;
                     setError('');
                     const val = e.target.value;
                     if (val === '' || /^\d*\.?\d*$/.test(val)) {
@@ -439,6 +503,11 @@ export default function WrittenEditorPage({
                     }
                   }}
                 />
+                {hasLockedMarks && (
+                  <span className="text-xs text-primary block mt-1">
+                    OR alternative marks locked to {combinationContext.lockedMarks} to match the existing branch.
+                  </span>
+                )}
               </div>
             </div>
           </div>

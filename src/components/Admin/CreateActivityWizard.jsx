@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
 import Step2BasicInfo from './Step2BasicInfo';
 import Step3QuestionsSetup from './Step3QuestionsSetup';
+import { validatePartCombinations } from '../../utils/questionCombinationUtils';
 import Step4ParticipantForm from './Step4ParticipantForm';
 import Step5FinalizeShare from './Step5FinalizeShare';
 import ActivityAccessDenied from './ActivityAccessDenied';
@@ -31,6 +32,7 @@ export default function CreateActivityWizard({
   initialActivity = null
 }) {
   const isEditMode = Boolean(initialActivity);
+  const wasPublishedInitially = isEditMode && initialActivity?.status !== 'draft';
 
   const [activityId] = useState(() => initialActivity?.activityId || generateActivityId());
   const [liveActivity, setLiveActivity] = useState(initialActivity);
@@ -355,6 +357,39 @@ export default function CreateActivityWizard({
     }
   };
 
+  const validateActivityCombinationsPayload = (payload) => {
+    if (!payload) return null;
+    const isExam = payload.purpose === 'Exam';
+    if (payload.partMode === 'sections' && Array.isArray(payload.sections)) {
+      for (let s = 0; s < payload.sections.length; s += 1) {
+        const sec = payload.sections[s];
+        const secParts = sec.parts || [];
+        for (let i = 0; i < secParts.length; i += 1) {
+          const p = secParts[i];
+          if ((p.questions || []).length === 0) continue;
+          const targetTotal = Number(p.partTotalMarks) || 0;
+          const val = validatePartCombinations(p, targetTotal, { requirePositiveMarks: isExam });
+          if (!val.valid) {
+            return `In section "${sec.name || `Section ${s + 1}`}", Part ${i + 1}: ${val.errors[0]}`;
+          }
+        }
+      }
+    } else if (Array.isArray(payload.parts)) {
+      for (let i = 0; i < payload.parts.length; i += 1) {
+        const p = payload.parts[i];
+        if ((p.questions || []).length === 0) continue;
+        const targetTotal = payload.parts.length === 1
+          ? (Number(payload.totalMarks) || Number(p.partTotalMarks) || 0)
+          : (Number(p.partTotalMarks) || 0);
+        const val = validatePartCombinations(p, targetTotal, { requirePositiveMarks: isExam });
+        if (!val.valid) {
+          return `Part ${i + 1}: ${val.errors[0]}`;
+        }
+      }
+    }
+    return null;
+  };
+
   // Step 2 (Questions) -> Next Authorized Step or Save Questions
   const handleStep2Next = async (customData) => {
     const payload = (customData && typeof customData === 'object' && !customData.nativeEvent) ? customData : formDataRef.current;
@@ -363,6 +398,12 @@ export default function CreateActivityWizard({
 
     if (!isOwner && !permissions.questionGeneration) {
       setPublishingError('Unauthorized: Question Generation permission is required.');
+      return;
+    }
+
+    const combError = validateActivityCombinationsPayload(payload);
+    if (combError) {
+      setPublishingError(combError);
       return;
     }
 
@@ -403,6 +444,12 @@ export default function CreateActivityWizard({
 
     const rawPayload = (customData && typeof customData === 'object' && !customData.nativeEvent) ? customData : formDataRef.current;
 
+    const combError = validateActivityCombinationsPayload(rawPayload);
+    if (combError) {
+      setPublishingError(combError);
+      return;
+    }
+
     const validFields = getValidParticipantFields(rawPayload?.participantForm);
     if (!isParticipantFormValid(validFields)) {
       return;
@@ -431,7 +478,8 @@ export default function CreateActivityWizard({
         }
       } else {
         let finalPermanentUrl = publishedUrl;
-        if (isEditMode) {
+        const currentStatus = String(liveActivity?.status || initialActivity?.status || formData?.status || '').toLowerCase();
+        if (isEditMode && currentStatus !== 'draft') {
           const updatedPayload = await updateExistingActivity(activityId, payloadToPersist, user, profileData);
           setLiveActivity(updatedPayload);
           finalPermanentUrl = updatedPayload.shareUrl || publishedUrl;
@@ -443,7 +491,7 @@ export default function CreateActivityWizard({
           setPublishedUrl(finalPermanentUrl);
         }
 
-        updateFormData({ ...payloadToPersist, shareUrl: finalPermanentUrl });
+        updateFormData({ ...payloadToPersist, shareUrl: finalPermanentUrl, status: 'published' });
         goToStep(4);
       }
     } catch (err) {
@@ -570,7 +618,10 @@ export default function CreateActivityWizard({
             ].map((s, index, arr) => {
               const isActive = currentStep === s.num;
               const isDone = currentStep > s.num && s.allowed;
-              const isClickable = isEditMode && s.allowed;
+              const isActivityPublished =
+                wasPublishedInitially ||
+                String(liveActivity?.status || formData?.status || '').toLowerCase() === 'published';
+              const isClickable = isEditMode && s.allowed && (s.num !== 4 || isActivityPublished);
               return (
                 <div key={s.num} className={`wizard-step-node ${isActive ? 'active' : ''} ${isDone ? 'done' : ''} ${!s.allowed ? 'locked' : ''}`}>
                   <button
@@ -691,7 +742,7 @@ export default function CreateActivityWizard({
                 onResetQuestions={handleResetQuestionsAndGoToStep1}
                 saving={saving}
                 publishingError={publishingError}
-                isEditMode={isEditMode}
+                isEditMode={wasPublishedInitially}
                 isOwner={isOwner}
                 canEditExisting={isOwner || permissions.edit}
                 savedFieldIds={savedFieldIds}
@@ -719,7 +770,7 @@ export default function CreateActivityWizard({
                 user={user}
                 isOwner={isOwner}
                 onClose={onClose}
-                isEditMode={isEditMode}
+                isEditMode={wasPublishedInitially}
               />
             ) : (
               <ActivityAccessDenied

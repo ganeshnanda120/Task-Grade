@@ -4,6 +4,7 @@ import {
   normalizeActivityQuestions,
   isQuestionAnswered
 } from '../utils/questionUtils.js';
+import { getActiveQuestionIdsForAnswers } from '../utils/questionCombinationUtils.js';
 import {
   ACTIVITY_PERMISSIONS,
   hasActivityPermission,
@@ -203,10 +204,21 @@ export const calculateSubmissionEvaluation = (activity, submission, currentGrade
   const normalized = normalizeActivityQuestions(activity);
   const answersMap = submission.answers || {};
 
+  const activeQuestionIds = new Set();
+  const collectPartActiveIds = (part) => {
+    getActiveQuestionIdsForAnswers(part, answersMap).forEach((id) => activeQuestionIds.add(String(id)));
+  };
+  if (normalized.isSectionBased && Array.isArray(normalized.sections)) {
+    normalized.sections.forEach((sec) => (sec.parts || []).forEach(collectPartActiveIds));
+  } else if (Array.isArray(normalized.parts)) {
+    normalized.parts.forEach(collectPartActiveIds);
+  }
+
   const evaluatedQuestionsMap = {};
   let totalMaxMarks = 0;
   let totalObtainedMarks = 0;
   let evaluatedCount = 0;
+  let activeQuestionsCount = 0;
   let correctCount = 0;
   let incorrectCount = 0;
   let partialCount = 0;
@@ -217,6 +229,26 @@ export const calculateSubmissionEvaluation = (activity, submission, currentGrade
 
   normalized.allQuestions.forEach((q) => {
     const maxM = q.marks ? parseFloat(q.marks) : 0;
+    const isExcludedAlternative =
+      activeQuestionIds.size > 0 && !activeQuestionIds.has(String(q.id));
+
+    if (isExcludedAlternative) {
+      evaluatedQuestionsMap[q.id] = {
+        questionId: q.id,
+        marksAwarded: '',
+        numericAwarded: null,
+        maxMarks: maxM,
+        feedback: 'Unselected OR alternative',
+        evalStatus: 'excluded_alternative',
+        isExcludedAlternative: true,
+        isAutoGraded: false,
+        isAnswered: isQuestionAnswered(q, answersMap),
+        evaluatedAt: null
+      };
+      return;
+    }
+
+    activeQuestionsCount += 1;
     totalMaxMarks += maxM;
 
     const answered = isQuestionAnswered(q, answersMap);
@@ -314,7 +346,7 @@ export const calculateSubmissionEvaluation = (activity, submission, currentGrade
 
         (part.questions || []).forEach((q) => {
           const qEval = evaluatedQuestionsMap[q.id];
-          if (qEval) {
+          if (qEval && !qEval.isExcludedAlternative) {
             partMax += qEval.maxMarks;
             if (qEval.numericAwarded !== null) {
               partObtained += qEval.numericAwarded;
@@ -345,7 +377,7 @@ export const calculateSubmissionEvaluation = (activity, submission, currentGrade
 
       (part.questions || []).forEach((q) => {
         const qEval = evaluatedQuestionsMap[q.id];
-        if (qEval) {
+        if (qEval && !qEval.isExcludedAlternative) {
           partMax += qEval.maxMarks;
           if (qEval.numericAwarded !== null) {
             partObtained += qEval.numericAwarded;
@@ -363,7 +395,7 @@ export const calculateSubmissionEvaluation = (activity, submission, currentGrade
 
   let finalTotalMaxMarks = totalMaxMarks;
   let finalTotalObtained = totalObtainedMarks;
-  let finalTotalQuestions = normalized.allQuestions.length;
+  let finalTotalQuestions = activeQuestionsCount || normalized.allQuestions.length;
   let finalEvaluatedCount = evaluatedCount;
   let finalCorrectCount = correctCount;
   let finalIncorrectCount = incorrectCount;

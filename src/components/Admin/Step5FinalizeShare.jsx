@@ -69,11 +69,11 @@ export default function Step5FinalizeShare({
   };
 
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(finalUrl);
+    const ok = await copyTextToClipboard(finalUrl);
+    if (ok) {
       setCopied(true);
       setTimeout(() => setCopied(false), 3000);
-    } catch {
+    } else {
       setShareNotice('Failed to copy. Please copy manually from the link box.');
     }
   };

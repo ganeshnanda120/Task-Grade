@@ -14,6 +14,14 @@ import {
   getQuestionUploadedFiles,
   isQuestionAnswered as checkQuestionAnswered
 } from '../../utils/questionUtils';
+import {
+  COMBINATION_OPERATORS,
+  computeDynamicQuestionNumbering,
+  getCombinationProgressCounts,
+  isCombinationNodeAnswered,
+  normalizeCombinationTree,
+  resolveSelectedOrBranch
+} from '../../utils/questionCombinationUtils';
 import logoImg from '../../assets/logo.png';
 
 export default function StudentAttendancePaper({
@@ -145,14 +153,48 @@ export default function StudentAttendancePaper({
     return [];
   }, [activePart, activePartsList, targetSectionQuestions]);
 
-  const safeQIdx = useMemo(() => {
-    if (!activeQuestions || activeQuestions.length === 0) return 0;
-    return Math.min(Math.max(0, activeQIdx), activeQuestions.length - 1);
-  }, [activeQIdx, activeQuestions]);
+  const activePartTree = useMemo(() => {
+    return normalizeCombinationTree(activePart);
+  }, [activePart]);
 
-  const currentQuestion = (activeQuestions && activeQuestions.length > 0)
-    ? (activeQuestions[safeQIdx] || activeQuestions[0] || null)
-    : null;
+  const activePartNumbering = useMemo(() => {
+    return computeDynamicQuestionNumbering(activePart);
+  }, [activePart]);
+
+  const activePageNodes = useMemo(() => {
+    if (!activePartTree) return [];
+    if (
+      activePartTree.nodeType === 'group' &&
+      activePartTree.operator === COMBINATION_OPERATORS.AND &&
+      !activePartTree.isExplicitGroup
+    ) {
+      return activePartTree.children || [];
+    }
+    return [activePartTree];
+  }, [activePartTree]);
+
+  const pageCount = activePageNodes.length || activeQuestions.length;
+
+  const safeQIdx = useMemo(() => {
+    if (!pageCount) return 0;
+    return Math.min(Math.max(0, activeQIdx), pageCount - 1);
+  }, [activeQIdx, pageCount]);
+
+  const currentPageNode = activePageNodes[safeQIdx] || null;
+
+  const currentQuestion = useMemo(() => {
+    if (currentPageNode?.nodeType === 'question') {
+      return (
+        activeQuestions.find((q) => String(q.id) === String(currentPageNode.questionId)) ||
+        questionsById[String(currentPageNode.questionId)] ||
+        activeQuestions[safeQIdx] ||
+        null
+      );
+    }
+    return (activeQuestions && activeQuestions.length > 0)
+      ? (activeQuestions[safeQIdx] || activeQuestions[0] || null)
+      : null;
+  }, [currentPageNode, activeQuestions, questionsById, safeQIdx]);
 
   // Answers Map: { [questionId]: value }
   const [answers, setAnswers] = useState(
@@ -496,15 +538,51 @@ export default function StudentAttendancePaper({
     return checkQuestionAnswered(q, answers);
   }, [answers, questionsById]);
 
-  // Count answered questions in active part
-  const activePartAnsweredCount = useMemo(() => {
-    return activeQuestions.filter((q) => isQuestionAnswered(q.id)).length;
-  }, [activeQuestions, isQuestionAnswered]);
+  const activePartProgress = useMemo(() => {
+    return getCombinationProgressCounts(activePart, answers);
+  }, [activePart, answers]);
+
+  const activePartRequiredCount = activePartProgress.totalRequired || activeQuestions.length;
+
+  // Count answered questions in active part (respecting OR/AND logical structure)
+  const activePartAnsweredCount = activePartProgress.answeredCount;
+
+  const totalProgress = useMemo(() => {
+    const targetParts = isSectionBased && activeSection?.parts
+      ? activeSection.parts
+      : normalizedParts;
+    return (targetParts || []).reduce(
+      (acc, p) => {
+        const counts = getCombinationProgressCounts(p, answers);
+        return {
+          totalRequired: acc.totalRequired + counts.totalRequired,
+          answeredCount: acc.answeredCount + counts.answeredCount
+        };
+      },
+      { totalRequired: 0, answeredCount: 0 }
+    );
+  }, [isSectionBased, activeSection, normalizedParts, answers]);
+
+  const totalRequiredCount = totalProgress.totalRequired || targetSectionQuestions.length;
 
   // Total answered questions across active target section / questions
-  const totalAnsweredCount = useMemo(() => {
-    return targetSectionQuestions.filter((q) => isQuestionAnswered(q.id)).length;
-  }, [targetSectionQuestions, isQuestionAnswered]);
+  const totalAnsweredCount = totalProgress.answeredCount;
+
+  const handleSelectOrBranch = useCallback((orGroupId, childNodeId, jumpQuestionId = null) => {
+    setAnswers((prev) => ({
+      ...prev,
+      __orSelections: {
+        ...(prev.__orSelections || {}),
+        [orGroupId]: childNodeId
+      }
+    }));
+    if (jumpQuestionId) {
+      const targetIdx = activeQuestions.findIndex((q) => String(q.id) === String(jumpQuestionId));
+      if (targetIdx >= 0) {
+        setActiveQIdx(targetIdx);
+      }
+    }
+  }, [activeQuestions]);
 
   // Check if a Part has started (for individualTime mode)
   const isPartStarted = useCallback((pIdx, sIdx = activeSecIdx) => {
@@ -674,9 +752,9 @@ export default function StudentAttendancePaper({
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  // Advance to Next Question
+  // Advance to Next Question / Page
   const handleNextQuestion = () => {
-    if (safeQIdx < activeQuestions.length - 1) {
+    if (safeQIdx < pageCount - 1) {
       setActiveQIdx((prev) => prev + 1);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } else {
@@ -699,7 +777,7 @@ export default function StudentAttendancePaper({
 
   // Complete Part / Advance to Next Part Action
   const handleCompletePartAction = () => {
-    const unansweredInPart = activeQuestions.length - activePartAnsweredCount;
+    const unansweredInPart = Math.max(0, activePartRequiredCount - activePartAnsweredCount);
 
     if (unansweredInPart > 0) {
       setShowUnansweredWarningModal(true);
@@ -803,8 +881,8 @@ export default function StudentAttendancePaper({
   const isTimerCritical = (globalSecondsRemaining !== null && globalSecondsRemaining <= 300) || (partSecondsRemaining !== null && partSecondsRemaining <= 300);
   const activeTimerDisplay = partSecondsRemaining !== null ? partSecondsRemaining : globalSecondsRemaining;
 
-  // Check if on last question of current part
-  const isLastQuestionOfPart = safeQIdx === activeQuestions.length - 1;
+  // Check if on last page/question of current part
+  const isLastQuestionOfPart = safeQIdx >= Math.max(0, pageCount - 1);
 
   // Check if on final part of the activity / selected section
   const isFinalPart = safePartIdx === activePartsList.length - 1 && (!isSectionBased || !!effectiveSectionId || safeSecIdx === sections.length - 1);
@@ -832,6 +910,558 @@ export default function StudentAttendancePaper({
     }
     return null;
   }, [safePartIdx, activePartsList, isSectionBased, safeSecIdx, sections, activeSection]);
+
+  const renderStudentQuestionCard = (
+    q,
+    qIdx,
+    { customLabel = null, isOptionalExcluded = false, onInteract = null } = {}
+  ) => {
+    if (!q) return null;
+    const notifyInteract = () => {
+      if (onInteract) onInteract();
+    };
+
+    const qLabel = activePartNumbering.labelsByQuestionId?.[String(q.id)] || String(qIdx + 1);
+    return (
+      <div
+        key={q.id}
+        id={`q-card-${q.id}`}
+        className={`student-question-card bg-white rounded-2xl border shadow-sm transition-all ${isQuestionAnswered(q.id) ? 'question-answered' : ''}`}
+        style={isOptionalExcluded ? { opacity: 0.78, borderStyle: 'dashed' } : undefined}
+      >
+        {/* Question Header: Number, Type Badge, Marks */}
+        <div className="student-q-header flex-between align-center mb-5 pb-3.5 border-bottom">
+          <div className="student-q-title-group flex-align-center gap-2.5 flex-wrap">
+            <span className="student-q-num font-extrabold text-dark text-lg sm:text-xl">
+              {customLabel || (
+                <>
+                  {qLabel}.{' '}
+                  {pageCount > 1 && !String(qLabel).includes('.') && (
+                    <span className="text-xs font-normal text-muted">of {pageCount}</span>
+                  )}
+                </>
+              )}
+            </span>
+            <span className={`badge-type-pill text-xs uppercase font-bold ${q.type || 'mcq'}`}>
+              {q.type === 'written' ? 'Written' : (q.type === 'upload' || q.type === 'upload_paper') ? 'Upload File' : 'Multiple Choice'}
+            </span>
+            {isQuestionAnswered(q.id) && (
+              <span className="badge badge-success text-xxs font-bold">✓ Answered</span>
+            )}
+          </div>
+
+          <div className="student-q-marks-group flex-align-center gap-2">
+            {q.marks !== null && q.marks !== undefined && q.marks !== '' && (
+              <span className="student-q-marks-pill font-bold text-xs bg-indigo-50 text-primary border border-indigo-100 px-3 py-1 rounded-md">
+                {q.marks} {Number(q.marks) === 1 ? 'Mark' : 'Marks'}
+              </span>
+            )}
+            {q.type === 'mcq' && enableNegativeMarking && (
+              <span className="student-q-neg-marks-pill font-bold text-xs bg-red-50 text-danger border border-red-100 px-3 py-1 rounded-md">
+                -{q.negativeMark || activity?.negativeMarkValue || '0.25'} Neg
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Question Prompt */}
+        {(q.questionText || q.type === 'upload' || q.type === 'upload_paper') && (
+          <div className="student-q-prompt mb-5">
+            <p className="student-q-text font-medium text-base sm:text-lg text-dark leading-relaxed m-0">
+              {q.questionText || (
+                q.fileName || q.paperFileName
+                  ? `Question Document: ${q.fileName || q.paperFileName}`
+                  : 'Please review the attached question document below and submit your answers.'
+              )}
+            </p>
+          </div>
+        )}
+
+        {/* Attached Media / Question Paper (Images or PDFs) */}
+        {((q.attachedFiles && q.attachedFiles.length > 0) || q.imageUrl || q.paperFileUrl || q.fileUrl) && (
+          <div className="student-q-attachments-grid mb-5">
+            {(q.attachedFiles && q.attachedFiles.length > 0
+              ? q.attachedFiles
+              : [{
+                  id: 'file_0',
+                  url: q.fileUrl || q.imageUrl || q.paperFileUrl,
+                  name: q.fileName || q.paperFileName || 'Question Document',
+                  type: (q.imageUrl || q.fileType === 'image' || q.fileUrl?.match(/\.(jpg|jpeg|png|webp|gif)(\?|$)/i) || q.fileUrl?.startsWith('data:image/')) ? 'image' : 'pdf'
+                }]
+            ).map((fileItem, fIdx) => {
+              const isImg = fileItem.type === 'image' ||
+                fileItem.type?.startsWith('image') ||
+                fileItem.name?.match(/\.(jpg|jpeg|png|webp|gif|svg)$/i) ||
+                fileItem.url?.match(/\.(jpg|jpeg|png|webp|gif|svg)(\?|$)/i) ||
+                fileItem.url?.startsWith('data:image/');
+
+              return (
+                <div key={fileItem.id || fIdx} className="student-attachment-card mb-4">
+                  {isImg ? (
+                    <div className="attachment-image-wrapper p-3 bg-slate-50 border rounded-xl">
+                      <div className="flex-between align-center mb-2">
+                        <span className="text-xs font-bold text-muted uppercase">Image Attachment</span>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-xs text-primary font-bold"
+                          onClick={() => safeOpenUrl(fileItem.url, fileItem.name)}
+                        >
+                          View Full Size ↗
+                        </button>
+                      </div>
+                      <img
+                        src={fileItem.url}
+                        alt={fileItem.name || 'Question attachment'}
+                        className="attachment-img max-h-96 object-contain rounded-lg border cursor-pointer hover:opacity-95"
+                        onClick={() => safeOpenUrl(fileItem.url, fileItem.name)}
+                      />
+                      <span className="click-to-expand-hint text-xxs text-muted block mt-1.5 font-medium text-center">
+                        ↗ Click image to view in new tab
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="attachment-pdf-container bg-slate-50 border rounded-xl overflow-hidden p-3.5">
+                      <div className="attachment-pdf-row flex-between align-center pb-2.5 mb-2.5 border-b">
+                        <div className="flex-align-center gap-2.5">
+                          <span className="pdf-icon-badge text-xs font-bold bg-danger text-white px-2.5 py-1 rounded">PDF</span>
+                          <div>
+                            <span className="text-sm font-bold text-dark block truncate max-w-sm">
+                              {fileItem.name || 'Question Document'}
+                            </span>
+                            {fileItem.sizeFormatted && (
+                              <span className="text-xxs text-muted">{fileItem.sizeFormatted}</span>
+                            )}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm font-semibold"
+                          onClick={() => safeOpenUrl(fileItem.url, fileItem.name)}
+                        >
+                          Open Document ↗
+                        </button>
+                      </div>
+
+                      <div className="embedded-pdf-wrapper rounded-lg overflow-hidden border bg-white" style={{ minHeight: '380px', height: '52vh' }}>
+                        <object
+                          data={fileItem.url}
+                          type="application/pdf"
+                          width="100%"
+                          height="100%"
+                          className="w-full h-full"
+                          style={{ minHeight: '380px', display: 'block' }}
+                        >
+                          <div className="p-6 text-center text-muted">
+                            <p className="text-sm font-semibold mb-2">PDF Document Ready</p>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              onClick={() => safeOpenUrl(fileItem.url, fileItem.name)}
+                            >
+                              Click here to open and view PDF ↗
+                            </button>
+                          </div>
+                        </object>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Instructions / Description / Guidelines Box */}
+        {(q.answerGuidelines || q.description || q.explanation) && (
+          <div className="student-guidelines-box mb-5 p-4 bg-slate-50 border border-slate-200 rounded-xl">
+            <div className="guidelines-header flex-align-center gap-2 mb-1.5 text-slate-600">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <circle cx="12" cy="12" r="10" />
+                <line x1="12" y1="16" x2="12" y2="12" />
+                <line x1="12" y1="8" x2="12.01" y2="8" />
+              </svg>
+              <span className="guidelines-title font-bold text-xs uppercase tracking-wider">
+                Instructions &amp; Description
+              </span>
+            </div>
+            <p className="guidelines-content text-sm text-dark m-0 leading-relaxed">
+              {q.answerGuidelines || q.description || q.explanation}
+            </p>
+          </div>
+        )}
+
+        {/* 1. MCQ OPTIONS RENDERER */}
+        {(q.type === 'mcq' || !q.type) && (
+          <div className="student-mcq-options-container mt-4">
+            {q.allowMultipleChoices && (
+              <div className="multi-choice-hint-badge mb-3 inline-flex items-center gap-1.5 px-3 py-1 bg-amber-50 border border-amber-200 rounded-lg text-xs font-semibold text-amber-800">
+                <span>☑ Multiple answers allowed. Select all that apply.</span>
+              </div>
+            )}
+
+            {(!q.options || q.options.length === 0) ? (
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl text-center text-sm text-muted">
+                No options configured for this question.
+              </div>
+            ) : (
+              <div className="student-mcq-options-grid flex flex-col gap-3">
+                {(q.options || []).map((opt, optIdx) => {
+                  const optLetter = String.fromCharCode(65 + optIdx);
+                  const isMulti = !!q.allowMultipleChoices;
+                  const val = answers[q.id];
+                  const isSelected = isMulti
+                    ? Array.isArray(val) && val.map(Number).includes(optIdx)
+                    : (val !== undefined && val !== null && val !== '' && Number(val) === optIdx);
+                  const optText = (opt && typeof opt === 'object')
+                    ? (opt.text || opt.label || opt.value || opt.option || opt.choice || opt.title || `Option ${optIdx + 1}`)
+                    : String(opt || `Option ${optIdx + 1}`);
+
+                  return (
+                    <div
+                      key={optIdx}
+                      id={`mcq_opt_${q.id}_${optIdx}`}
+                      role={isMulti ? 'checkbox' : 'radio'}
+                      aria-checked={isSelected}
+                      tabIndex={0}
+                      className={`student-mcq-option-btn student-option-card flex-align-center gap-3.5 p-3.5 sm:p-4 rounded-xl border cursor-pointer transition-all ${isSelected ? 'selected option-selected' : 'option-default'}`}
+                      onClick={() => {
+                        notifyInteract();
+                        handleMcqSelect(q.id, optIdx, isMulti);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          notifyInteract();
+                          handleMcqSelect(q.id, optIdx, isMulti);
+                        }
+                      }}
+                    >
+                      <div className={`option-letter-circle option-selector-circle flex-center font-bold text-xs rounded-full border ${isSelected ? 'selected selector-selected' : 'selector-default'}`}>
+                        {optLetter}
+                      </div>
+                      <span className="option-text option-label-text font-semibold text-sm text-dark flex-1">
+                        {optText}
+                      </span>
+                      <div className={`option-selection-indicator flex-center ${isSelected ? 'checked selector-selected' : ''}`}>
+                        {isMulti ? (
+                          <span className="indicator-check">{isSelected ? '✓' : ''}</span>
+                        ) : (
+                          <span className={`indicator-radio-dot ${isSelected ? 'active' : ''}`}></span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {(answers[q.id] !== undefined || Boolean(answers[`${q.id}_description`])) && (
+              <div className="mt-3 flex-end">
+                <button
+                  type="button"
+                  className="btn-clear-selection btn btn-ghost btn-xs text-muted hover:text-danger"
+                  onClick={() => handleClearAnswer(q.id)}
+                >
+                  Clear Selection
+                </button>
+              </div>
+            )}
+
+            {q.enableExplanation && (
+              <div className="mcq-description-box mt-4 pt-4 border-top">
+                <label
+                  htmlFor={`mcq_desc_${q.id}`}
+                  className="form-label font-bold text-sm text-dark mb-2 block"
+                >
+                  Answer Description / Explanation:
+                </label>
+                <textarea
+                  id={`mcq_desc_${q.id}`}
+                  rows="3"
+                  className="form-input written-textarea p-3.5 text-sm leading-relaxed"
+                  placeholder="Write your explanation or description here..."
+                  value={answers[`${q.id}_description`] || ''}
+                  onChange={(e) => {
+                    notifyInteract();
+                    handleWrittenChange(`${q.id}_description`, e.target.value);
+                  }}
+                  onPaste={handleAnswerPasteBlock}
+                  onDrop={handleAnswerPasteBlock}
+                  onKeyDown={handleAnswerPasteKeyDown}
+                ></textarea>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* 2. WRITTEN QUESTION RENDERER */}
+        {q.type === 'written' && (
+          <div className="student-written-answer-container mt-4">
+            <div className="form-group mb-0">
+              <label className="form-label font-bold text-sm text-dark mb-2 block">
+                Type Your Answer:
+              </label>
+              <textarea
+                rows="6"
+                className="form-input written-textarea p-3.5 text-sm leading-relaxed"
+                placeholder="Type your response here clearly..."
+                value={answers[q.id] || ''}
+                onChange={(e) => {
+                  notifyInteract();
+                  handleWrittenChange(q.id, e.target.value);
+                }}
+                onPaste={handleAnswerPasteBlock}
+                onDrop={handleAnswerPasteBlock}
+                onKeyDown={handleAnswerPasteKeyDown}
+              ></textarea>
+            </div>
+          </div>
+        )}
+
+        {/* 3. UPLOAD QUESTION RENDERER */}
+        {(q.type === 'upload' || q.type === 'upload_paper') && (
+          <div className="student-upload-answer-container mt-4">
+            <div className="upload-instructions mb-3 text-xs text-muted">
+              <span>Upload your answer sheet (Photos of written paper or PDF document). Maximum 15MB per file.</span>
+            </div>
+
+            <div className="upload-dropzone border-dashed border-2 p-6 rounded-xl text-center bg-slate-50">
+              <input
+                type="file"
+                id={`file_input_${q.id}`}
+                className="hidden-file-input"
+                accept="image/*,application/pdf"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) {
+                    notifyInteract();
+                    handleFileUpload(q.id, file);
+                  }
+                  e.target.value = '';
+                }}
+                disabled={uploadingQId === q.id}
+              />
+              <label
+                htmlFor={`file_input_${q.id}`}
+                className="btn btn-secondary btn-sm cursor-pointer inline-flex items-center gap-2"
+              >
+                {uploadingQId === q.id ? (
+                  <>
+                    <div className="spinner-xs"></div>
+                    <span>Uploading File...</span>
+                  </>
+                ) : (
+                  <span>📁 Choose File / Photo to Upload</span>
+                )}
+              </label>
+            </div>
+
+            {getUploadedAnswerFiles(q.id).length > 0 && (
+              <div className="uploaded-files-list mt-3 flex flex-col gap-2">
+                {getUploadedAnswerFiles(q.id).map((fileObj, fIdx) => (
+                  <div key={fileObj.id || fIdx} className="uploaded-file-row flex-between align-center p-3 bg-white border rounded-xl shadow-xs">
+                    <div className="flex-align-center gap-2.5">
+                      <span className="file-icon-badge text-xs font-bold bg-primary text-white px-2 py-0.5 rounded">
+                        {fileObj.type === 'image' ? 'IMG' : 'PDF'}
+                      </span>
+                      <span className="text-xs font-semibold text-dark truncate max-w-xs">{fileObj.name || 'Answer File'}</span>
+                    </div>
+                    <div className="flex-align-center gap-2">
+                      <a href={fileObj.url} target="_blank" rel="noopener noreferrer" className="btn btn-ghost btn-xs text-primary font-bold">
+                        Preview ↗
+                      </a>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-xs text-danger"
+                        onClick={() => handleRemoveUploadedFile(q.id, fileObj.id)}
+                      >
+                        ✕ Remove
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="form-group mt-3 mb-0">
+              <label className="form-label text-xs font-semibold text-muted mb-1 block">
+                Optional Notes / Written Explanation:
+              </label>
+              <textarea
+                rows="3"
+                className="form-input text-xs"
+                placeholder="Add any additional notes or details about your uploaded solution..."
+                value={answers[`${q.id}_notes`] ?? answers[`${q.id}_description`] ?? answers[`${q.id}_text`] ?? ''}
+                onChange={(e) => {
+                  notifyInteract();
+                  setAnswers((prev) => ({ ...prev, [`${q.id}_notes`]: e.target.value }));
+                }}
+                onPaste={handleAnswerPasteBlock}
+                onDrop={handleAnswerPasteBlock}
+                onKeyDown={handleAnswerPasteKeyDown}
+              />
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderOperatorSeparator = (operator) => {
+    const isOr = operator === COMBINATION_OPERATORS.OR;
+    return (
+      <div className="flex-align-center gap-3 my-4" style={{ width: '100%' }}>
+        <div
+          style={{
+            flex: 1,
+            height: '2px',
+            background: isOr ? 'rgba(245, 158, 11, 0.45)' : 'rgba(14, 165, 233, 0.4)'
+          }}
+        />
+        <span
+          className="badge text-xs font-extrabold px-4 py-1"
+          style={{
+            background: isOr ? '#fef3c7' : '#e0f2fe',
+            color: isOr ? '#b45309' : '#0369a1',
+            border: `1.5px solid ${isOr ? '#f59e0b' : '#38bdf8'}`,
+            letterSpacing: '0.06em'
+          }}
+        >
+          {operator}
+        </span>
+        <div
+          style={{
+            flex: 1,
+            height: '2px',
+            background: isOr ? 'rgba(245, 158, 11, 0.45)' : 'rgba(14, 165, 233, 0.4)'
+          }}
+        />
+      </div>
+    );
+  };
+
+  const renderCombinationTreeVertical = (
+    node,
+    depth = 0,
+    orContext = null,
+    isOptionalBranch = false
+  ) => {
+    if (!node) return null;
+
+    if (node.nodeType === 'question') {
+      const qIdx = activeQuestions.findIndex((item) => String(item.id) === String(node.questionId));
+      const q = qIdx >= 0 ? activeQuestions[qIdx] : questionsById[String(node.questionId)];
+      if (!q) return null;
+      return renderStudentQuestionCard(q, qIdx >= 0 ? qIdx : 0, {
+        customLabel: orContext?.branchLabel || null,
+        isOptionalExcluded: isOptionalBranch,
+        onInteract: orContext ? () => handleSelectOrBranch(orContext.orGroupId, orContext.branchId) : null
+      });
+    }
+
+    const children = node.children || [];
+    if (children.length === 0) return null;
+    const isOr = node.operator === COMBINATION_OPERATORS.OR;
+    const showExplicit = Boolean(node.isExplicitGroup || isOr);
+
+    if (isOr) {
+      const selectedBranch = resolveSelectedOrBranch(node, answers, questionsById, { allowDefaultFirst: false });
+      return (
+        <div
+          key={node.id}
+          className="p-4 rounded-2xl border"
+          style={{
+            borderColor: 'rgba(245, 158, 11, 0.45)',
+            background: 'rgba(245, 158, 11, 0.03)',
+            display: 'flex',
+            flexDirection: 'column'
+          }}
+        >
+          <div className="flex-between align-center flex-wrap gap-2 mb-3 pb-2 border-bottom">
+            <span className="text-xs font-extrabold uppercase tracking-wider" style={{ color: '#b45309' }}>
+              OR Group — Choose &amp; solve any ONE alternative below
+            </span>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column' }}>
+            {children.map((branch, bIdx) => {
+              const isSelected = selectedBranch?.id === branch.id;
+              const isOtherSelected = Boolean(selectedBranch) && !isSelected;
+              const isCompound = branch.nodeType === 'group';
+              const hasAndSibling = children.some(
+                (c) => c.nodeType === 'group' && c.operator === COMBINATION_OPERATORS.AND
+              );
+              const branchTitle = (isCompound || hasAndSibling)
+                ? `Alternative Group ${bIdx + 1}`
+                : `Option ${String.fromCharCode(65 + bIdx)}`;
+
+              return (
+                <div key={branch.id || bIdx} style={{ display: 'flex', flexDirection: 'column' }}>
+                  {bIdx > 0 && renderOperatorSeparator(COMBINATION_OPERATORS.OR)}
+
+                  <div className="flex-between align-center mb-2 flex-wrap gap-2">
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${isSelected ? 'btn-primary' : 'btn-secondary'}`}
+                      onClick={() => handleSelectOrBranch(node.id, branch.id)}
+                    >
+                      {isSelected
+                        ? `✓ Selected (${branchTitle})`
+                        : isOtherSelected
+                        ? `Switch to ${branchTitle}`
+                        : `Choose ${branchTitle}`}
+                    </button>
+                    <span className="text-xs text-muted font-medium">
+                      {isSelected
+                        ? 'This alternative will be evaluated'
+                        : 'You can answer directly below to choose this option'}
+                    </span>
+                  </div>
+
+                  {isCompound ? (
+                    <div
+                      className="p-3 rounded-xl border"
+                      style={{
+                        borderColor: isSelected ? 'rgba(59, 130, 246, 0.45)' : 'rgba(148, 163, 184, 0.35)',
+                        opacity: isOtherSelected ? 0.85 : 1
+                      }}
+                    >
+                      {renderCombinationTreeVertical(
+                        branch,
+                        depth + 1,
+                        { orGroupId: node.id, branchId: branch.id, branchLabel: null },
+                        isOtherSelected
+                      )}
+                    </div>
+                  ) : (
+                    renderCombinationTreeVertical(
+                      branch,
+                      depth + 1,
+                      { orGroupId: node.id, branchId: branch.id, branchLabel: null },
+                      isOtherSelected
+                    )
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div key={node.id} style={{ display: 'flex', flexDirection: 'column' }}>
+        {children.map((child, idx) => (
+          <div key={child.id || idx} style={{ display: 'flex', flexDirection: 'column' }}>
+            {idx > 0 && (showExplicit
+              ? renderOperatorSeparator(COMBINATION_OPERATORS.AND)
+              : <div style={{ height: '18px' }} />)}
+            {renderCombinationTreeVertical(child, depth + 1, orContext, isOptionalBranch)}
+          </div>
+        ))}
+      </div>
+    );
+  };
 
   return (
     <div className="student-attendance-viewport fade-in">
@@ -1086,10 +1716,15 @@ export default function StudentAttendancePaper({
               </div>
 
               <div className="student-q-palette-grid">
-                {activeQuestions.map((q, idx) => {
+                {(activePageNodes.length > 0 ? activePageNodes : activeQuestions).map((item, idx) => {
+                  const isNode = item && typeof item === 'object' && 'nodeType' in item;
                   const isCurrent = safeQIdx === idx;
-                  const isAns = isQuestionAnswered(q.id);
-                  const isVis = !!visitedQuestions[q.id];
+                  const isAns = isNode
+                    ? isCombinationNodeAnswered(item, answers, questionsById)
+                    : isQuestionAnswered(item.id);
+                  const isVis = isNode
+                    ? (item.nodeType === 'question' ? !!visitedQuestions[item.questionId] : false)
+                    : !!visitedQuestions[item.id];
 
                   let stateClass = 'unvisited';
                   if (isCurrent) stateClass = 'current';
@@ -1098,14 +1733,14 @@ export default function StudentAttendancePaper({
 
                   return (
                     <button
-                      key={q.id || idx}
+                      key={(isNode ? item.id : item.id) || idx}
                       type="button"
                       className={`palette-btn ${stateClass}`}
                       onClick={() => {
                         setActiveQIdx(idx);
                         window.scrollTo({ top: 0, behavior: 'smooth' });
                       }}
-                      title={`Question ${idx + 1}${isAns ? ' (Answered)' : isVis ? ' (Visited)' : ''}`}
+                      title={`${isNode && item.nodeType === 'group' ? `${item.operator} Combination` : `Question ${idx + 1}`}${isAns ? ' (Answered)' : isVis ? ' (Visited)' : ''}`}
                     >
                       {idx + 1}
                     </button>
@@ -1132,17 +1767,22 @@ export default function StudentAttendancePaper({
                 <span className="text-xxs text-muted">{activeQuestions.length} Questions • {activePart?.partTotalMarks || 0} Marks</span>
               </div>
               <span className="text-xs font-bold text-primary bg-indigo-50 px-2.5 py-1 rounded-md">
-                {activePartAnsweredCount}/{activeQuestions.length} Answered
+                {activePartAnsweredCount}/{activePartRequiredCount} Answered
               </span>
             </div>
 
-            {activeQuestions.length > 1 && (
+            {pageCount > 1 && (
               <div className="p-4 bg-white border rounded-xl shadow-sm">
                 <div className="student-q-palette-grid">
-                  {activeQuestions.map((q, idx) => {
+                  {(activePageNodes.length > 0 ? activePageNodes : activeQuestions).map((item, idx) => {
+                    const isNode = item && typeof item === 'object' && 'nodeType' in item;
                     const isCurrent = safeQIdx === idx;
-                    const isAns = isQuestionAnswered(q.id);
-                    const isVis = !!visitedQuestions[q.id];
+                    const isAns = isNode
+                      ? isCombinationNodeAnswered(item, answers, questionsById)
+                      : isQuestionAnswered(item.id);
+                    const isVis = isNode
+                      ? (item.nodeType === 'question' ? !!visitedQuestions[item.questionId] : false)
+                      : !!visitedQuestions[item.id];
 
                     let stateClass = 'unvisited';
                     if (isCurrent) stateClass = 'current';
@@ -1151,9 +1791,10 @@ export default function StudentAttendancePaper({
 
                     return (
                       <button
-                        key={q.id || idx}
+                        key={item.id || idx}
                         type="button"
                         className={`palette-btn ${stateClass}`}
+                        title={`${isNode && item.nodeType === 'group' ? `${item.operator} Combination` : `Question ${idx + 1}`}`}
                         onClick={() => {
                           setActiveQIdx(idx);
                           window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1221,378 +1862,12 @@ export default function StudentAttendancePaper({
                 </div>
               )}
             </div>
-          ) : (
-            <div
-              id={`q-card-${currentQuestion.id}`}
-              className={`student-question-card bg-white rounded-2xl border shadow-sm transition-all ${isQuestionAnswered(currentQuestion.id) ? 'question-answered' : ''}`}
-            >
-              {/* Question Header: Number, Type Badge, Marks */}
-              <div className="student-q-header flex-between align-center mb-5 pb-3.5 border-bottom">
-                <div className="student-q-title-group flex-align-center gap-2.5">
-                  <span className="student-q-num font-extrabold text-dark text-lg sm:text-xl">
-                    Question {safeQIdx + 1} <span className="text-xs font-normal text-muted">of {activeQuestions.length}</span>
-                  </span>
-                  <span className={`badge-type-pill text-xs uppercase font-bold ${currentQuestion.type || 'mcq'}`}>
-                    {currentQuestion.type === 'written' ? 'Written' : (currentQuestion.type === 'upload' || currentQuestion.type === 'upload_paper') ? 'Upload File' : 'Multiple Choice'}
-                  </span>
-                  {isQuestionAnswered(currentQuestion.id) && (
-                    <span className="badge badge-success text-xxs font-bold">✓ Answered</span>
-                  )}
-                </div>
-
-                <div className="student-q-marks-group flex-align-center gap-2">
-                  {currentQuestion.marks !== null && currentQuestion.marks !== undefined && currentQuestion.marks !== '' && (
-                    <span className="student-q-marks-pill font-bold text-xs bg-indigo-50 text-primary border border-indigo-100 px-3 py-1 rounded-md">
-                      {currentQuestion.marks} {Number(currentQuestion.marks) === 1 ? 'Mark' : 'Marks'}
-                    </span>
-                  )}
-                  {currentQuestion.type === 'mcq' && enableNegativeMarking && (
-                    <span className="student-q-neg-marks-pill font-bold text-xs bg-red-50 text-danger border border-red-100 px-3 py-1 rounded-md">
-                      -{currentQuestion.negativeMark || activity?.negativeMarkValue || '0.25'} Neg
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              {/* Question Prompt */}
-              {(currentQuestion.questionText || currentQuestion.type === 'upload' || currentQuestion.type === 'upload_paper') && (
-                <div className="student-q-prompt mb-5">
-                  <p className="student-q-text font-medium text-base sm:text-lg text-dark leading-relaxed m-0">
-                    {currentQuestion.questionText || (
-                      currentQuestion.fileName || currentQuestion.paperFileName
-                        ? `Question Document: ${currentQuestion.fileName || currentQuestion.paperFileName}`
-                        : 'Please review the attached question document below and submit your answers.'
-                    )}
-                  </p>
-                </div>
-              )}
-
-              {/* Attached Media / Question Paper (Images or PDFs) */}
-              {((currentQuestion.attachedFiles && currentQuestion.attachedFiles.length > 0) || currentQuestion.imageUrl || currentQuestion.paperFileUrl || currentQuestion.fileUrl) && (
-                <div className="student-q-attachments-grid mb-5">
-                  {(currentQuestion.attachedFiles && currentQuestion.attachedFiles.length > 0
-                    ? currentQuestion.attachedFiles
-                    : [{
-                        id: 'file_0',
-                        url: currentQuestion.fileUrl || currentQuestion.imageUrl || currentQuestion.paperFileUrl,
-                        name: currentQuestion.fileName || currentQuestion.paperFileName || 'Question Document',
-                        type: (currentQuestion.imageUrl || currentQuestion.fileType === 'image' || currentQuestion.fileUrl?.match(/\.(jpg|jpeg|png|webp|gif)(\?|$)/i) || currentQuestion.fileUrl?.startsWith('data:image/')) ? 'image' : 'pdf'
-                      }]
-                  ).map((fileItem, fIdx) => {
-                    const isImg = fileItem.type === 'image' ||
-                      fileItem.type?.startsWith('image') ||
-                      fileItem.name?.match(/\.(jpg|jpeg|png|webp|gif|svg)$/i) ||
-                      fileItem.url?.match(/\.(jpg|jpeg|png|webp|gif|svg)(\?|$)/i) ||
-                      fileItem.url?.startsWith('data:image/');
-
-                    return (
-                      <div key={fileItem.id || fIdx} className="student-attachment-card mb-4">
-                        {isImg ? (
-                          <div className="attachment-image-wrapper p-3 bg-slate-50 border rounded-xl">
-                            <div className="flex-between align-center mb-2">
-                              <span className="text-xs font-bold text-muted uppercase">Image Attachment</span>
-                              <button
-                                type="button"
-                                className="btn btn-ghost btn-xs text-primary font-bold"
-                                onClick={() => safeOpenUrl(fileItem.url, fileItem.name)}
-                              >
-                                View Full Size ↗
-                              </button>
-                            </div>
-                            <img
-                              src={fileItem.url}
-                              alt={fileItem.name || 'Question attachment'}
-                              className="attachment-img max-h-96 object-contain rounded-lg border cursor-pointer hover:opacity-95"
-                              onClick={() => safeOpenUrl(fileItem.url, fileItem.name)}
-                            />
-                            <span className="click-to-expand-hint text-xxs text-muted block mt-1.5 font-medium text-center">
-                              ↗ Click image to view in new tab
-                            </span>
-                          </div>
-                        ) : (
-                          <div className="attachment-pdf-container bg-slate-50 border rounded-xl overflow-hidden p-3.5">
-                            <div className="attachment-pdf-row flex-between align-center pb-2.5 mb-2.5 border-b">
-                              <div className="flex-align-center gap-2.5">
-                                <span className="pdf-icon-badge text-xs font-bold bg-danger text-white px-2.5 py-1 rounded">PDF</span>
-                                <div>
-                                  <span className="text-sm font-bold text-dark block truncate max-w-sm">
-                                    {fileItem.name || 'Question Document'}
-                                  </span>
-                                  {fileItem.sizeFormatted && (
-                                    <span className="text-xxs text-muted">{fileItem.sizeFormatted}</span>
-                                  )}
-                                </div>
-                              </div>
-                              <button
-                                type="button"
-                                className="btn btn-primary btn-sm font-semibold"
-                                onClick={() => safeOpenUrl(fileItem.url, fileItem.name)}
-                              >
-                                Open Document ↗
-                              </button>
-                            </div>
-
-                            {/* Embedded PDF Frame directly on student screen */}
-                            <div className="embedded-pdf-wrapper rounded-lg overflow-hidden border bg-white" style={{ minHeight: '380px', height: '52vh' }}>
-                              <object
-                                data={fileItem.url}
-                                type="application/pdf"
-                                width="100%"
-                                height="100%"
-                                className="w-full h-full"
-                                style={{ minHeight: '380px', display: 'block' }}
-                              >
-                                <div className="p-6 text-center text-muted">
-                                  <p className="text-sm font-semibold mb-2">PDF Document Ready</p>
-                                  <button
-                                    type="button"
-                                    className="btn btn-primary btn-sm"
-                                    onClick={() => safeOpenUrl(fileItem.url, fileItem.name)}
-                                  >
-                                    Click here to open and view PDF ↗
-                                  </button>
-                                </div>
-                              </object>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* Instructions / Description / Guidelines Box */}
-              {(currentQuestion.answerGuidelines || currentQuestion.description || currentQuestion.explanation) && (
-                <div className="student-guidelines-box mb-5 p-4 bg-slate-50 border border-slate-200 rounded-xl">
-                  <div className="guidelines-header flex-align-center gap-2 mb-1.5 text-slate-600">
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <circle cx="12" cy="12" r="10" />
-                      <line x1="12" y1="16" x2="12" y2="12" />
-                      <line x1="12" y1="8" x2="12.01" y2="8" />
-                    </svg>
-                    <span className="guidelines-title font-bold text-xs uppercase tracking-wider">
-                      Instructions &amp; Description
-                    </span>
-                  </div>
-                  <p className="guidelines-content text-sm text-dark m-0 leading-relaxed">
-                    {currentQuestion.answerGuidelines || currentQuestion.description || currentQuestion.explanation}
-                  </p>
-                </div>
-              )}
-
-              {/* 1. MCQ OPTIONS RENDERER */}
-              {(currentQuestion.type === 'mcq' || !currentQuestion.type) && (
-                <div className="student-mcq-options-container mt-4">
-                  {/* Multiple answers notice */}
-                  {currentQuestion.allowMultipleChoices && (
-                    <div className="multi-choice-hint-badge mb-3 inline-flex items-center gap-1.5 px-3 py-1 bg-amber-50 border border-amber-200 rounded-lg text-xs font-semibold text-amber-800">
-                      <span>☑ Multiple answers allowed. Select all that apply.</span>
-                    </div>
-                  )}
-
-                  {(!currentQuestion.options || currentQuestion.options.length === 0) ? (
-                    <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl text-center text-sm text-muted">
-                      No options configured for this question.
-                    </div>
-                  ) : (
-                    <div className="student-mcq-options-grid flex flex-col gap-3">
-                      {(currentQuestion.options || []).map((opt, optIdx) => {
-                        const optLetter = String.fromCharCode(65 + optIdx);
-                        const isMulti = !!currentQuestion.allowMultipleChoices;
-                        const val = answers[currentQuestion.id];
-                        const isSelected = isMulti
-                          ? Array.isArray(val) && val.map(Number).includes(optIdx)
-                          : (val !== undefined && val !== null && val !== '' && Number(val) === optIdx);
-                        const optText = (opt && typeof opt === 'object')
-                          ? (opt.text || opt.label || opt.value || opt.option || opt.choice || opt.title || `Option ${optIdx + 1}`)
-                          : String(opt || `Option ${optIdx + 1}`);
-
-                        return (
-                          <div
-                            key={optIdx}
-                            id={`mcq_opt_${currentQuestion.id}_${optIdx}`}
-                            role={isMulti ? 'checkbox' : 'radio'}
-                            aria-checked={isSelected}
-                            tabIndex={0}
-                            className={`student-mcq-option-btn student-option-card flex-align-center gap-3.5 p-3.5 sm:p-4 rounded-xl border cursor-pointer transition-all ${isSelected ? 'selected option-selected' : 'option-default'}`}
-                            onClick={() => handleMcqSelect(currentQuestion.id, optIdx, isMulti)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
-                                e.preventDefault();
-                                handleMcqSelect(currentQuestion.id, optIdx, isMulti);
-                              }
-                            }}
-                          >
-                            {/* Option Letter Circle Badge: A, B, C... */}
-                            <div className={`option-letter-circle option-selector-circle flex-center font-bold text-xs rounded-full border ${isSelected ? 'selected selector-selected' : 'selector-default'}`}>
-                              {optLetter}
-                            </div>
-
-                            {/* Option Text */}
-                            <span className="option-text option-label-text font-semibold text-sm text-dark flex-1">
-                              {optText}
-                            </span>
-
-                            {/* Radio / Checkbox Selection Indicator */}
-                            <div className={`option-selection-indicator flex-center ${isSelected ? 'checked selector-selected' : ''}`}>
-                              {isMulti ? (
-                                <span className="indicator-check">{isSelected ? '✓' : ''}</span>
-                              ) : (
-                                <span className={`indicator-radio-dot ${isSelected ? 'active' : ''}`}></span>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {(answers[currentQuestion.id] !== undefined ||
-                    Boolean(answers[`${currentQuestion.id}_description`])) && (
-                    <div className="mt-3 flex-end">
-                      <button
-                        type="button"
-                        className="btn-clear-selection btn btn-ghost btn-xs text-muted hover:text-danger"
-                        onClick={() => handleClearAnswer(currentQuestion.id)}
-                      >
-                        Clear Selection
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Participant Answer Description / Explanation Box (when enabled by admin) */}
-                  {currentQuestion.enableExplanation && (
-                    <div className="mcq-description-box mt-4 pt-4 border-top">
-                      <label
-                        htmlFor={`mcq_desc_${currentQuestion.id}`}
-                        className="form-label font-bold text-sm text-dark mb-2 block"
-                      >
-                        Answer Description / Explanation:
-                      </label>
-                      <textarea
-                        id={`mcq_desc_${currentQuestion.id}`}
-                        rows="3"
-                        className="form-input written-textarea p-3.5 text-sm leading-relaxed"
-                        placeholder="Write your explanation or description here..."
-                        value={answers[`${currentQuestion.id}_description`] || ''}
-                        onChange={(e) =>
-                          handleWrittenChange(`${currentQuestion.id}_description`, e.target.value)
-                        }
-                        onPaste={handleAnswerPasteBlock}
-                        onDrop={handleAnswerPasteBlock}
-                        onKeyDown={handleAnswerPasteKeyDown}
-                      ></textarea>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* 2. WRITTEN QUESTION RENDERER */}
-              {currentQuestion.type === 'written' && (
-                <div className="student-written-answer-container mt-4">
-                  <div className="form-group mb-0">
-                    <label className="form-label font-bold text-sm text-dark mb-2 block">
-                      Type Your Answer:
-                    </label>
-                    <textarea
-                      rows="6"
-                      className="form-input written-textarea p-3.5 text-sm leading-relaxed"
-                      placeholder="Type your response here clearly..."
-                      value={answers[currentQuestion.id] || ''}
-                      onChange={(e) => handleWrittenChange(currentQuestion.id, e.target.value)}
-                      onPaste={handleAnswerPasteBlock}
-                      onDrop={handleAnswerPasteBlock}
-                      onKeyDown={handleAnswerPasteKeyDown}
-                    ></textarea>
-                  </div>
-                </div>
-              )}
-
-              {/* 3. UPLOAD QUESTION RENDERER */}
-              {(currentQuestion.type === 'upload' || currentQuestion.type === 'upload_paper') && (
-                <div className="student-upload-answer-container mt-4">
-                  <div className="upload-instructions mb-3 text-xs text-muted">
-                    <span>Upload your answer sheet (Photos of written paper or PDF document). Maximum 15MB per file.</span>
-                  </div>
-
-                  <div className="upload-dropzone border-dashed border-2 p-6 rounded-xl text-center bg-slate-50">
-                    <input
-                      type="file"
-                      id={`file_input_${currentQuestion.id}`}
-                      className="hidden-file-input"
-                      accept="image/*,application/pdf"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        if (file) handleFileUpload(currentQuestion.id, file);
-                        e.target.value = '';
-                      }}
-                      disabled={uploadingQId === currentQuestion.id}
-                    />
-                    <label
-                      htmlFor={`file_input_${currentQuestion.id}`}
-                      className="btn btn-secondary btn-sm cursor-pointer inline-flex items-center gap-2"
-                    >
-                      {uploadingQId === currentQuestion.id ? (
-                        <>
-                          <div className="spinner-xs"></div>
-                          <span>Uploading File...</span>
-                        </>
-                      ) : (
-                        <>
-                          <span>📁 Choose File / Photo to Upload</span>
-                        </>
-                      )}
-                    </label>
-                  </div>
-
-                  {/* Uploaded Files List */}
-                  {getUploadedAnswerFiles(currentQuestion.id).length > 0 && (
-                    <div className="uploaded-files-list mt-3 flex flex-col gap-2">
-                      {getUploadedAnswerFiles(currentQuestion.id).map((fileObj, fIdx) => (
-                        <div key={fileObj.id || fIdx} className="uploaded-file-row flex-between align-center p-3 bg-white border rounded-xl shadow-xs">
-                          <div className="flex-align-center gap-2.5">
-                            <span className="file-icon-badge text-xs font-bold bg-primary text-white px-2 py-0.5 rounded">
-                              {fileObj.type === 'image' ? 'IMG' : 'PDF'}
-                            </span>
-                            <span className="text-xs font-semibold text-dark truncate max-w-xs">{fileObj.name || 'Answer File'}</span>
-                          </div>
-                          <div className="flex-align-center gap-2">
-                            <a href={fileObj.url} target="_blank" rel="noopener noreferrer" className="btn btn-ghost btn-xs text-primary font-bold">
-                              Preview ↗
-                            </a>
-                            <button
-                              type="button"
-                              className="btn btn-ghost btn-xs text-danger"
-                              onClick={() => handleRemoveUploadedFile(currentQuestion.id, fileObj.id)}
-                            >
-                              ✕ Remove
-                            </button>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Optional Notes for Upload Question */}
-                  <div className="form-group mt-3 mb-0">
-                    <label className="form-label text-xs font-semibold text-muted mb-1 block">
-                      Optional Notes / Written Explanation:
-                    </label>
-                    <textarea
-                      rows="3"
-                      className="form-input text-xs"
-                      placeholder="Add any additional notes or details about your uploaded solution..."
-                      value={answers[`${currentQuestion.id}_notes`] ?? answers[`${currentQuestion.id}_description`] ?? answers[`${currentQuestion.id}_text`] ?? ''}
-                      onChange={(e) => setAnswers((prev) => ({ ...prev, [`${currentQuestion.id}_notes`]: e.target.value }))}
-                      onPaste={handleAnswerPasteBlock}
-                      onDrop={handleAnswerPasteBlock}
-                      onKeyDown={handleAnswerPasteKeyDown}
-                    />
-                  </div>
-                </div>
-              )}
+          ) : currentPageNode?.nodeType === 'group' ? (
+            <div className="vertical-combination-questions-list" style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+              {renderCombinationTreeVertical(currentPageNode, 0)}
             </div>
+          ) : (
+            renderStudentQuestionCard(currentQuestion, safeQIdx)
           )}
 
           {/* 3. BOTTOM NAVIGATION ACTIONS (Only rendered when part has questions) */}
@@ -1601,13 +1876,15 @@ export default function StudentAttendancePaper({
               {/* Top Row: Question progress in this Part */}
               <div className="student-bottom-counter-row text-center mb-3 pb-3 border-bottom">
                 <span className="font-bold text-xs sm:text-sm text-slate-700">
-                  Question {safeQIdx + 1} of {activeQuestions.length} in this Part
+                  {currentPageNode?.nodeType === 'group'
+                    ? `${currentPageNode.operator} Combination (${safeQIdx + 1} of ${pageCount} in this Part)`
+                    : `Question ${safeQIdx + 1} of ${pageCount} in this Part`}
                 </span>
               </div>
 
               {/* Bottom Row: Previous and Next / Save & Move buttons */}
               <div className="student-bottom-btns-row flex-between align-center flex-wrap gap-3">
-                {/* Left: Previous Button (HIDDEN on Question 1) */}
+                {/* Left: Previous Button (HIDDEN on Page 1) */}
                 <div className="student-bottom-btn-left">
                   {safeQIdx > 0 && (
                     <button
@@ -1669,7 +1946,7 @@ export default function StudentAttendancePaper({
 
             <div className="modal-body-content py-4">
               <div className="alert alert-warning mb-3">
-                <span>⚠️ You have <strong>{activeQuestions.length - activePartAnsweredCount} unanswered question(s)</strong> in {activePart?.title || `Part ${safePartIdx + 1}`}.</span>
+                <span>⚠️ You have <strong>{Math.max(0, activePartRequiredCount - activePartAnsweredCount)} unanswered question(s)</strong> in {activePart?.title || `Part ${safePartIdx + 1}`}.</span>
               </div>
               <p className="text-sm text-dark mb-0 leading-normal">
                 Would you like to stay and review your unanswered questions, or save this Part and proceed?
@@ -1763,11 +2040,11 @@ export default function StudentAttendancePaper({
                 <div>
                   <span className="text-xs font-bold uppercase tracking-wider text-primary block">Overall Completion</span>
                   <div className="text-xl font-extrabold text-dark">
-                    {totalAnsweredCount} <span className="text-sm font-semibold text-muted">/ {allQuestionsList.length} Questions Answered</span>
+                    {totalAnsweredCount} <span className="text-sm font-semibold text-muted">/ {totalRequiredCount} Questions Answered</span>
                   </div>
                 </div>
                 <div className="overall-percent-badge text-base font-black text-primary px-3 py-1.5 bg-white rounded-lg border shadow-sm">
-                  {allQuestionsList.length > 0 ? Math.round((totalAnsweredCount / allQuestionsList.length) * 100) : 0}%
+                  {totalRequiredCount > 0 ? Math.round((totalAnsweredCount / totalRequiredCount) * 100) : 0}%
                 </div>
               </div>
 
@@ -1853,9 +2130,9 @@ export default function StudentAttendancePaper({
                 </div>
               )}
 
-              {allQuestionsList.length - totalAnsweredCount > 0 && (
+              {totalRequiredCount - totalAnsweredCount > 0 && (
                 <div className="alert alert-warning py-2.5 text-xs mb-0">
-                  <span>⚠️ You have {allQuestionsList.length - totalAnsweredCount} unanswered question(s) remaining. You can still submit or go back to complete them.</span>
+                  <span>⚠️ You have {totalRequiredCount - totalAnsweredCount} required question(s) remaining. You can still submit or go back to complete them.</span>
                 </div>
               )}
             </div>

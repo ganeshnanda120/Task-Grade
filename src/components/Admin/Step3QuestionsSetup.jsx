@@ -3,6 +3,20 @@ import MCQEditorPage from './MCQEditorPage';
 import WrittenEditorPage from './WrittenEditorPage';
 import UploadEditorPage from './UploadEditorPage';
 import { saveActivityDraft, saveQuestionsForActivity } from '../../services/activityService';
+import {
+  COMBINATION_OPERATORS,
+  OR_SCOPES,
+  annotateQuestionsWithCombinationMetadata,
+  applyCombinationOperator,
+  buildQuestionsByIdMap,
+  calculateCombinationMarks,
+  computeDynamicQuestionNumbering,
+  getAndThenOrScopeContext,
+  normalizeCombinationTree,
+  removeQuestionFromPart,
+  syncOrGroupMarksForQuestion,
+  validatePartCombinations
+} from '../../utils/questionCombinationUtils';
 
 export default function Step3QuestionsSetup({
   activityId,
@@ -32,6 +46,8 @@ export default function Step3QuestionsSetup({
 
   // Modal & Selection States
   const [typeSelectorTarget, setTypeSelectorTarget] = useState(null); // { secIdx, partIndex }
+  const [combinationDraft, setCombinationDraft] = useState(null); // { secIdx, partIndex, targetQuestionId, operator, orScope, lockedMarks }
+  const [andThenOrScopePrompt, setAndThenOrScopePrompt] = useState(null); // { secIdx, partIndex, targetQuestion, scopeContext, qNum }
   const [editorMode, setEditorMode] = useState(null); // null, 'mcq', 'written', 'upload_paper'
   const [editingSecIdx, setEditingSecIdx] = useState(null);
   const [editingPartIndex, setEditingPartIndex] = useState(0);
@@ -46,10 +62,11 @@ export default function Step3QuestionsSetup({
 
   const isExam = formData.purpose === 'Exam';
 
-  const resetQuestionForm = () => {
+  const resetQuestionForm = (clearErr = true) => {
     setEditingQuestionIndex(null);
+    setCombinationDraft(null);
     setEditorMode(null);
-    setError('');
+    if (clearErr) setError('');
   };
 
   // Sync sub-editor mode with browser history (Android Back inside editor returns to questions list)
@@ -57,7 +74,7 @@ export default function Step3QuestionsSetup({
     const handlePopState = (event) => {
       const state = event.state;
       if (editorMode && (!state || !state.subEditor)) {
-        resetQuestionForm();
+        resetQuestionForm(false);
       }
     };
 
@@ -75,16 +92,97 @@ export default function Step3QuestionsSetup({
 
   const openTypeSelector = (pIdx, sIdx = null) => {
     setError('');
+    setCombinationDraft(null);
     setTypeSelectorTarget({ secIdx: sIdx, partIndex: pIdx });
   };
 
-  const openEditor = (pIdx, type, questionToEdit = null, qIdx = null, sIdx = null) => {
+  const getTargetPartObj = (pIdx, sIdx = null) => {
+    if (partMode === 'sections' && sIdx !== null && sIdx !== undefined) {
+      return sections[sIdx]?.parts?.[pIdx] || { id: `sec_${sIdx}_p_${pIdx}`, title: `Part ${pIdx + 1}`, questions: [] };
+    }
+    return parts[pIdx] || { id: `part_${pIdx + 1}`, title: `Part ${pIdx + 1}`, questions: [] };
+  };
+
+  const getConfiguredPartTargetMarks = (pIdx, sIdx = null) => {
+    if (partMode === 'sections' && sIdx !== null && sIdx !== undefined) {
+      return Number(sections[sIdx]?.parts?.[pIdx]?.partTotalMarks) || 0;
+    }
+    if (parts.length === 1) {
+      return Number(formData.totalMarks) || Number(parts[0]?.partTotalMarks) || 0;
+    }
+    return Number(parts[pIdx]?.partTotalMarks) || 0;
+  };
+
+  const handleInitiateCombination = (pIdx, question, operator, sIdx = null, qNum = 1, overridePart = null) => {
+    setError('');
+    const targetPart = overridePart || getTargetPartObj(pIdx, sIdx);
+    if (operator === COMBINATION_OPERATORS.OR) {
+      const scopeContext = getAndThenOrScopeContext(targetPart, question.id);
+      if (scopeContext) {
+        setAndThenOrScopePrompt({
+          secIdx: sIdx,
+          partIndex: pIdx,
+          targetQuestion: question,
+          scopeContext,
+          qNum
+        });
+        return;
+      }
+      const lockedMarks =
+        question.marks !== null && question.marks !== undefined && question.marks !== ''
+          ? Number(question.marks)
+          : null;
+      setCombinationDraft({
+        secIdx: sIdx,
+        partIndex: pIdx,
+        targetQuestionId: question.id,
+        operator: COMBINATION_OPERATORS.OR,
+        orScope: OR_SCOPES.TARGET_ONLY,
+        lockedMarks
+      });
+      setTypeSelectorTarget({ secIdx: sIdx, partIndex: pIdx });
+      return;
+    }
+
+    setCombinationDraft({
+      secIdx: sIdx,
+      partIndex: pIdx,
+      targetQuestionId: question.id,
+      operator: COMBINATION_OPERATORS.AND,
+      orScope: null,
+      lockedMarks: null
+    });
+    setTypeSelectorTarget({ secIdx: sIdx, partIndex: pIdx });
+  };
+
+  const handleSelectAndThenOrScope = (orScope) => {
+    if (!andThenOrScopePrompt) return;
+    const { secIdx, partIndex, targetQuestion, scopeContext } = andThenOrScopePrompt;
+    const lockedMarks =
+      orScope === OR_SCOPES.COMBINED_AND_GROUP
+        ? scopeContext.combinedGroupMarks
+        : scopeContext.targetMarks;
+    setAndThenOrScopePrompt(null);
+    setCombinationDraft({
+      secIdx,
+      partIndex,
+      targetQuestionId: targetQuestion.id,
+      operator: COMBINATION_OPERATORS.OR,
+      orScope,
+      lockedMarks
+    });
+    setTypeSelectorTarget({ secIdx, partIndex });
+  };
+
+  const openEditor = (pIdx, type, questionToEdit = null, qIdx = null, sIdx = null, keepCombinationDraft = false) => {
     if (questionToEdit && !canEditExisting && savedQuestionIds.has(String(questionToEdit.id))) {
       setError('Edit permission is required to modify existing saved questions.');
       return;
     }
 
+    const activeDraft = keepCombinationDraft ? combinationDraft : null;
     resetQuestionForm();
+    if (activeDraft) setCombinationDraft(activeDraft);
     setTypeSelectorTarget(null);
     setEditingSecIdx(sIdx);
     setEditingPartIndex(pIdx);
@@ -125,63 +223,101 @@ export default function Step3QuestionsSetup({
   };
 
   // Dedicated Save Handler for Full-Screen Editors (MCQ, Written, Upload)
-  const handleSaveMCQQuestion = (questionObj, addMore = false) => {
+  const handleSaveMCQQuestion = (questionObj, addMore = false, followUpOperator = null) => {
     const isSecMode = partMode === 'sections' && editingSecIdx !== null && editingSecIdx !== undefined;
+    const ensuredQuestion = {
+      ...questionObj,
+      id: questionObj?.id || `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+    };
+    const targetPart = getTargetPartObj(editingPartIndex, isSecMode ? editingSecIdx : null);
+    const targetPartMarks = getConfiguredPartTargetMarks(editingPartIndex, isSecMode ? editingSecIdx : null);
+
+    let nextPart;
+    if (editingQuestionIndex !== null && editingQuestionIndex !== undefined) {
+      const partQuestions = [...(targetPart.questions || [])];
+      partQuestions[editingQuestionIndex] = ensuredQuestion;
+      nextPart = syncOrGroupMarksForQuestion(
+        { ...targetPart, questions: partQuestions },
+        ensuredQuestion.id,
+        ensuredQuestion.marks
+      );
+      nextPart = annotateQuestionsWithCombinationMetadata(nextPart);
+    } else if (combinationDraft) {
+      nextPart = applyCombinationOperator({
+        part: targetPart,
+        targetQuestionId: combinationDraft.targetQuestionId,
+        newQuestion: ensuredQuestion,
+        operator: combinationDraft.operator,
+        orScope: combinationDraft.orScope || OR_SCOPES.TARGET_ONLY
+      });
+    } else {
+      const partQuestions = [...(targetPart.questions || []), ensuredQuestion];
+      nextPart = annotateQuestionsWithCombinationMetadata({
+        ...targetPart,
+        questions: partQuestions,
+        combinationTree: normalizeCombinationTree({ ...targetPart, questions: partQuestions })
+      });
+    }
+
+    const validation = validatePartCombinations(nextPart, targetPartMarks, { requirePositiveMarks: false });
+    if (validation.exceededBy > 0) {
+      setError(
+        `Total marks exceeded! Question marks: ${validation.calculatedMarks}. Activity total marks: ${validation.configuredTotalMarks}. Exceeded by: ${validation.exceededBy} marks.`
+      );
+      resetQuestionForm(false);
+      if (window.history.state?.subEditor) {
+        window.history.replaceState({ wizardStep: 2, wizardOpen: true }, '', window.location.href);
+      }
+      return;
+    }
 
     if (isSecMode) {
       const updatedSections = [...sections];
       const secParts = [...(updatedSections[editingSecIdx]?.parts || [])];
-      const targetPart = secParts[editingPartIndex] || { id: `sec_${editingSecIdx}_p_${editingPartIndex}`, title: `Part ${editingPartIndex + 1}`, questions: [] };
-      const partQuestions = [...(targetPart.questions || [])];
-
-      if (editingQuestionIndex !== null && editingQuestionIndex !== undefined) {
-        partQuestions[editingQuestionIndex] = questionObj;
-      } else {
-        partQuestions.push(questionObj);
-      }
-
-      secParts[editingPartIndex] = {
-        ...targetPart,
-        questions: partQuestions
-      };
-
+      secParts[editingPartIndex] = nextPart;
       updatedSections[editingSecIdx] = {
         ...updatedSections[editingSecIdx],
         parts: secParts
       };
-
       const updatedPayload = { ...formData, sections: updatedSections };
       updateFormData({ sections: updatedSections });
       persistQuestionsUpdate(updatedPayload);
     } else {
       const updatedParts = [...parts];
-      const targetPart = updatedParts[editingPartIndex] || { id: `part_${editingPartIndex + 1}`, title: `Part ${editingPartIndex + 1}`, questions: [] };
-      const partQuestions = [...(targetPart.questions || [])];
-
-      if (editingQuestionIndex !== null && editingQuestionIndex !== undefined) {
-        partQuestions[editingQuestionIndex] = questionObj;
-      } else {
-        partQuestions.push(questionObj);
-      }
-
-      updatedParts[editingPartIndex] = {
-        ...targetPart,
-        questions: partQuestions
-      };
-
+      updatedParts[editingPartIndex] = nextPart;
       const updatedPayload = { ...formData, parts: updatedParts };
       updateFormData({ parts: updatedParts });
       persistQuestionsUpdate(updatedPayload);
     }
 
+    if (followUpOperator) {
+      const savedIdx = (nextPart.questions || []).findIndex(
+        (q) => String(q.id) === String(ensuredQuestion.id)
+      );
+      const qNum = savedIdx >= 0 ? savedIdx + 1 : (nextPart.questions || []).length;
+      const pIdxSnap = editingPartIndex;
+      const sIdxSnap = isSecMode ? editingSecIdx : null;
+      resetQuestionForm();
+      if (window.history.state?.subEditor) {
+        window.history.replaceState({ wizardStep: 2, wizardOpen: true }, '', window.location.href);
+      }
+      handleInitiateCombination(pIdxSnap, ensuredQuestion, followUpOperator, sIdxSnap, qNum, nextPart);
+      return;
+    }
+
     if (addMore) {
       setEditingQuestionIndex(null);
+      setCombinationDraft(null);
     } else {
       resetQuestionForm();
       if (window.history.state?.subEditor) {
         window.history.back();
       }
     }
+  };
+
+  const handleSaveAndCombineFromEditor = (questionObj, operator) => {
+    handleSaveMCQQuestion(questionObj, false, operator);
   };
 
   // Delete Question handler
@@ -197,12 +333,11 @@ export default function Step3QuestionsSetup({
     if (partMode === 'sections' && secIdx !== undefined && secIdx !== null) {
       const updatedSections = [...sections];
       const secParts = [...(updatedSections[secIdx]?.parts || [])];
-      const partQuestions = (secParts[partIndex]?.questions || []).filter((_, idx) => idx !== qIdx);
-
-      secParts[partIndex] = {
-        ...secParts[partIndex],
-        questions: partQuestions
-      };
+      const targetPart = secParts[partIndex] || { questions: [] };
+      const qId = question?.id ?? targetPart.questions?.[qIdx]?.id;
+      secParts[partIndex] = qId
+        ? removeQuestionFromPart(targetPart, qId)
+        : { ...targetPart, questions: (targetPart.questions || []).filter((_, idx) => idx !== qIdx) };
 
       updatedSections[secIdx] = {
         ...updatedSections[secIdx],
@@ -214,12 +349,11 @@ export default function Step3QuestionsSetup({
       persistQuestionsUpdate(updatedPayload);
     } else {
       const updatedParts = [...parts];
-      const partQuestions = (updatedParts[partIndex]?.questions || []).filter((_, idx) => idx !== qIdx);
-
-      updatedParts[partIndex] = {
-        ...updatedParts[partIndex],
-        questions: partQuestions
-      };
+      const targetPart = updatedParts[partIndex] || { questions: [] };
+      const qId = question?.id ?? targetPart.questions?.[qIdx]?.id;
+      updatedParts[partIndex] = qId
+        ? removeQuestionFromPart(targetPart, qId)
+        : { ...targetPart, questions: (targetPart.questions || []).filter((_, idx) => idx !== qIdx) };
 
       const updatedPayload = { ...formData, parts: updatedParts };
       updateFormData({ parts: updatedParts });
@@ -248,10 +382,25 @@ export default function Step3QuestionsSetup({
       qList[qIdx] = qList[targetIdx];
       qList[targetIdx] = temp;
 
-      secParts[pIdx] = {
-        ...secParts[pIdx],
-        questions: qList
+      const swapInTree = (node, idA, idB) => {
+        if (!node) return node;
+        if (node.nodeType === 'question') {
+          if (String(node.questionId) === String(idA)) return { ...node, questionId: String(idB) };
+          if (String(node.questionId) === String(idB)) return { ...node, questionId: String(idA) };
+          return node;
+        }
+        return { ...node, children: (node.children || []).map((c) => swapInTree(c, idA, idB)) };
       };
+      const curTree = secParts[pIdx]?.combinationTree;
+      const nextTree = curTree && temp?.id && qList[qIdx]?.id
+        ? swapInTree(curTree, temp.id, qList[qIdx].id)
+        : curTree;
+
+      secParts[pIdx] = annotateQuestionsWithCombinationMetadata({
+        ...secParts[pIdx],
+        questions: qList,
+        ...(nextTree ? { combinationTree: nextTree } : {})
+      });
 
       updatedSections[sIdx] = {
         ...updatedSections[sIdx],
@@ -272,10 +421,25 @@ export default function Step3QuestionsSetup({
       qList[qIdx] = qList[targetIdx];
       qList[targetIdx] = temp;
 
-      updatedParts[pIdx] = {
-        ...updatedParts[pIdx],
-        questions: qList
+      const swapInTree = (node, idA, idB) => {
+        if (!node) return node;
+        if (node.nodeType === 'question') {
+          if (String(node.questionId) === String(idA)) return { ...node, questionId: String(idB) };
+          if (String(node.questionId) === String(idB)) return { ...node, questionId: String(idA) };
+          return node;
+        }
+        return { ...node, children: (node.children || []).map((c) => swapInTree(c, idA, idB)) };
       };
+      const curTree = updatedParts[pIdx]?.combinationTree;
+      const nextTree = curTree && temp?.id && qList[qIdx]?.id
+        ? swapInTree(curTree, temp.id, qList[qIdx].id)
+        : curTree;
+
+      updatedParts[pIdx] = annotateQuestionsWithCombinationMetadata({
+        ...updatedParts[pIdx],
+        questions: qList,
+        ...(nextTree ? { combinationTree: nextTree } : {})
+      });
 
       const updatedPayload = { ...formData, parts: updatedParts };
       updateFormData({ parts: updatedParts });
@@ -332,7 +496,12 @@ export default function Step3QuestionsSetup({
           }
 
           const targetPartTotal = Number(p.partTotalMarks) || 0;
-          const partQuestionSum = qList.reduce((acc, q) => acc + (Number(q.marks) || 0), 0);
+          const validation = validatePartCombinations(p, targetPartTotal, { requirePositiveMarks: isExam });
+          if (!validation.valid) {
+            setError(`In section "${sec.name || `Section ${s + 1}`}", Part ${i + 1} ("${p.title || `Part ${i + 1}`}"): ${validation.errors[0]}`);
+            return;
+          }
+          const partQuestionSum = validation.calculatedMarks;
 
           if (targetPartTotal > 0 && partQuestionSum !== targetPartTotal) {
             if (partQuestionSum < targetPartTotal) {
@@ -368,7 +537,12 @@ export default function Step3QuestionsSetup({
           ? (Number(formData.totalMarks) || 0)
           : (Number(p.partTotalMarks) || 0);
 
-        const partQuestionSum = qList.reduce((acc, q) => acc + (Number(q.marks) || 0), 0);
+        const validation = validatePartCombinations(p, targetPartTotal, { requirePositiveMarks: isExam });
+        if (!validation.valid) {
+          setError(`Part ${i + 1} ("${p.title || `Part ${i + 1}`}"): ${validation.errors[0]}`);
+          return;
+        }
+        const partQuestionSum = validation.calculatedMarks;
 
         if (targetPartTotal > 0 && partQuestionSum !== targetPartTotal) {
           if (partQuestionSum < targetPartTotal) {
@@ -406,6 +580,322 @@ export default function Step3QuestionsSetup({
   const activeModalPart = activeModalSection
     ? (activeModalSection.parts?.[editingPartIndex] || activeModalSection.parts?.[typeSelectorTarget?.partIndex])
     : parts[editingPartIndex || typeSelectorTarget?.partIndex || 0];
+
+  const renderPartMarksSummary = (part, pIdx, sIdx = null) => {
+    const targetTotal = getConfiguredPartTargetMarks(pIdx, sIdx);
+    const val = validatePartCombinations(part, targetTotal, { requirePositiveMarks: false });
+    return (
+      <div
+        className={`flex-between align-center flex-wrap gap-2 px-3 py-2 mb-3 rounded border text-xs ${
+          val.exceededBy > 0 ? 'alert-error' : 'bg-light'
+        }`}
+        style={{
+          borderColor: val.exceededBy > 0 ? '#ef4444' : 'var(--border-color, #e2e8f0)',
+          background: val.exceededBy > 0 ? 'rgba(239, 68, 68, 0.08)' : undefined
+        }}
+      >
+        <div className="flex-align-center gap-3 flex-wrap">
+          <span>
+            Calculated Marks: <strong>{val.calculatedMarks}</strong>
+          </span>
+          {targetTotal > 0 && (
+            <>
+              <span>
+                Configured Total: <strong>{targetTotal}</strong>
+              </span>
+              {val.exceededBy > 0 ? (
+                <span className="text-danger font-bold">
+                  Total marks exceeded! Exceeded by {val.exceededBy} marks.
+                </span>
+              ) : (
+                <span className="text-muted">
+                  Remaining: <strong>{val.remainingMarks}</strong>
+                </span>
+              )}
+            </>
+          )}
+        </div>
+        {val.errors.length > 0 && val.exceededBy === 0 && (
+          <span className="text-danger font-semibold">{val.errors[0]}</span>
+        )}
+      </div>
+    );
+  };
+
+  const renderQuestionCard = (q, qIdx, qList, pIdx, sIdx = null, qDisplayLabel = null) => {
+    const canClickToEdit = canEditExisting || !savedQuestionIds.has(String(q.id));
+    const displayLabel = qDisplayLabel || String(qIdx + 1);
+    return (
+    <div key={q.id || qIdx} className="question-card-outer-wrapper">
+    <div
+      className="question-display-card"
+      style={canClickToEdit ? { cursor: 'pointer' } : undefined}
+      onClick={() => {
+        if (canClickToEdit) {
+          openEditor(pIdx, q.type, q, qIdx, sIdx);
+        }
+      }}
+      title={canClickToEdit ? 'Click to open and edit question' : undefined}
+    >
+      <div className="q-card-main-content">
+        <div className="q-card-title-row">
+          <span className="q-number-label">{displayLabel}.</span>
+          <span className={`q-type-badge-styled ${q.type}`}>
+            {q.type === 'mcq' ? '[MCQ]' : q.type === 'written' ? '[Written]' : '[UPLOAD]'}
+          </span>
+        </div>
+
+        <div className="q-card-text-body mt-1">
+          <p className="q-text-prompt">
+            {q.questionText || (
+              (q.type === 'upload' || q.type === 'upload_paper')
+                ? (q.attachedFiles?.length
+                    ? `Uploaded: ${q.attachedFiles.map((f) => f.name).join(', ')}`
+                    : (q.fileName || q.paperFileName ? `Uploaded: ${q.fileName || q.paperFileName}` : 'Uploaded Image/PDF file(s)'))
+                : ''
+            )}
+          </p>
+          {(q.attachedFiles?.length > 0 || q.fileUrl || q.paperFileUrl) && (
+            <div className="q-card-files-badge-list mt-1 flex-align-center gap-1.5 flex-wrap">
+              {(q.attachedFiles?.length > 0 ? q.attachedFiles : [{ name: q.fileName || q.paperFileName || 'Attached File', url: q.fileUrl || q.paperFileUrl }]).map((f, fIdx) => (
+                f.url ? (
+                  <a
+                    key={f.id || fIdx}
+                    href={f.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="badge badge-primary text-xs"
+                    style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
+                    onClick={(e) => e.stopPropagation()}
+                    title="Click to view file"
+                  >
+                    📎 {f.name || 'File'} ↗
+                  </a>
+                ) : null
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="q-card-meta-row mt-2">
+          <span className="q-marks-label">
+            Marks: <strong>{q.marks !== null && q.marks !== undefined && q.marks !== '' ? q.marks : '0'}</strong>
+          </span>
+        </div>
+      </div>
+
+      {/* EDIT / DELETE ACTIONS ON RIGHT SIDE */}
+      <div className="q-card-actions-right" onClick={(e) => e.stopPropagation()}>
+        {(!canEditExisting && savedQuestionIds.has(String(q.id))) ? (
+          <span
+            className="locked-saved-pill"
+            title="Edit permission is required to modify or delete existing saved questions"
+          >
+            🔒 Saved
+          </span>
+        ) : (
+          <>
+            {qList.length > 1 && canEditExisting && (
+              <div className="q-reorder-btns">
+                <button
+                  type="button"
+                  className="btn-reorder"
+                  onClick={() => handleReorderQuestion(pIdx, qIdx, 'up', sIdx)}
+                  disabled={qIdx === 0}
+                  title="Move Up"
+                >
+                  ▲
+                </button>
+                <button
+                  type="button"
+                  className="btn-reorder"
+                  onClick={() => handleReorderQuestion(pIdx, qIdx, 'down', sIdx)}
+                  disabled={qIdx === qList.length - 1}
+                  title="Move Down"
+                >
+                  ▼
+                </button>
+              </div>
+            )}
+            <button
+              type="button"
+              className="btn-q-action edit"
+              onClick={() => openEditor(pIdx, q.type, q, qIdx, sIdx)}
+              title="Edit Question"
+            >
+              ✏️ Edit
+            </button>
+            <button
+              type="button"
+              className="btn-q-action delete"
+              onClick={() => setDeletingTarget({ secIdx: sIdx, partIndex: pIdx, qIdx, question: q })}
+              title="Delete Question"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="15" height="15" style={{ marginRight: '4px' }}>
+                <polyline points="3 6 5 6 21 6"/>
+                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+                <line x1="10" y1="11" x2="10" y2="17"/>
+                <line x1="14" y1="11" x2="14" y2="17"/>
+              </svg>
+              <span>Delete</span>
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+    {canClickToEdit && (
+      <div
+        style={{
+          display: 'flex',
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'flex-start',
+          gap: '8px',
+          marginTop: '6px',
+          paddingLeft: '4px'
+        }}
+      >
+        <button
+          type="button"
+          className="btn btn-xs"
+          style={{
+            fontSize: '12px',
+            padding: '4px 14px',
+            fontWeight: 700,
+            borderRadius: '6px',
+            background: 'rgba(245, 158, 11, 0.12)',
+            color: '#b45309',
+            border: '1px solid rgba(245, 158, 11, 0.45)',
+            whiteSpace: 'nowrap',
+            width: 'auto'
+          }}
+          onClick={() => handleInitiateCombination(pIdx, q, COMBINATION_OPERATORS.OR, sIdx, displayLabel)}
+          title="Add an OR alternative question"
+        >
+          + OR
+        </button>
+        <button
+          type="button"
+          className="btn btn-xs"
+          style={{
+            fontSize: '12px',
+            padding: '4px 14px',
+            fontWeight: 700,
+            borderRadius: '6px',
+            background: 'rgba(14, 165, 233, 0.12)',
+            color: '#0369a1',
+            border: '1px solid rgba(14, 165, 233, 0.45)',
+            whiteSpace: 'nowrap',
+            width: 'auto'
+          }}
+          onClick={() => handleInitiateCombination(pIdx, q, COMBINATION_OPERATORS.AND, sIdx, displayLabel)}
+          title="Add a compulsory AND question"
+        >
+          + AND
+        </button>
+      </div>
+    )}
+    </div>
+    );
+  };
+
+  const renderCombinationNode = (node, part, pIdx, sIdx = null, depth = 0, numberingMap = null) => {
+    if (!node) return null;
+    const qList = part.questions || [];
+    const questionsById = buildQuestionsByIdMap(qList);
+    const activeNumbering = numberingMap || computeDynamicQuestionNumbering(part);
+
+    if (node.nodeType === 'question') {
+      const q = questionsById[String(node.questionId)];
+      if (!q) return null;
+      const qIdx = qList.findIndex((item) => String(item.id) === String(q.id));
+      const qLabel = activeNumbering.labelsByQuestionId?.[String(q.id)] || String((qIdx >= 0 ? qIdx : 0) + 1);
+      const card = renderQuestionCard(q, qIdx >= 0 ? qIdx : 0, qList, pIdx, sIdx, qLabel);
+      if (depth <= 1) {
+        return (
+          <div
+            key={node.id}
+            className="rounded-lg"
+            style={{
+              border: '1.5px solid rgba(148, 163, 184, 0.4)',
+              borderRadius: '12px',
+              padding: '10px',
+              background: 'rgba(248, 250, 252, 0.5)'
+            }}
+          >
+            {card}
+          </div>
+        );
+      }
+      return card;
+    }
+
+    const children = node.children || [];
+    if (children.length === 0) return null;
+    const isOr = node.operator === COMBINATION_OPERATORS.OR;
+    const showExplicitGroup = Boolean(node.isExplicitGroup || isOr);
+    const groupMarks = calculateCombinationMarks(node, questionsById).marks;
+
+    return (
+      <div
+        key={node.id}
+        className={showExplicitGroup ? 'p-3 rounded-lg' : ''}
+        style={
+          showExplicitGroup
+            ? {
+                border: `2px solid ${isOr ? 'rgba(245, 158, 11, 0.55)' : 'rgba(14, 165, 233, 0.5)'}`,
+                borderRadius: '12px',
+                padding: '14px',
+                background: isOr ? 'rgba(245, 158, 11, 0.04)' : 'rgba(14, 165, 233, 0.03)'
+              }
+            : undefined
+        }
+      >
+        {showExplicitGroup && (
+          <div
+            className="flex-between align-center mb-3 pb-2 text-xs"
+            style={{ borderBottom: `1px solid ${isOr ? 'rgba(245, 158, 11, 0.25)' : 'rgba(14, 165, 233, 0.22)'}` }}
+          >
+            <span className="font-bold" style={{ color: isOr ? '#b45309' : '#0369a1' }}>
+              {isOr ? 'OR Group (Answer any ONE)' : 'Compulsory AND Group'}
+            </span>
+            <span className="text-muted font-semibold">Group Marks: {groupMarks}</span>
+          </div>
+        )}
+        <div className="questions-card-grid" style={{ gap: showExplicitGroup ? '10px' : '0px' }}>
+          {children.map((child, idx) => (
+            <div key={child.id || idx}>
+              {!showExplicitGroup && idx > 0 && (
+                <div
+                  style={{
+                    borderTop: '2px dashed rgba(148, 163, 184, 0.45)',
+                    margin: '14px 0'
+                  }}
+                />
+              )}
+              {showExplicitGroup && idx > 0 && (
+                <div className="flex-align-center gap-2 my-2">
+                  <div style={{ flex: 1, height: '1px', background: isOr ? 'rgba(245, 158, 11, 0.4)' : 'rgba(14, 165, 233, 0.35)' }} />
+                  <span
+                    className="badge text-xs font-extrabold px-3 py-0.5"
+                    style={{
+                      background: isOr ? '#fef3c7' : '#e0f2fe',
+                      color: isOr ? '#b45309' : '#0369a1',
+                      border: `1px solid ${isOr ? '#f59e0b' : '#38bdf8'}`
+                    }}
+                  >
+                    {node.operator}
+                  </span>
+                  <div style={{ flex: 1, height: '1px', background: isOr ? 'rgba(245, 158, 11, 0.4)' : 'rgba(14, 165, 233, 0.35)' }} />
+                </div>
+              )}
+              {renderCombinationNode(child, part, pIdx, sIdx, depth + 1, activeNumbering)}
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div className="wizard-step-container fade-in">
@@ -554,117 +1044,10 @@ export default function Step3QuestionsSetup({
                               <p>No questions added yet to this part.</p>
                             </div>
                           ) : (
-                            <div className="questions-card-grid">
-                              {qList.map((q, qIdx) => (
-                                <div key={q.id || qIdx} className="question-display-card">
-                                  <div className="q-card-main-content">
-                                    <div className="q-card-title-row">
-                                      <span className="q-number-label">Q{qIdx + 1}</span>
-                                      <span className={`q-type-badge-styled ${q.type}`}>
-                                        {q.type === 'mcq' ? '[MCQ]' : q.type === 'written' ? '[Written]' : '[UPLOAD]'}
-                                      </span>
-                                    </div>
-
-                                    <div className="q-card-text-body mt-1">
-                                      <p className="q-text-prompt">
-                                        {q.questionText || (
-                                          (q.type === 'upload' || q.type === 'upload_paper')
-                                            ? (q.attachedFiles?.length
-                                                ? `Uploaded: ${q.attachedFiles.map((f) => f.name).join(', ')}`
-                                                : (q.fileName || q.paperFileName ? `Uploaded: ${q.fileName || q.paperFileName}` : 'Uploaded Image/PDF file(s)'))
-                                            : ''
-                                        )}
-                                      </p>
-                                      {(q.type === 'upload' || q.type === 'upload_paper') && (q.attachedFiles?.length > 0 || q.fileUrl || q.paperFileUrl) && (
-                                        <div className="q-card-files-badge-list mt-1 flex-align-center gap-1.5 flex-wrap">
-                                          {(q.attachedFiles?.length > 0 ? q.attachedFiles : [{ name: q.fileName || q.paperFileName || 'Attached File', url: q.fileUrl || q.paperFileUrl }]).map((f, fIdx) => (
-                                            f.url ? (
-                                              <a
-                                                key={f.id || fIdx}
-                                                href={f.url}
-                                                target="_blank"
-                                                rel="noopener noreferrer"
-                                                className="badge badge-primary text-xs"
-                                                style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                                                onClick={(e) => e.stopPropagation()}
-                                                title="Click to view file"
-                                              >
-                                                📎 {f.name || 'File'} ↗
-                                              </a>
-                                            ) : null
-                                          ))}
-                                        </div>
-                                      )}
-                                    </div>
-
-                                    <div className="q-card-meta-row mt-2">
-                                      <span className="q-marks-label">
-                                        Marks: <strong>{q.marks !== null && q.marks !== undefined && q.marks !== '' ? q.marks : '0'}</strong>
-                                      </span>
-                                    </div>
-                                  </div>
-
-                                  {/* EDIT / DELETE ACTIONS ON RIGHT SIDE */}
-                                  <div className="q-card-actions-right">
-                                    {(!canEditExisting && savedQuestionIds.has(String(q.id))) ? (
-                                      <span
-                                        className="locked-saved-pill"
-                                        title="Edit permission is required to modify or delete existing saved questions"
-                                      >
-                                        🔒 Saved
-                                      </span>
-                                    ) : (
-                                      <>
-                                        {qList.length > 1 && canEditExisting && (
-                                          <div className="q-reorder-btns">
-                                            <button
-                                              type="button"
-                                              className="btn-reorder"
-                                              onClick={() => handleReorderQuestion(pIdx, qIdx, 'up', sIdx)}
-                                              disabled={qIdx === 0}
-                                              title="Move Up"
-                                            >
-                                              ▲
-                                            </button>
-                                            <button
-                                              type="button"
-                                              className="btn-reorder"
-                                              onClick={() => handleReorderQuestion(pIdx, qIdx, 'down', sIdx)}
-                                              disabled={qIdx === qList.length - 1}
-                                              title="Move Down"
-                                            >
-                                              ▼
-                                            </button>
-                                          </div>
-                                        )}
-                                        <button
-                                          type="button"
-                                          className="btn-q-action edit"
-                                          onClick={() => openEditor(pIdx, q.type, q, qIdx, sIdx)}
-                                          title="Edit Question"
-                                        >
-                                          ✏️ Edit
-                                        </button>
-                                        <button
-                                          type="button"
-                                          className="btn-q-action delete"
-                                          onClick={() => setDeletingTarget({ secIdx: sIdx, partIndex: pIdx, qIdx, question: q })}
-                                          title="Delete Question"
-                                        >
-                                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="15" height="15" style={{ marginRight: '4px' }}>
-                                            <polyline points="3 6 5 6 21 6"/>
-                                            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
-                                            <line x1="10" y1="11" x2="10" y2="17"/>
-                                            <line x1="14" y1="11" x2="14" y2="17"/>
-                                          </svg>
-                                          <span>Delete</span>
-                                        </button>
-                                      </>
-                                    )}
-                                  </div>
-                                </div>
-                              ))}
-                            </div>
+                            <>
+                              {renderPartMarksSummary(part, pIdx, sIdx)}
+                              {renderCombinationNode(normalizeCombinationTree(part), part, pIdx, sIdx, 0)}
+                            </>
                           )}
                         </div>
                       </div>
@@ -740,117 +1123,10 @@ export default function Step3QuestionsSetup({
                       <p>No questions added yet to this part.</p>
                     </div>
                   ) : (
-                    <div className="questions-card-grid">
-                      {qList.map((q, qIdx) => (
-                        <div key={q.id || qIdx} className="question-display-card">
-                          <div className="q-card-main-content">
-                            <div className="q-card-title-row">
-                              <span className="q-number-label">Q{qIdx + 1}</span>
-                              <span className={`q-type-badge-styled ${q.type}`}>
-                                {q.type === 'mcq' ? '[MCQ]' : q.type === 'written' ? '[Written]' : '[UPLOAD]'}
-                              </span>
-                            </div>
-
-                            <div className="q-card-text-body mt-1">
-                              <p className="q-text-prompt">
-                                {q.questionText || (
-                                  (q.type === 'upload' || q.type === 'upload_paper')
-                                    ? (q.attachedFiles?.length
-                                        ? `Uploaded: ${q.attachedFiles.map((f) => f.name).join(', ')}`
-                                        : (q.fileName || q.paperFileName ? `Uploaded: ${q.fileName || q.paperFileName}` : 'Uploaded Image/PDF file(s)'))
-                                    : ''
-                                )}
-                              </p>
-                              {(q.type === 'upload' || q.type === 'upload_paper') && (q.attachedFiles?.length > 0 || q.fileUrl || q.paperFileUrl) && (
-                                <div className="q-card-files-badge-list mt-1 flex-align-center gap-1.5 flex-wrap">
-                                  {(q.attachedFiles?.length > 0 ? q.attachedFiles : [{ name: q.fileName || q.paperFileName || 'Attached File', url: q.fileUrl || q.paperFileUrl }]).map((f, fIdx) => (
-                                    f.url ? (
-                                      <a
-                                        key={f.id || fIdx}
-                                        href={f.url}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        className="badge badge-primary text-xs"
-                                        style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
-                                        onClick={(e) => e.stopPropagation()}
-                                        title="Click to view file"
-                                      >
-                                        📎 {f.name || 'File'} ↗
-                                      </a>
-                                    ) : null
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-
-                            <div className="q-card-meta-row mt-2">
-                              <span className="q-marks-label">
-                                Marks: <strong>{q.marks !== null && q.marks !== undefined && q.marks !== '' ? q.marks : '0'}</strong>
-                              </span>
-                            </div>
-                          </div>
-
-                          {/* EDIT / DELETE ACTIONS ON RIGHT SIDE */}
-                          <div className="q-card-actions-right">
-                            {(!canEditExisting && savedQuestionIds.has(String(q.id))) ? (
-                              <span
-                                className="locked-saved-pill"
-                                title="Edit permission is required to modify or delete existing saved questions"
-                              >
-                                🔒 Saved
-                              </span>
-                            ) : (
-                              <>
-                                {qList.length > 1 && canEditExisting && (
-                                  <div className="q-reorder-btns">
-                                    <button
-                                      type="button"
-                                      className="btn-reorder"
-                                      onClick={() => handleReorderQuestion(pIdx, qIdx, 'up')}
-                                      disabled={qIdx === 0}
-                                      title="Move Up"
-                                    >
-                                      ▲
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="btn-reorder"
-                                      onClick={() => handleReorderQuestion(pIdx, qIdx, 'down')}
-                                      disabled={qIdx === qList.length - 1}
-                                      title="Move Down"
-                                    >
-                                      ▼
-                                    </button>
-                                  </div>
-                                )}
-                                <button
-                                  type="button"
-                                  className="btn-q-action edit"
-                                  onClick={() => openEditor(pIdx, q.type, q, qIdx)}
-                                  title="Edit Question"
-                                >
-                                  ✏️ Edit
-                                </button>
-                                <button
-                                  type="button"
-                                  className="btn-q-action delete"
-                                  onClick={() => setDeletingTarget({ secIdx: undefined, partIndex: pIdx, qIdx, question: q })}
-                                  title="Delete Question"
-                                >
-                                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="15" height="15" style={{ marginRight: '4px' }}>
-                                    <polyline points="3 6 5 6 21 6"/>
-                                    <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
-                                    <line x1="10" y1="11" x2="10" y2="17"/>
-                                    <line x1="14" y1="11" x2="14" y2="17"/>
-                                  </svg>
-                                  <span>Delete</span>
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
+                    <>
+                      {renderPartMarksSummary(part, pIdx, null)}
+                      {renderCombinationNode(normalizeCombinationTree(part), part, pIdx, null, 0)}
+                    </>
                   )}
                 </div>
               </div>
@@ -921,22 +1197,80 @@ export default function Step3QuestionsSetup({
         </button>
       </div>
 
+      {/* MODAL 1B: AND-THEN-OR SCOPE SELECTION (POPUP) */}
+      {andThenOrScopePrompt !== null && (
+        <div className="modal-backdrop" onClick={() => setAndThenOrScopePrompt(null)}>
+          <div className="modal-card small-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header-bar flex-between align-center">
+              <h3 className="modal-title-text font-bold text-dark text-lg">
+                Apply OR to which questions?
+              </h3>
+              <button
+                type="button"
+                className="modal-close-btn"
+                onClick={() => setAndThenOrScopePrompt(null)}
+              >
+                &times;
+              </button>
+            </div>
+            <div className="modal-body-content py-3">
+              <p className="text-xs text-muted mb-3">
+                This question is part of a compulsory AND combination. Choose how the new OR alternative should be grouped:
+              </p>
+              <div className="type-options-grid">
+                <button
+                  type="button"
+                  className="type-select-card"
+                  onClick={() => handleSelectAndThenOrScope(OR_SCOPES.TARGET_ONLY)}
+                >
+                  <div className="type-icon-box mcq-bg">1</div>
+                  <div className="type-details">
+                    <h4>Only Question {andThenOrScopePrompt.qNum}</h4>
+                    <p>
+                      A AND (B OR C) — Alternative carries {andThenOrScopePrompt.scopeContext.targetMarks} marks
+                    </p>
+                  </div>
+                  <span className="type-arrow-icon">&rarr;</span>
+                </button>
+                <button
+                  type="button"
+                  className="type-select-card"
+                  onClick={() => handleSelectAndThenOrScope(OR_SCOPES.COMBINED_AND_GROUP)}
+                >
+                  <div className="type-icon-box written-bg">2</div>
+                  <div className="type-details">
+                    <h4>Both Question {String(andThenOrScopePrompt.qNum).includes('.') ? String(andThenOrScopePrompt.qNum).split('.')[0] : Math.max(1, Number(andThenOrScopePrompt.qNum) - 1)} and Question {andThenOrScopePrompt.qNum}</h4>
+                    <p>
+                      (A AND B) OR C — Alternative carries {andThenOrScopePrompt.scopeContext.combinedGroupMarks} marks
+                    </p>
+                  </div>
+                  <span className="type-arrow-icon">&rarr;</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* MODAL 1: QUESTION TYPE SELECTION (POPUP) */}
       {typeSelectorTarget !== null && (
-        <div className="modal-backdrop" onClick={() => setTypeSelectorTarget(null)}>
+        <div className="modal-backdrop" onClick={() => { setTypeSelectorTarget(null); setCombinationDraft(null); }}>
           <div className="modal-card type-selection-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header-bar flex-between align-center">
               <div>
                 <span className="badge badge-primary">
                   {activeModalSection ? `Section: ${activeModalSection.name || 'Section'} • ` : ''}
                   {activeModalPart?.title || `Part ${(typeSelectorTarget.partIndex || 0) + 1}`}
+                  {combinationDraft ? ` • ${combinationDraft.operator} Question` : ''}
                 </span>
-                <h3 className="modal-title-text mt-1 font-bold text-dark text-lg">Select Question Type</h3>
+                <h3 className="modal-title-text mt-1 font-bold text-dark text-lg">
+                  {combinationDraft ? 'What type of question would you like to add?' : 'Select Question Type'}
+                </h3>
               </div>
               <button
                 type="button"
                 className="modal-close-btn"
-                onClick={() => setTypeSelectorTarget(null)}
+                onClick={() => { setTypeSelectorTarget(null); setCombinationDraft(null); }}
                 title="Close"
                 aria-label="Close"
               >
@@ -952,11 +1286,11 @@ export default function Step3QuestionsSetup({
                 <button
                   type="button"
                   className="type-select-card"
-                  onClick={() => openEditor(typeSelectorTarget.partIndex, 'mcq', null, null, typeSelectorTarget.secIdx)}
+                  onClick={() => openEditor(typeSelectorTarget.partIndex, 'mcq', null, null, typeSelectorTarget.secIdx, true)}
                 >
                   <div className="type-icon-box mcq-bg">+</div>
                   <div className="type-details">
-                    <h4>Multiple Choice (MCQ)</h4>
+                    <h4>MCQ</h4>
                     <p>Single or multiple correct answers with optional auto-grading</p>
                   </div>
                   <span className="type-arrow-icon">&rarr;</span>
@@ -965,11 +1299,11 @@ export default function Step3QuestionsSetup({
                 <button
                   type="button"
                   className="type-select-card"
-                  onClick={() => openEditor(typeSelectorTarget.partIndex, 'written', null, null, typeSelectorTarget.secIdx)}
+                  onClick={() => openEditor(typeSelectorTarget.partIndex, 'written', null, null, typeSelectorTarget.secIdx, true)}
                 >
                   <div className="type-icon-box written-bg">+</div>
                   <div className="type-details">
-                    <h4>Written Question</h4>
+                    <h4>Written</h4>
                     <p>Descriptive, short, or long-form typed answers from students</p>
                   </div>
                   <span className="type-arrow-icon">&rarr;</span>
@@ -978,11 +1312,11 @@ export default function Step3QuestionsSetup({
                 <button
                   type="button"
                   className="type-select-card"
-                  onClick={() => openEditor(typeSelectorTarget.partIndex, 'upload', null, null, typeSelectorTarget.secIdx)}
+                  onClick={() => openEditor(typeSelectorTarget.partIndex, 'upload', null, null, typeSelectorTarget.secIdx, true)}
                 >
                   <div className="type-icon-box paper-bg">+</div>
                   <div className="type-details">
-                    <h4>Upload Image / PDF</h4>
+                    <h4>Upload</h4>
                     <p>Question paper attachment where students upload handwritten answer files</p>
                   </div>
                   <span className="type-arrow-icon">&rarr;</span>
@@ -994,7 +1328,7 @@ export default function Step3QuestionsSetup({
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                onClick={() => setTypeSelectorTarget(null)}
+                onClick={() => { setTypeSelectorTarget(null); setCombinationDraft(null); }}
               >
                 Cancel
               </button>
@@ -1310,7 +1644,9 @@ export default function Step3QuestionsSetup({
           partIndex={editingPartIndex}
           questionToEdit={editingQuestionIndex !== null ? activeModalPart?.questions?.[editingQuestionIndex] : null}
           editingQuestionIndex={editingQuestionIndex}
+          combinationContext={combinationDraft}
           onSaveQuestion={handleSaveMCQQuestion}
+          onSaveAndCombine={handleSaveAndCombineFromEditor}
           onCancel={handleEditorCancel}
         />
       )}
@@ -1325,7 +1661,9 @@ export default function Step3QuestionsSetup({
           partIndex={editingPartIndex}
           questionToEdit={editingQuestionIndex !== null ? activeModalPart?.questions?.[editingQuestionIndex] : null}
           editingQuestionIndex={editingQuestionIndex}
+          combinationContext={combinationDraft}
           onSaveQuestion={handleSaveMCQQuestion}
+          onSaveAndCombine={handleSaveAndCombineFromEditor}
           onCancel={handleEditorCancel}
         />
       )}
@@ -1340,7 +1678,9 @@ export default function Step3QuestionsSetup({
           partIndex={editingPartIndex}
           questionToEdit={editingQuestionIndex !== null ? activeModalPart?.questions?.[editingQuestionIndex] : null}
           editingQuestionIndex={editingQuestionIndex}
+          combinationContext={combinationDraft}
           onSaveQuestion={handleSaveMCQQuestion}
+          onSaveAndCombine={handleSaveAndCombineFromEditor}
           onCancel={handleEditorCancel}
         />
       )}
@@ -1354,6 +1694,11 @@ export default function Step3QuestionsSetup({
             </div>
             <div className="modal-body mt-3">
               <p>Are you sure you want to delete this question?</p>
+              {deletingTarget?.question?.combinationOperator && (
+                <p className="text-xs text-muted mt-2">
+                  This question is part of an <strong>{deletingTarget.question.combinationOperator}</strong> combination. Deleting it will automatically update the combination structure and recalculate total marks.
+                </p>
+              )}
               {deletingTarget?.question?.questionText && (
                 <p className="delete-preview-quote mt-2">
                   "{deletingTarget.question.questionText}"
