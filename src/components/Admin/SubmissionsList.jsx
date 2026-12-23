@@ -15,7 +15,7 @@ import {
   restoreDeletedSubmission,
   permanentlyDeleteSubmission
 } from '../../services/evaluationService';
-import { getBlockedAttemptsForActivity } from '../../services/examAttemptService';
+import { getBlockedAttemptsForActivity, getAttemptsForActivity } from '../../services/examAttemptService';
 import SubmissionChecker from './SubmissionChecker';
 import ActivityAccessDenied from './ActivityAccessDenied';
 import { AnswerSheetShareWizardModal, ShareManagementModal } from './AnswerSheetShareModals';
@@ -45,6 +45,8 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
   const [actionNotice, setActionNotice] = useState(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [blockedAttempts, setBlockedAttempts] = useState([]);
+  const [registeredAttempts, setRegisteredAttempts] = useState([]);
+  const [selectedRegisteredParticipant, setSelectedRegisteredParticipant] = useState(null);
   const [submissionsCursor, setSubmissionsCursor] = useState(null);
   const [hasMoreSubmissions, setHasMoreSubmissions] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -71,7 +73,7 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
     setNowMs(Date.now());
     setAccessDeniedMessage('');
     try {
-      const [pageResult, actList, blockedList] = await Promise.all([
+      const [pageResult, actList, blockedList, attemptsList] = await Promise.all([
         getAdminSubmissionsPage({
           adminUid: user.uid,
           targetActivityId: filterActivityId,
@@ -80,10 +82,14 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
         getAdminActivities(user.uid),
         filterActivityId && filterActivityId !== 'all'
           ? getBlockedAttemptsForActivity(filterActivityId)
+          : Promise.resolve([]),
+        filterActivityId && filterActivityId !== 'all'
+          ? getAttemptsForActivity(filterActivityId)
           : Promise.resolve([])
       ]);
       if (seq !== loadSeqRef.current) return;
       setBlockedAttempts(blockedList || []);
+      setRegisteredAttempts(attemptsList || []);
 
       const aMap = {};
       (actList || []).forEach((a) => {
@@ -371,6 +377,70 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
     return getEvaluationStats(currentActivity, activitySubmissions);
   }, [currentActivity, activitySubmissions]);
 
+  // Combined Registered / Expected participant list (merges attempts + submissions)
+  const registeredEntries = useMemo(() => {
+    const subByUid = new Map();
+    activitySubmissions.forEach((sub) => {
+      if (sub?.userUid) subByUid.set(sub.userUid, sub);
+    });
+
+    const merged = [];
+    const seenUids = new Set();
+
+    registeredAttempts.forEach((att, idx) => {
+      const uid = att.participantUid || att.userUid || '';
+      if (uid) seenUids.add(uid);
+      const matchedSub = uid ? subByUid.get(uid) : null;
+      const pDetails = matchedSub?.participantData || matchedSub?.participantDetails || att.participantData || {};
+      const identity = matchedSub
+        ? resolveSubmissionIdentity(matchedSub, currentActivity)
+        : (pDetails.Name || att.participantName || att.participantEmail || 'Participant');
+      merged.push({
+        key: uid || matchedSub?.submissionId || att.startedAtMs || `registered_${idx}`,
+        attempt: att,
+        submission: matchedSub || null,
+        identity,
+        pDetails,
+        email: pDetails['Email Address'] || matchedSub?.participantEmail || att.participantEmail || '',
+        regNo: pDetails['Registration Number'] || pDetails['Student ID'] || pDetails['Roll Number'] || '',
+        registeredAtMs: Number(att.startedAtMs || att.updatedAtMs || (matchedSub?.submittedAt ? new Date(matchedSub.submittedAt).getTime() : 0) || 0)
+      });
+    });
+
+    activitySubmissions.forEach((sub) => {
+      if (sub?.userUid && seenUids.has(sub.userUid)) return;
+      const pDetails = sub.participantData || sub.participantDetails || {};
+      merged.push({
+        key: sub.submissionId || sub.userUid,
+        attempt: null,
+        submission: sub,
+        identity: resolveSubmissionIdentity(sub, currentActivity),
+        pDetails,
+        email: pDetails['Email Address'] || sub.participantEmail || '',
+        regNo: pDetails['Registration Number'] || pDetails['Student ID'] || pDetails['Roll Number'] || '',
+        registeredAtMs: sub.submittedAt ? new Date(sub.submittedAt).getTime() : 0
+      });
+    });
+
+    const filtered = searchQuery.trim()
+      ? merged.filter((entry) => {
+          const q = searchQuery.toLowerCase();
+          return (
+            String(entry.identity || '').toLowerCase().includes(q) ||
+            String(entry.regNo || '').toLowerCase().includes(q) ||
+            String(entry.email || '').toLowerCase().includes(q)
+          );
+        })
+      : merged;
+
+    return [...filtered].sort((a, b) => {
+      if (sortBy === 'Name') return String(a.identity).localeCompare(String(b.identity));
+      if (sortBy === 'Identifier') return String(a.regNo).localeCompare(String(b.regNo));
+      if (sortBy === 'Score') return (b.submission?.score || 0) - (a.submission?.score || 0);
+      return Number(b.registeredAtMs || 0) - Number(a.registeredAtMs || 0);
+    });
+  }, [registeredAttempts, activitySubmissions, currentActivity, resolveSubmissionIdentity, searchQuery, sortBy]);
+
   // Filtered submissions based on active filter and search query
   const filteredSubmissions = useMemo(() => {
     return activitySubmissions.filter((sub) => {
@@ -448,7 +518,6 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
             {currentActivity?.subject && (
               <span className="badge badge-secondary">{currentActivity.subject}</span>
             )}
-            <span className="text-xs text-muted">Activity ID: <code>{filterActivityId}</code></span>
           </div>
         ) : (
           <div className="toolbar-left">
@@ -460,7 +529,6 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
               {currentActivity?.subject && (
                 <span className="badge badge-secondary">{currentActivity.subject}</span>
               )}
-              <span className="text-xs text-muted">ID: <code>{filterActivityId || 'All'}</code></span>
             </div>
             <h2 className="view-title m-0">
               {currentActivity?.title || 'Participant Submissions Review'}
@@ -473,30 +541,20 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
 
         <div className="flex-align-center gap-2">
           {currentActivity && (
-            <>
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                onClick={() =>
-                  setShareWizardConfig({
-                    mode: SHARE_TYPES.COMMON,
-                    submission: null,
-                    statusLabel: 'All'
-                  })
-                }
-                title="Share All Participants' Answer Sheets"
-              >
-                Share All Papers
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => setShowShareManageModal(true)}
-                title="Manage Answer Sheet Sharing Links & Audit History"
-              >
-                Manage Links
-              </button>
-            </>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() =>
+                setShareWizardConfig({
+                  mode: SHARE_TYPES.COMMON,
+                  submission: null,
+                  statusLabel: 'All'
+                })
+              }
+              title="Share Paper"
+            >
+              Share Paper
+            </button>
           )}
           <button
             type="button"
@@ -580,30 +638,54 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
 
       {/* PHASE 1: Summary Statistics Cards Bar */}
       <div className="evaluation-stats-banner grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-3 mb-5">
-        <div className="eval-stat-card card-total">
-          <span className="stat-num">{stats.totalRegistered}</span>
+        <button
+          type="button"
+          className={`eval-stat-card card-total clickable-stat-card ${activeFilter === 'registered' ? 'active' : ''}`}
+          onClick={() => setActiveFilter('registered')}
+        >
+          <span className="stat-num">{registeredAttempts.length > 0 ? Math.max(stats.totalRegistered, registeredEntries.length) : stats.totalRegistered}</span>
           <span className="stat-lbl">Registered / Expected</span>
-        </div>
-        <div className="eval-stat-card card-submitted">
+        </button>
+        <button
+          type="button"
+          className={`eval-stat-card card-submitted clickable-stat-card ${activeFilter === 'all' ? 'active' : ''}`}
+          onClick={() => setActiveFilter('all')}
+        >
           <span className="stat-num">{stats.totalSubmitted}</span>
           <span className="stat-lbl">Total Submitted</span>
-        </div>
-        <div className="eval-stat-card card-pending">
+        </button>
+        <button
+          type="button"
+          className={`eval-stat-card card-pending clickable-stat-card ${activeFilter === 'pending' ? 'active' : ''}`}
+          onClick={() => setActiveFilter('pending')}
+        >
           <span className="stat-num">{stats.pendingEvaluations}</span>
           <span className="stat-lbl">Pending Checking</span>
-        </div>
-        <div className="eval-stat-card card-partial">
+        </button>
+        <button
+          type="button"
+          className={`eval-stat-card card-partial clickable-stat-card ${activeFilter === 'partially_checked' ? 'active' : ''}`}
+          onClick={() => setActiveFilter('partially_checked')}
+        >
           <span className="stat-num">{stats.partiallyChecked}</span>
           <span className="stat-lbl">Partially Checked</span>
-        </div>
-        <div className="eval-stat-card card-completed">
+        </button>
+        <button
+          type="button"
+          className={`eval-stat-card card-completed clickable-stat-card ${activeFilter === 'completed' ? 'active' : ''}`}
+          onClick={() => setActiveFilter('completed')}
+        >
           <span className="stat-num">{stats.completedEvaluations}</span>
           <span className="stat-lbl">Evaluation Complete</span>
-        </div>
-        <div className="eval-stat-card card-published">
+        </button>
+        <button
+          type="button"
+          className={`eval-stat-card card-published clickable-stat-card ${activeFilter === 'published' ? 'active' : ''}`}
+          onClick={() => setActiveFilter('published')}
+        >
           <span className="stat-num">{stats.publishedResults}</span>
           <span className="stat-lbl">Results Published</span>
-        </div>
+        </button>
       </div>
 
       {/* Filter Tabs & Search Toolbar */}
@@ -733,6 +815,109 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
           <div className="spinner large"></div>
           <span className="mt-3 block text-muted text-sm font-semibold">Loading participant submissions...</span>
         </div>
+      ) : activeFilter === 'registered' ? (
+        registeredEntries.length === 0 ? (
+          <div className="empty-state-card text-center p-12 bg-white border rounded-2xl shadow-sm">
+            <div className="empty-icon-box mx-auto mb-3 text-muted">
+              <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
+                <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
+                <circle cx="9" cy="7" r="4"/>
+              </svg>
+            </div>
+            <h3 className="empty-title font-bold text-lg text-slate-800">No registered participants found</h3>
+            <p className="empty-desc text-muted text-sm max-w-md mx-auto mt-1">
+              {searchQuery
+                ? `No registered participants match "${searchQuery}".`
+                : 'No participants have registered for this activity yet.'}
+            </p>
+          </div>
+        ) : (
+          <div className="history-list submission-history-list">
+            {registeredEntries.map((entry) => {
+              if (entry.submission) {
+                const sub = entry.submission;
+                const actForSub = currentActivity || activitiesMap[sub.activityId] || sub.activity;
+                const evalStatus = getSubmissionEvaluationStatus(sub, actForSub);
+                const totalMax = sub.totalMarks || sub.totalMarksPossible || actForSub?.totalMarks || '100';
+                let evalPillClass = 'eval-pill-not-evaluated';
+                let evalLabel = 'Not Evaluated';
+                if (evalStatus === 'completed') {
+                  evalPillClass = 'eval-pill-evaluated';
+                  evalLabel = 'Evaluated';
+                } else if (evalStatus === 'partially_checked') {
+                  evalPillClass = 'eval-pill-partial';
+                  evalLabel = 'Partially Evaluated';
+                }
+                return (
+                  <div
+                    key={entry.key}
+                    className={`history-item-card submission-history-row cursor-pointer ${evalStatus}`}
+                    onClick={() => setSelectedSubmission(sub)}
+                  >
+                    <div className="submission-row-identity">
+                      <h3 className="eval-participant-name font-bold text-base text-slate-900 m-0">
+                        {entry.identity}
+                      </h3>
+                    </div>
+                    <div className="submission-row-status-right">
+                      <div className="sub-desktop-only-flex flex-align-center gap-2">
+                        {evalStatus === 'completed' && sub.score !== undefined && sub.score !== null && (
+                          <span className="sub-marks-chip">
+                            {sub.score}/{totalMax}
+                          </span>
+                        )}
+                        <span className={`eval-status-badge-tri ${evalPillClass}`}>
+                          {evalLabel}
+                        </span>
+                      </div>
+                      <span
+                        className={`sub-mobile-only-indicator ${
+                          evalStatus === 'completed'
+                            ? 'indicator-tick-green'
+                            : evalStatus === 'partially_checked'
+                            ? 'indicator-dot-orange'
+                            : 'indicator-dot-red'
+                        }`}
+                        title={evalLabel}
+                        aria-label={evalLabel}
+                      >
+                        {evalStatus === 'completed' ? '✓' : '●'}
+                      </span>
+                    </div>
+                  </div>
+                );
+              }
+
+              return (
+                <div
+                  key={entry.key}
+                  className="history-item-card submission-history-row cursor-pointer"
+                  onClick={() => setSelectedRegisteredParticipant(entry)}
+                >
+                  <div className="submission-row-identity">
+                    <h3 className="eval-participant-name font-bold text-base text-slate-900 m-0">
+                      {entry.identity}
+                    </h3>
+                  </div>
+                  <div className="submission-row-status-right">
+                    <div className="sub-desktop-only-flex flex-align-center gap-2">
+                      <span className="eval-status-badge-tri eval-pill-partial">
+                        Registered • Not Submitted
+                      </span>
+                    </div>
+                    <span
+                      className="sub-mobile-only-indicator indicator-dot-orange"
+                      title="Registered • Not Submitted"
+                      aria-label="Registered • Not Submitted"
+                    >
+                      ●
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )
       ) : sortedSubmissions.length === 0 ? (
         <div className="empty-state-card text-center p-12 bg-white border rounded-2xl shadow-sm">
           <div className="empty-icon-box mx-auto mb-3 text-muted">
@@ -751,18 +936,6 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
               ? `No submissions found with status "${activeFilter.replace(/_/g, ' ')}".`
               : 'No submissions have been received for this activity yet.'}
           </p>
-          {(searchQuery || activeFilter !== 'all') && (
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm mt-4"
-              onClick={() => {
-                setSearchQuery('');
-                setActiveFilter('all');
-              }}
-            >
-              Reset Filters
-            </button>
-          )}
         </div>
       ) : (
         <div className="history-list submission-history-list">
@@ -1042,6 +1215,66 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
         />
       )}
 
+      {/* Registered Participant Form Details Modal (for participants who haven't submitted yet) */}
+      {selectedRegisteredParticipant && (
+        <div className="modal-backdrop" onClick={() => setSelectedRegisteredParticipant(null)}>
+          <div className="modal-card medium-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header-bar flex-between align-center pb-3 mb-4 border-b">
+              <div>
+                <h3 className="modal-title m-0">{selectedRegisteredParticipant.identity}</h3>
+                <p className="text-xs text-muted m-0 mt-1">Participant Registration Form Details (Not Yet Submitted)</p>
+              </div>
+              <button
+                type="button"
+                className="btn-close-modal"
+                onClick={() => setSelectedRegisteredParticipant(null)}
+                aria-label="Close"
+              >
+                ×
+              </button>
+            </div>
+            <div className="participant-meta-grid">
+              {Object.entries(selectedRegisteredParticipant.pDetails || {}).length > 0 ? (
+                Object.entries(selectedRegisteredParticipant.pDetails).map(([key, val]) => (
+                  <div key={key} className="meta-pair">
+                    <span className="meta-label">{key}:</span>
+                    <strong className="meta-value">{String(val || 'N/A')}</strong>
+                  </div>
+                ))
+              ) : (
+                <div className="meta-pair">
+                  <span className="meta-label">Name:</span>
+                  <strong className="meta-value">{selectedRegisteredParticipant.identity}</strong>
+                </div>
+              )}
+              {selectedRegisteredParticipant.email && !selectedRegisteredParticipant.pDetails?.['Email Address'] && (
+                <div className="meta-pair">
+                  <span className="meta-label">Email:</span>
+                  <strong className="meta-value">{selectedRegisteredParticipant.email}</strong>
+                </div>
+              )}
+              {selectedRegisteredParticipant.registeredAtMs > 0 && (
+                <div className="meta-pair">
+                  <span className="meta-label">Registered At:</span>
+                  <strong className="meta-value">
+                    {new Date(selectedRegisteredParticipant.registeredAtMs).toLocaleString()}
+                  </strong>
+                </div>
+              )}
+            </div>
+            <div className="modal-footer-bar flex-end mt-5">
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => setSelectedRegisteredParticipant(null)}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {shareWizardConfig && currentActivity && (
         <AnswerSheetShareWizardModal
           mode={shareWizardConfig.mode}
@@ -1050,6 +1283,7 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
           submissionStatusLabel={shareWizardConfig.statusLabel}
           user={user}
           onClose={() => setShareWizardConfig(null)}
+          onOpenManageLinks={() => setShowShareManageModal(true)}
         />
       )}
 

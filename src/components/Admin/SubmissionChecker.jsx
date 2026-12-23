@@ -137,9 +137,18 @@ export default function SubmissionChecker({
         }
       }
 
+      const rawFeedback = prev.feedback || '';
+      const isLegacyAutoFeedback =
+        !prev.isManuallyOverridden &&
+        (rawFeedback === 'Unanswered' ||
+          rawFeedback === 'Correct Answer' ||
+          rawFeedback === 'Incorrect Answer' ||
+          rawFeedback === 'Unselected OR alternative' ||
+          rawFeedback.startsWith('Incorrect Answer ('));
+
       initMap[q.id] = {
         marksAwarded: initialMarks,
-        feedback: prev.feedback || '',
+        feedback: isLegacyAutoFeedback ? '' : rawFeedback,
         isManuallyOverridden: prev.isManuallyOverridden || false
       };
     });
@@ -153,7 +162,6 @@ export default function SubmissionChecker({
   const [validationErrors, setValidationErrors] = useState({});
   const [activeQuestionIdx, setActiveQuestionIdx] = useState(0);
   const [showPublishModal, setShowPublishModal] = useState(false);
-  const [showAuditHistory, setShowAuditHistory] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
 
   // Question refs for smooth scrolling navigation
@@ -543,7 +551,6 @@ export default function SubmissionChecker({
             <div className="participant-summary-card mb-4">
               <div className="participant-card-header mb-2">
                 <h4 className="text-sm font-bold text-slate-800 m-0">Participant Identification & Submission Metadata</h4>
-                <span className="text-xs text-muted">Submission ID: <code>{submission.submissionId}</code></span>
               </div>
               <div className="participant-meta-grid">
                 {filteredParticipantEntries.map(([key, val]) => (
@@ -870,7 +877,7 @@ export default function SubmissionChecker({
 
                                 <div className="form-group feedback-field mb-0">
                                   <label className="form-label font-bold text-xs" htmlFor={`feedback_${q.id}`}>
-                                    Feedback / Evaluator Remarks (Optional):
+                                    Feedback (Optional):
                                   </label>
                                   <input
                                     type="text"
@@ -1013,42 +1020,6 @@ export default function SubmissionChecker({
               )}
             </div>
 
-            {/* Audit History Toggle (Phase 8) */}
-            <div className="audit-history-box p-3 bg-white border rounded-xl text-xs">
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm w-full flex-between p-0"
-                onClick={() => setShowAuditHistory(!showAuditHistory)}
-              >
-                <span className="font-bold text-slate-700">📋 Evaluation Audit Records</span>
-                <span>{showAuditHistory ? '▲' : '▼'}</span>
-              </button>
-
-              {showAuditHistory && (
-                <div className="audit-entries-list mt-3 flex flex-col gap-2 pt-2 border-top">
-                  {Array.isArray(submission.evaluationHistory) && submission.evaluationHistory.length > 0 ? (
-                    submission.evaluationHistory.map((item, hIdx) => (
-                      <div key={item.auditId || hIdx} className="audit-item p-2 bg-slate-50 border rounded text-xs">
-                        <div className="flex-between font-bold text-slate-800">
-                          <span>{item.action}</span>
-                          <span className="text-muted text-[10px]">{new Date(item.timestamp).toLocaleString()}</span>
-                        </div>
-                        <div className="text-muted text-[11px] mt-1">
-                          Evaluator: {item.evaluatorName || 'Admin'}
-                        </div>
-                        {item.newScore !== undefined && (
-                          <div className="text-primary font-bold text-[11px]">
-                            Score: {item.previousScore !== null ? `${item.previousScore} → ` : ''}{item.newScore} pts
-                          </div>
-                        )}
-                      </div>
-                    ))
-                  ) : (
-                    <p className="text-muted italic m-0">No prior audit records for this submission.</p>
-                  )}
-                </div>
-              )}
-            </div>
           </div>
         </div>
 

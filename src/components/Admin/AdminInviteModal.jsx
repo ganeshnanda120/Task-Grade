@@ -4,7 +4,7 @@ import {
   DEFAULT_ADMIN_PERMISSIONS,
   hasAnyPermissionEnabled
 } from '../../services/activityPermissionService';
-import { createAdminInvitation } from '../../services/invitationService';
+import { copyTextToClipboard, createAdminInvitation } from '../../services/invitationService';
 
 export default function AdminInviteModal({
   activityId,
@@ -73,17 +73,8 @@ export default function AdminInviteModal({
 
   const handleCopyUrl = async () => {
     if (!generatedResult?.inviteUrl) return;
-    try {
-      await navigator.clipboard.writeText(generatedResult.inviteUrl);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 3000);
-    } catch {
-      const textarea = document.createElement('textarea');
-      textarea.value = generatedResult.inviteUrl;
-      document.body.appendChild(textarea);
-      textarea.select();
-      document.execCommand('copy');
-      document.body.removeChild(textarea);
+    const copiedOk = await copyTextToClipboard(generatedResult.inviteUrl);
+    if (copiedOk) {
       setCopied(true);
       setTimeout(() => setCopied(false), 3000);
     }

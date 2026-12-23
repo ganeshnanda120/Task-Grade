@@ -438,7 +438,7 @@ export const calculateMcqAutoGrades = (activity, answersMap = {}, targetQuestion
       autoMcqMarks[q.id] = 0;
       questionGrades[q.id] = {
         marksAwarded: 0,
-        feedback: 'Unanswered',
+        feedback: '',
         isAutoGraded: true
       };
       return;
@@ -455,7 +455,7 @@ export const calculateMcqAutoGrades = (activity, answersMap = {}, targetQuestion
       autoMcqMarks[q.id] = maxM;
       questionGrades[q.id] = {
         marksAwarded: maxM,
-        feedback: 'Correct Answer',
+        feedback: '',
         isAutoGraded: true
       };
     } else {
@@ -468,7 +468,7 @@ export const calculateMcqAutoGrades = (activity, answersMap = {}, targetQuestion
       autoMcqMarks[q.id] = finalMarks;
       questionGrades[q.id] = {
         marksAwarded: finalMarks,
-        feedback: isNegativeMarking ? `Incorrect Answer (-${penalty} marks)` : 'Incorrect Answer',
+        feedback: '',
         isAutoGraded: true
       };
     }

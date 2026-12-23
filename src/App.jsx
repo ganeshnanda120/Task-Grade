@@ -289,9 +289,7 @@ function AppContent() {
           <main className="auth-container">
             <VerifyEmail user={user} onVerified={handleUserVerified} />
           </main>
-          <footer className="app-footer">
-            <p>© {new Date().getFullYear()} Task Grade Web Application. Powered by Firebase Auth.</p>
-          </footer>
+
         </div>
       );
     }
@@ -308,9 +306,7 @@ function AppContent() {
               onComplete={handleProfileCompleted}
             />
           </main>
-          <footer className="app-footer">
-            <p>© {new Date().getFullYear()} Task Grade Web Application. Powered by Firebase Auth.</p>
-          </footer>
+
         </div>
       );
     }
@@ -449,9 +445,7 @@ function AppContent() {
           <Register onNavigate={(target) => navigate(target.startsWith('/') ? target : `/${target}`)} />
         </main>
 
-        <footer className="app-footer">
-          <p>© {new Date().getFullYear()} Task Grade Web Application. Powered by Firebase Auth.</p>
-        </footer>
+
       </div>
     );
   }
@@ -465,9 +459,7 @@ function AppContent() {
         <Login onNavigate={(target) => navigate(target.startsWith('/') ? target : `/${target}`)} />
       </main>
 
-      <footer className="app-footer">
-        <p>© {new Date().getFullYear()} Task Grade Web Application. Powered by Firebase Auth.</p>
-      </footer>
+
     </div>
   );
 }

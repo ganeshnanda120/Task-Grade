@@ -559,3 +559,21 @@ export const getBlockedAttemptsForActivity = async (activityId) => {
     return [];
   }
 };
+
+/**
+ * Fetches all participant attempt/registration records for an activity.
+ */
+export const getAttemptsForActivity = async (activityId) => {
+  if (!activityId) return [];
+  try {
+    const snap = await getDocs(collection(db, 'activities', activityId, 'attempts'));
+    const list = [];
+    snap.forEach((d) => {
+      list.push({ ...d.data(), participantUid: d.id, activityId });
+    });
+    return list.sort((a, b) => Number(b.startedAtMs || b.updatedAtMs || 0) - Number(a.startedAtMs || a.updatedAtMs || 0));
+  } catch (err) {
+    console.warn('getAttemptsForActivity notice:', err.message);
+    return [];
+  }
+};

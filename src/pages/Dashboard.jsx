@@ -593,7 +593,7 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
                   <input
                     type="text"
                     className="form-input large-url-input"
-                    placeholder="Paste Exam / Assignment URL here..."
+                    placeholder="Enter the URL here"
                     value={examUrl}
                     onChange={(e) => {
                       setUrlError('');
@@ -933,6 +933,10 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
             setEditingActivity(null);
             navigate('/admin');
           }}
+          onReturnToDashboard={() => {
+            setEditingActivity(null);
+            navigate('/dashboard');
+          }}
         />
       )}
 
@@ -955,6 +959,10 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
             onClose={() => {
               setEditingActivity(null);
               navigate('/admin');
+            }}
+            onReturnToDashboard={() => {
+              setEditingActivity(null);
+              navigate('/dashboard');
             }}
           />
         ) : (

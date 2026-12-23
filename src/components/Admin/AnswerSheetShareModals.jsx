@@ -12,6 +12,7 @@ import {
   subscribeActivityShareAuditLogs,
   updateAnswerSheetSharePermissions
 } from '../../services/answerSheetShareService.js';
+import { copyTextToClipboard } from '../../services/invitationService.js';
 
 const VISIBILITY_LABELS = {
   [VISIBILITY_MODES.UNCHECKED]: 'Only Unchecked Answers',
@@ -32,7 +33,8 @@ export function AnswerSheetShareWizardModal({
   user,
   existingShare = null,
   onClose,
-  onShareChanged
+  onShareChanged,
+  onOpenManageLinks
 }) {
   const isIndividual = mode === SHARE_TYPES.INDIVIDUAL;
   const isEditingExisting = Boolean(existingShare);
@@ -113,11 +115,11 @@ export function AnswerSheetShareWizardModal({
 
   const handleCopy = async () => {
     if (!generatedUrl) return;
-    try {
-      await navigator.clipboard.writeText(generatedUrl);
+    const ok = await copyTextToClipboard(generatedUrl);
+    if (ok) {
       setCopied(true);
       setTimeout(() => setCopied(false), 2500);
-    } catch {
+    } else {
       setError('Could not copy automatically. Please copy the link manually.');
     }
   };
@@ -433,6 +435,18 @@ export function AnswerSheetShareWizardModal({
                 </div>
               ) : (
                 <div className="flex gap-2 flex-wrap">
+                  {typeof onOpenManageLinks === 'function' && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => {
+                        onClose();
+                        onOpenManageLinks();
+                      }}
+                    >
+                      Manage Links
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn btn-secondary btn-sm"
@@ -560,12 +574,10 @@ export function ShareManagementModal({ activity, user, onClose }) {
   const handleCopyCached = async (shareId) => {
     const url = getCachedCreatorShareUrl(shareId);
     if (!url) return;
-    try {
-      await navigator.clipboard.writeText(url);
+    const ok = await copyTextToClipboard(url);
+    if (ok) {
       setCopiedId(shareId);
       setTimeout(() => setCopiedId(''), 2000);
-    } catch {
-      // Ignore
     }
   };
 

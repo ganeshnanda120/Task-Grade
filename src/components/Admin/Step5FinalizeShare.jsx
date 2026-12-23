@@ -250,7 +250,7 @@ export default function Step5FinalizeShare({
 
       <div className="wizard-actions-bar flex-center mt-6">
         <button type="button" className="btn btn-primary btn-lg" onClick={onClose}>
-          Return to Admin Dashboard
+          Return to Dashboard
         </button>
       </div>
     </div>

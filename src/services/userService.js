@@ -52,7 +52,7 @@ export const normalizeUserProfile = (uid, data = {}) => {
   const isComplete = checkIsProfileComplete(data);
   const name = data.fullName || data.name || data.full_name || data.displayName || '';
   const email = data.email || '';
-  const gender = data.gender || 'Prefer not to say';
+  const gender = data.gender || 'Male';
   const dob = data.dateOfBirth || data.dob || data.date_of_birth || data.birthDate || '';
   const photo = data.photoURL || data.profileImageUrl || data.photo_url || data.avatar || data.avatarUrl || '';
 
@@ -272,7 +272,7 @@ export const saveUserProfile = async (uid, profileData, imageFile = null, fallba
     fullName: cleanFullName,
     name: cleanFullName,
     email: profileData.email || '',
-    gender: gender || 'Prefer not to say',
+    gender: gender || 'Male',
     dateOfBirth: dob,
     dob: dob,
     photoURL: photoURL || '',

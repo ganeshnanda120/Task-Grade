@@ -708,7 +708,7 @@ export default function Step2BasicInfo({
               type="text"
               id="institutionName"
               className="form-input"
-              placeholder="e.g. Stanford University or Task Grade Academy"
+              placeholder="e.g. Task Grade Academy"
               value={formData.institutionName || ''}
               onChange={(e) => handleInputChange('institutionName', e.target.value)}
             />
@@ -770,7 +770,7 @@ export default function Step2BasicInfo({
               type="text"
               id="title"
               className="form-input"
-              placeholder="e.g. Midterm Physics Assessment 2026"
+              placeholder="e.g. Physics Internal"
               value={formData.title || ''}
               onChange={(e) => handleInputChange('title', e.target.value)}
               required
@@ -790,7 +790,7 @@ export default function Step2BasicInfo({
               type="text"
               id="subject"
               className="form-input"
-              placeholder="e.g. Mathematics, Science, General Knowledge"
+              placeholder="e.g. Physics"
               value={formData.subject || ''}
               onChange={(e) => handleInputChange('subject', e.target.value)}
             />
@@ -1767,14 +1767,16 @@ export default function Step2BasicInfo({
             <span className="toggle-title">Auto-grade Multiple Choice Questions (MCQ)</span>
             <span className="toggle-desc">Automatically calculate marks for correct MCQ selections upon submission.</span>
           </div>
-          <label className="switch">
-            <input
-              type="checkbox"
-              checked={!!formData.autoGradeMCQ}
-              onChange={(e) => handleInputChange('autoGradeMCQ', e.target.checked)}
-            />
-            <span className="slider round"></span>
-          </label>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={!!formData.autoGradeMCQ}
+            className={`btn-onoff-toggle ${formData.autoGradeMCQ ? 'on' : 'off'}`}
+            onClick={() => handleInputChange('autoGradeMCQ', !formData.autoGradeMCQ)}
+          >
+            <span className="onoff-text">{formData.autoGradeMCQ ? 'ON' : 'OFF'}</span>
+            <span className="onoff-slider"></span>
+          </button>
         </div>
 
         {/* 2. Negative Marking (-ve Marking) */}
@@ -1783,14 +1785,16 @@ export default function Step2BasicInfo({
             <span className="toggle-title">Enable Negative Marking (-ve Marking)</span>
             <span className="toggle-desc">Deduct marks for incorrect MCQ answers.</span>
           </div>
-          <label className="switch">
-            <input
-              type="checkbox"
-              checked={!!formData.enableNegativeMarking}
-              onChange={(e) => handleInputChange('enableNegativeMarking', e.target.checked)}
-            />
-            <span className="slider round"></span>
-          </label>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={!!formData.enableNegativeMarking}
+            className={`btn-onoff-toggle ${formData.enableNegativeMarking ? 'on' : 'off'}`}
+            onClick={() => handleInputChange('enableNegativeMarking', !formData.enableNegativeMarking)}
+          >
+            <span className="onoff-text">{formData.enableNegativeMarking ? 'ON' : 'OFF'}</span>
+            <span className="onoff-slider"></span>
+          </button>
         </div>
 
         {formData.enableNegativeMarking && (
@@ -1822,14 +1826,16 @@ export default function Step2BasicInfo({
             <span className="toggle-title">Show Percentage Score</span>
             <span className="toggle-desc">Calculate and display percentage score on student scorecard and results breakdown.</span>
           </div>
-          <label className="switch">
-            <input
-              type="checkbox"
-              checked={!!formData.showPercentageScore}
-              onChange={(e) => handleInputChange('showPercentageScore', e.target.checked)}
-            />
-            <span className="slider round"></span>
-          </label>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={!!formData.showPercentageScore}
+            className={`btn-onoff-toggle ${formData.showPercentageScore ? 'on' : 'off'}`}
+            onClick={() => handleInputChange('showPercentageScore', !formData.showPercentageScore)}
+          >
+            <span className="onoff-text">{formData.showPercentageScore ? 'ON' : 'OFF'}</span>
+            <span className="onoff-slider"></span>
+          </button>
         </div>
       </div>
       </fieldset>

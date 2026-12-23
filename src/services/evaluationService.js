@@ -539,22 +539,6 @@ export const saveEvaluation = async (submissionId, {
     ? (submission.isPublished ? 'republished_with_updates' : 'result_published')
     : (evaluationResult.isComplete ? 'evaluation_completed' : 'evaluation_draft_saved');
 
-  const auditEntry = {
-    auditId: `audit_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
-    timestamp: now,
-    evaluatorUid: actorUid,
-    evaluatorName: actorName,
-    action: auditAction,
-    previousScore: previousScore !== undefined ? previousScore : null,
-    newScore: evaluationResult.totalObtainedMarks,
-    previousStatus,
-    newStatus: newEvalStatus,
-    isPublished: isPublishing ? true : Boolean(submission.isPublished)
-  };
-
-  const existingHistory = Array.isArray(submission.evaluationHistory) ? submission.evaluationHistory : [];
-  const updatedHistory = [...existingHistory, auditEntry];
-
   const updatedPayload = {
     ...submission,
     submissionId,
@@ -581,7 +565,6 @@ export const saveEvaluation = async (submissionId, {
     lastEvaluatedAt: now,
     lastEvaluatedBy: actorName,
     lastEvaluatedByUid: actorUid,
-    evaluationHistory: updatedHistory,
     evaluationVersion: Number(submission.evaluationVersion || 0) + 1,
     updatedAt: now
   };
@@ -641,7 +624,6 @@ export const saveEvaluation = async (submissionId, {
           lastEvaluatedAt: nextPayload.lastEvaluatedAt,
           lastEvaluatedBy: nextPayload.lastEvaluatedBy,
           lastEvaluatedByUid: nextPayload.lastEvaluatedByUid,
-          evaluationHistory: nextPayload.evaluationHistory,
           evaluationVersion: nextPayload.evaluationVersion,
           updatedAt: nextPayload.updatedAt
         });
@@ -979,25 +961,12 @@ export const unpublishSubmissionResult = async (submissionId, evaluator = {}) =>
   const actorName = evaluator.name || evaluator.fullName || evaluator.email || 'Admin';
 
   const now = new Date().toISOString();
-  const auditEntry = {
-    auditId: `audit_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
-    timestamp: now,
-    evaluatorUid: actorUid,
-    evaluatorName: actorName,
-    action: 'result_unpublished',
-    isPublished: false
-  };
-
-  const existingHistory = Array.isArray(submission?.evaluationHistory) ? submission.evaluationHistory : [];
-  const updatedHistory = [...existingHistory, auditEntry];
-
   const updatedPayload = {
     ...(submission || {}),
     submissionId,
     isPublished: false,
     publicationStatus: 'unpublished',
-    unpublishedAt: now,
-    evaluationHistory: updatedHistory
+    unpublishedAt: now
   };
 
   try {

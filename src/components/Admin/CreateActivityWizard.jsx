@@ -29,6 +29,7 @@ export default function CreateActivityWizard({
   user,
   profileData,
   onClose,
+  onReturnToDashboard,
   initialActivity = null
 }) {
   const isEditMode = Boolean(initialActivity);
@@ -769,7 +770,7 @@ export default function CreateActivityWizard({
                 activityData={formData}
                 user={user}
                 isOwner={isOwner}
-                onClose={onClose}
+                onClose={onReturnToDashboard || onClose}
                 isEditMode={wasPublishedInitially}
               />
             ) : (
