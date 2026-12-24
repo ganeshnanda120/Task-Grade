@@ -4,7 +4,11 @@ import {
   DEFAULT_ADMIN_PERMISSIONS,
   hasAnyPermissionEnabled
 } from '../../services/activityPermissionService';
-import { copyTextToClipboard, createAdminInvitation } from '../../services/invitationService';
+import {
+  buildInvitationAdminEntries,
+  copyTextToClipboard,
+  createAdminInvitation
+} from '../../services/invitationService';
 
 export default function AdminInviteModal({
   activityId,
@@ -12,15 +16,20 @@ export default function AdminInviteModal({
   user,
   profileData,
   onClose,
-  onInviteCreated
+  onInviteCreated,
+  initialPermissions = null
 }) {
   const [invitedName, setInvitedName] = useState('');
-  const [permissions, setPermissions] = useState({ ...DEFAULT_ADMIN_PERMISSIONS });
+  const [permissions, setPermissions] = useState(() => ({
+    ...DEFAULT_ADMIN_PERMISSIONS,
+    ...(initialPermissions || {})
+  }));
 
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState('');
   const [generatedResult, setGeneratedResult] = useState(null);
-  const [copied, setCopied] = useState(false);
+  const [sessionInvites, setSessionInvites] = useState([]);
+  const [copiedId, setCopiedId] = useState('');
 
   const togglePermission = (key) => {
     setError('');
@@ -61,6 +70,13 @@ export default function AdminInviteModal({
       });
 
       setGeneratedResult(result);
+      const resInvId = result?.invitation?.invitationId || result?.invitation?.tokenHash || `inv_${Date.now()}`;
+      setSessionInvites((prev) => {
+        const filtered = prev.filter(
+          (item) => (item?.invitation?.invitationId || item?.invitation?.tokenHash) !== resInvId
+        );
+        return [...filtered, result];
+      });
       if (onInviteCreated) {
         onInviteCreated(result);
       }
@@ -71,12 +87,12 @@ export default function AdminInviteModal({
     }
   };
 
-  const handleCopyUrl = async () => {
-    if (!generatedResult?.inviteUrl) return;
-    const copiedOk = await copyTextToClipboard(generatedResult.inviteUrl);
+  const handleCopyUrl = async (urlToCopy, targetId = 'primary') => {
+    if (!urlToCopy) return;
+    const copiedOk = await copyTextToClipboard(urlToCopy);
     if (copiedOk) {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 3000);
+      setCopiedId(targetId);
+      setTimeout(() => setCopiedId(''), 3000);
     }
   };
 
@@ -84,7 +100,7 @@ export default function AdminInviteModal({
     setInvitedName('');
     setPermissions({ ...DEFAULT_ADMIN_PERMISSIONS });
     setGeneratedResult(null);
-    setCopied(false);
+    setCopiedId('');
     setError('');
   };
 
@@ -119,63 +135,111 @@ export default function AdminInviteModal({
 
           {generatedResult ? (
             <div className="invite-success-panel fade-in">
-              <div className="invite-success-banner">
-                <div className="invite-success-icon">✓</div>
-                <div>
-                  <h4 className="m-0 font-bold text-dark text-sm">
-                    {generatedResult.reused
-                      ? `Shared Invitation Link Updated for ${generatedResult.invitation.invitedName}`
-                      : `Invitation Link Ready for ${generatedResult.invitation.invitedName}`}
-                  </h4>
-                  <p className="text-xs text-muted m-0 mt-1">
-                    {generatedResult.reused
-                      ? 'Same permissions detected — sharing the same link for these admins.'
-                      : 'Link bound to this activity. Copy and share it with the admin.'}
-                  </p>
-                </div>
-              </div>
+              {(() => {
+                const groups = sessionInvites.length > 0 ? sessionInvites : [generatedResult];
+                const allAdminEntries = groups.flatMap((grp) =>
+                  buildInvitationAdminEntries(grp.invitation, grp.inviteUrl)
+                );
+                const totalAdmins = allAdminEntries.length;
 
-              <div className="form-group mt-4 mb-3">
-                <label className="form-label text-xs font-bold">Admin Invitation Link</label>
-                <div className="share-input-group">
-                  <input
-                    type="text"
-                    className="form-input share-url-input"
-                    value={generatedResult.inviteUrl}
-                    onClick={(e) => e.target.select()}
-                    readOnly
-                  />
-                  <button
-                    type="button"
-                    className={`btn ${copied ? 'btn-success' : 'btn-primary'} btn-sm`}
-                    onClick={handleCopyUrl}
-                  >
-                    {copied ? '✓ Copied!' : 'Copy Link'}
-                  </button>
-                </div>
-                <span className="field-hint text-xs text-muted mt-1 block">
-                  Active according to the assigned permission lifecycle
-                </span>
-              </div>
+                return (
+                  <>
+                    <div className="invite-success-banner">
+                      <div className="invite-success-icon">✓</div>
+                      <div>
+                        <h4 className="m-0 font-bold text-dark text-sm">
+                          {totalAdmins > 1
+                            ? `Invitation Links & ${totalAdmins} Invited Admins Ready`
+                            : 'Invitation Link Ready'}
+                        </h4>
+                        <p className="text-xs text-muted m-0 mt-1">
+                          {groups.some((g) => g.reused)
+                            ? 'Admins with identical permissions share the same link. Each admin and their permissions are listed separately below.'
+                            : 'Link bound to this activity. Copy and share it with each admin.'}
+                        </p>
+                      </div>
+                    </div>
 
-              <div className="granted-perms-summary">
-                <span className="text-xs font-bold text-dark block mb-2">
-                  Permissions for {generatedResult.invitation.invitedName}:
-                </span>
-                <div className="perm-pills-wrap">
-                  {ACTIVITY_PERMISSION_LIST.map((p) => {
-                    const isOn = generatedResult.invitation.permissions?.[p.key] === true;
-                    return (
-                      <span
-                        key={p.key}
-                        className={`perm-status-pill ${isOn ? 'on' : 'off'}`}
-                      >
-                        {isOn ? '✓' : '✕'} {p.label}: {isOn ? 'ON' : 'OFF'}
+                    {/* Per-group invitation link(s) */}
+                    <div className="flex flex-col gap-3 mt-4 mb-3">
+                      {groups.map((grp, grpIdx) => {
+                        const grpId = grp?.invitation?.invitationId || grp?.invitation?.tokenHash || `grp_${grpIdx}`;
+                        const grpEntries = buildInvitationAdminEntries(grp.invitation, grp.inviteUrl);
+                        return (
+                          <div key={grpId} className="form-group m-0">
+                            <label className="form-label text-xs font-bold">
+                              {groups.length > 1 ? `Admin Invitation Link ${grpIdx + 1}` : 'Admin Invitation Link'}
+                              {grpEntries.length > 1 && (
+                                <span className="text-muted font-normal ml-1">
+                                  (Shared by {grpEntries.length} admins with identical permissions)
+                                </span>
+                              )}
+                            </label>
+                            <div className="share-input-group">
+                              <input
+                                type="text"
+                                className="form-input share-url-input"
+                                value={grp.inviteUrl}
+                                onClick={(e) => e.target.select()}
+                                readOnly
+                              />
+                              <button
+                                type="button"
+                                className={`btn ${copiedId === grpId ? 'btn-success' : 'btn-primary'} btn-sm`}
+                                onClick={() => handleCopyUrl(grp.inviteUrl, grpId)}
+                              >
+                                {copiedId === grpId ? '✓ Copied!' : 'Copy Link'}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                      <span className="field-hint text-xs text-muted block">
+                        Active according to the assigned permission lifecycle
                       </span>
-                    );
-                  })}
-                </div>
-              </div>
+                    </div>
+
+                    {/* Individual Admin Entries with their own Permissions */}
+                    <div className="granted-perms-summary">
+                      <span className="text-xs font-bold text-dark block mb-2">
+                        Invited Admins ({allAdminEntries.length})
+                      </span>
+                      <div className="flex flex-col gap-2">
+                        {allAdminEntries.map((admEntry, idx) => (
+                          <div
+                            key={admEntry.id || idx}
+                            className="p-2.5 bg-light border rounded-lg"
+                          >
+                            <div className="flex-between align-center flex-wrap gap-2 mb-2">
+                              <strong className="text-xs font-bold text-dark">
+                                Admin {idx + 1} – {admEntry.name}
+                              </strong>
+                              {groups.length > 1 && (
+                                <span className="text-xxs text-muted">
+                                  Link {groups.findIndex((g) => (g?.invitation?.invitationId || g?.invitation?.tokenHash) === admEntry.invitationId) + 1}
+                                </span>
+                              )}
+                            </div>
+                            <div className="perm-pills-wrap">
+                              {ACTIVITY_PERMISSION_LIST.map((p) => {
+                                const isOn = admEntry.permissions?.[p.key] === true;
+                                return (
+                                  <span
+                                    key={p.key}
+                                    className={`perm-status-pill ${isOn ? 'on' : 'off'}`}
+                                  >
+                                    {isOn ? '✓' : '✕'} {p.label}: {isOn ? 'ON' : 'OFF'}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </>
+                );
+              })()}
 
               <div className="modal-footer-bar flex-between gap-2 pt-4 mt-4 border-top">
                 <button

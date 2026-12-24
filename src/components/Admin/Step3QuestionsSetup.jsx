@@ -1071,7 +1071,7 @@ export default function Step3QuestionsSetup({
                 <div className="part-header-card">
                   <div className="part-header-left">
                     <h3 className="part-name-text">
-                      {part.title || `Part ${pIdx + 1}`}
+                      {parts.length > 1 ? (part.title || `Part ${pIdx + 1}`) : (formData.subject?.trim() || formData.title || 'Questions')}
                       <span className="part-q-count"> ({getQuestionCountText(qCount)})</span>
                     </h3>
                   </div>
@@ -1421,7 +1421,9 @@ export default function Step3QuestionsSetup({
                       <div className="preview-part-banner mb-4">
                         <div className="flex-between align-center flex-wrap gap-2">
                           <h4 className="font-bold text-dark text-base m-0">
-                            {activePart?.title || `Part ${previewActivePartIdx + 1}`}
+                            {currentPartsList.length > 1 || partMode === 'sections'
+                              ? (activePart?.title || `Part ${previewActivePartIdx + 1}`)
+                              : (formData.subject?.trim() || formData.title || 'Questions')}
                           </h4>
                           {activePart?.partTotalMarks && (
                             <span className="badge badge-primary text-xs">

@@ -136,6 +136,61 @@ export const getPermissionsSignature = (permissions) => {
   ].join('-');
 };
 
+export const buildInvitationAdminEntries = (invitation, inviteUrl = '') => {
+  if (!invitation || typeof invitation !== 'object') return [];
+  const invId = invitation.invitationId || invitation.tokenHash || '';
+  const defaultPerms = normalizeAdminPermissions(invitation.permissions || {});
+  const resolvedUrl = inviteUrl || invitation.inviteUrl || '';
+
+  if (Array.isArray(invitation.invitedAdmins) && invitation.invitedAdmins.length > 0) {
+    const seen = new Set();
+    return invitation.invitedAdmins
+      .map((entry, idx) => {
+        const name = String(entry?.name || '').trim();
+        if (!name) return null;
+        const lower = name.toLowerCase();
+        if (seen.has(lower)) return null;
+        seen.add(lower);
+        return {
+          id: entry.id || `${invId}_adm_${idx}`,
+          name,
+          permissions: normalizeAdminPermissions(entry.permissions || defaultPerms),
+          invitationId: entry.invitationId || invId,
+          inviteUrl: resolvedUrl
+        };
+      })
+      .filter(Boolean);
+  }
+
+  const rawNames =
+    Array.isArray(invitation.invitedNames) && invitation.invitedNames.length > 0
+      ? invitation.invitedNames
+      : (invitation.invitedName
+          ? String(invitation.invitedName)
+              .split(',')
+              .map((n) => n.trim())
+              .filter(Boolean)
+          : []);
+
+  const seen = new Set();
+  return rawNames
+    .map((rawName, idx) => {
+      const name = String(rawName || '').trim();
+      if (!name) return null;
+      const lower = name.toLowerCase();
+      if (seen.has(lower)) return null;
+      seen.add(lower);
+      return {
+        id: `${invId}_adm_${idx}`,
+        name,
+        permissions: defaultPerms,
+        invitationId: invId,
+        inviteUrl: resolvedUrl
+      };
+    })
+    .filter(Boolean);
+};
+
 export const countEnabledPermissions = (permissions) => {
   const norm = normalizeAdminPermissions(permissions);
   return (
@@ -320,7 +375,8 @@ const normalizeInvitationRecord = (data, source = 'primary', fallbackId = '') =>
   if (!invitationId) return null;
   const nowMs = Date.now();
   const status = data.status || 'pending';
-  const isExpired = status === 'pending' && Number(data.expiresAtMs || 0) <= nowMs;
+  const expiresAtMs = Number(data.expiresAtMs || 0);
+  const isExpired = status === 'pending' && expiresAtMs > 0 && expiresAtMs <= nowMs;
   return {
     ...data,
     invitationId,
@@ -343,8 +399,23 @@ const mergeInvitationLists = (...lists) => {
       byId.set(item.invitationId, item);
       return;
     }
-    if (item.status === prev.status && item._source === 'primary') {
-      byId.set(item.invitationId, item);
+    if (item.status === prev.status) {
+      const prevEntries = buildInvitationAdminEntries(prev);
+      const itemEntries = buildInvitationAdminEntries(item);
+      const bestEntries = itemEntries.length >= prevEntries.length ? itemEntries : prevEntries;
+      const bestNames = bestEntries.map((e) => e.name);
+      const preferred = item._source === 'primary' ? item : prev;
+      byId.set(item.invitationId, {
+        ...preferred,
+        invitedAdmins: bestEntries.map(({ id, name, permissions, invitationId }) => ({
+          id,
+          name,
+          permissions,
+          invitationId
+        })),
+        invitedNames: bestNames.length > 0 ? bestNames : (preferred.invitedNames || prev.invitedNames),
+        invitedName: bestNames.length > 0 ? bestNames.join(', ') : (preferred.invitedName || prev.invitedName)
+      });
     }
   });
   return Array.from(byId.values()).sort(
@@ -533,9 +604,27 @@ export const createAdminInvitation = async ({
     const hasName = prevNames.some((n) => n.toLowerCase() === cleanName.toLowerCase());
     const nextNames = hasName ? prevNames : [...prevNames, cleanName];
     const nextInvitedName = nextNames.join(', ');
+    const prevAdminEntries = buildInvitationAdminEntries(existingSamePerm);
+    const nextAdminEntries = hasName
+      ? prevAdminEntries
+      : [
+          ...prevAdminEntries,
+          {
+            id: `${existingSamePerm.tokenHash}_adm_${prevAdminEntries.length}`,
+            name: cleanName,
+            permissions: normalizedPermissions,
+            invitationId: existingSamePerm.tokenHash
+          }
+        ];
     const updatedFields = sanitizeFirestorePayload({
       invitedNames: nextNames,
       invitedName: nextInvitedName,
+      invitedAdmins: nextAdminEntries.map(({ id, name, permissions: admPerms, invitationId: admInvId }) => ({
+        id,
+        name,
+        permissions: admPerms,
+        invitationId: admInvId
+      })),
       permissionsSignature: permSig,
       permissionCount: permCount
     });
@@ -626,6 +715,14 @@ export const createAdminInvitation = async ({
     ownerEmail: ownerUser.email || ownerProfile?.email || '',
     invitedName: cleanName,
     invitedNames: [cleanName],
+    invitedAdmins: [
+      {
+        id: `${tokenHash}_adm_0`,
+        name: cleanName,
+        permissions: normalizedPermissions,
+        invitationId: tokenHash
+      }
+    ],
     invitedEmail: cleanEmail,
     invitedEmailLower: cleanEmailLower,
     permissions: normalizedPermissions,
@@ -1423,6 +1520,74 @@ export const updateAdditionalAdminPermissions = async (
   invalidateAdminActivitiesCache(targetAdminUid);
   invalidateAdminActivitiesCache(ownerUser.uid);
   return cleanResult;
+};
+
+/**
+ * Updates an accepted additional admin's display name and permissions (Owner only).
+ */
+export const updateAdditionalAdminDetails = async (
+  activityId,
+  targetAdminUid,
+  newName,
+  newPermissions,
+  ownerUser
+) => {
+  if (!activityId || !targetAdminUid || !ownerUser?.uid) {
+    throw new Error('Activity ID, target admin UID, and Owner authentication are required.');
+  }
+  const trimmedName = String(newName || '').trim();
+  if (!trimmedName) {
+    throw new Error('Admin name is required.');
+  }
+  const normalized = normalizeAdminPermissions(newPermissions);
+  const now = new Date().toISOString();
+  const actRef = doc(db, 'activities', activityId);
+
+  const updatedActivity = await runTransaction(db, async (tx) => {
+    const actSnap = await tx.get(actRef);
+    if (!actSnap.exists()) {
+      throw new Error('Activity not found.');
+    }
+    const activity = actSnap.data();
+    const ownerUid = getActivityOwnerUid(activity);
+    if (!isActivityOwner(activity, ownerUser.uid)) {
+      throw new Error('Unauthorized: Only the Primary Admin / Owner can edit admin details.');
+    }
+    if (targetAdminUid === ownerUid) {
+      throw new Error('Cannot alter Primary Admin / Owner privileges.');
+    }
+    const existingAdmins = Array.isArray(activity.admins) ? activity.admins : [];
+    const nextAdmins = existingAdmins.map((a) =>
+      a && a.uid === targetAdminUid
+        ? { ...a, name: trimmedName, permissions: normalized, updatedAt: now }
+        : a
+    );
+    const nextAdminPermissions = {
+      ...(activity.adminPermissions || {}),
+      [targetAdminUid]: normalized
+    };
+    tx.update(actRef, {
+      admins: nextAdmins,
+      adminPermissions: nextAdminPermissions,
+      updatedAt: now
+    });
+    return {
+      ...activity,
+      activityId,
+      admins: nextAdmins,
+      adminPermissions: nextAdminPermissions,
+      updatedAt: now
+    };
+  });
+
+  try {
+    localStorage.setItem(`quizora_activity_${activityId}`, JSON.stringify(updatedActivity));
+  } catch {
+    // Ignore
+  }
+  invalidateAdminActivitiesCache(targetAdminUid);
+  invalidateAdminActivitiesCache(ownerUser.uid);
+  return updatedActivity;
 };
 
 /**

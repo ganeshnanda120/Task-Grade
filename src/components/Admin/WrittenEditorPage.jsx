@@ -261,6 +261,7 @@ export default function WrittenEditorPage({
   };
 
   const partTitle = part?.title || `Part ${partIndex + 1}`;
+  const showPartBadge = formData?.partMode === 'sections' || (formData?.parts || []).length > 1;
 
   return (
     <div className="fullscreen-mcq-editor-page fade-in">
@@ -289,7 +290,7 @@ export default function WrittenEditorPage({
                   Section: {sectionName}
                 </span>
               )}
-              <span className="badge-part-name">Part: {partTitle}</span>
+              {showPartBadge && <span className="badge-part-name">Part: {partTitle}</span>}
             </div>
             <h1 className="mcq-page-title" style={{ margin: 0, padding: 0, lineHeight: '1.2' }}>
               {editingQuestionIndex !== null ? 'Edit Written' : 'Add New Written'}

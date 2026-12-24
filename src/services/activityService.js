@@ -231,6 +231,8 @@ const BASIC_INFO_KEYS = [
   'partNavigationMode',
   'isMultiPart',
   'timeConfiguration',
+  'individualQuestionMode',
+  'questionTimeSeconds',
   'duration',
   'password',
   'participantLimit',

@@ -32,7 +32,7 @@ export default function MCQEditorPage({
   const [negativeMark, setNegativeMark] = useState(
     questionToEdit?.negativeMark !== undefined && questionToEdit?.negativeMark !== null
       ? String(questionToEdit.negativeMark)
-      : (formData.negativeMarkValue || '0.25')
+      : (autoGradeMCQ ? (formData.negativeMarkValue || '0.25') : '')
   );
 
   // Allow selecting multiple correct options toggle state
@@ -85,7 +85,7 @@ export default function MCQEditorPage({
   const resetFormState = () => {
     setQuestionText('');
     setMarks('');
-    setNegativeMark(formData.negativeMarkValue || '0.25');
+    setNegativeMark(autoGradeMCQ ? (formData.negativeMarkValue || '0.25') : '');
     setOptions(['', '']);
     setCorrectOptionIndices([0]);
     setAllowMultipleChoices(!!formData.allowMultipleChoices);
@@ -357,6 +357,7 @@ export default function MCQEditorPage({
   };
 
   const partTitle = part?.title || `Part ${partIndex + 1}`;
+  const showPartBadge = formData?.partMode === 'sections' || (formData?.parts || []).length > 1;
 
   return (
     <div className="fullscreen-mcq-editor-page fade-in">
@@ -385,7 +386,7 @@ export default function MCQEditorPage({
                   Section: {sectionName}
                 </span>
               )}
-              <span className="badge-part-name">Part: {partTitle}</span>
+              {showPartBadge && <span className="badge-part-name">Part: {partTitle}</span>}
             </div>
             <h1 className="mcq-page-title" style={{ margin: 0, padding: 0, lineHeight: '1.2' }}>
               {editingQuestionIndex !== null ? 'Edit MCQ' : 'Add New MCQ'}

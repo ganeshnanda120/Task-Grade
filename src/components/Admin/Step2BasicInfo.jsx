@@ -8,9 +8,44 @@ import {
 } from '../../utils/examMonitoringUtils';
 
 const TIME_CONFIG_OPTIONS = [
-  { id: 'individual_question', label: 'Individual question time' },
-  { id: 'no_limit', label: 'No time limit until final date' }
+  { id: 'individual_question', label: 'Individual question time', infoKey: 'individualQuestionTime' },
+  { id: 'no_limit', label: 'No time limit until final date', infoKey: 'noLimit' }
 ];
+
+const INFO_POPUP_CONTENT = {
+  faceAndDevice: {
+    title: 'Face and Smart Device Detection',
+    description: 'Uses local on-device camera monitoring to detect multiple faces, missing/covered faces, and suspicious smart devices during the examination.'
+  },
+  restrictTabChange: {
+    title: 'Restrict Tab Change',
+    description: 'Monitors browser tab switches, window focus loss, and examination exits, and applies the configured action (re-register, restart, pause, or block).'
+  },
+  turnOffPaste: {
+    title: 'Turn Off Paste',
+    description: 'Prevents participants from pasting copied text into examination answer fields.'
+  },
+  individualQuestionTime: {
+    title: 'Individual question time',
+    description: 'The activity runs within a fixed start and end window, while each individual question has its own allotted duration (for example, 30 seconds per question). Participants can join anytime within the overall window and get the allotted time per question. You can choose sequential auto-advance or free navigation with simultaneous timers.'
+  },
+  noLimit: {
+    title: 'No time limit until final date',
+    description: 'Participants can answer and navigate freely across questions without a per-question countdown until the activity Ending Date & Time.'
+  },
+  autoGradeMCQ: {
+    title: 'Auto-grade MCQ',
+    description: 'Automatically calculates marks for correct Multiple Choice Question (MCQ) selections upon submission.'
+  },
+  enableNegativeMarking: {
+    title: 'Enable Negative Marking',
+    description: 'Deducts negative marks for incorrect MCQ answers. When Auto-grade MCQ is ON, you set the automatic deduction amount here; when Auto-grade MCQ is OFF, you set negative marks per question while creating MCQs.'
+  },
+  showPercentageScore: {
+    title: 'Show Percentage Score',
+    description: 'Calculates and displays the percentage score on the participant scorecard and results breakdown.'
+  }
+};
 
 const PURPOSE_OPTIONS = ['Exam', 'Assignment', 'Custom', 'Other'];
 
@@ -35,6 +70,24 @@ export default function Step2BasicInfo({
   const [editError, setEditError] = useState('');
   const [deleteConfirmIdx, setDeleteConfirmIdx] = useState(null);
   const [showCancelModal, setShowCancelModal] = useState(false);
+  const [showAddAdminModal, setShowAddAdminModal] = useState(false);
+  const [activeInfoKey, setActiveInfoKey] = useState(null);
+
+  const renderInfoButton = (infoKey) => (
+    <button
+      type="button"
+      className="btn-info-circle"
+      aria-label={`More info about ${INFO_POPUP_CONTENT[infoKey]?.title || 'setting'}`}
+      title="More info"
+      onClick={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setActiveInfoKey(infoKey);
+      }}
+    >
+      i
+    </button>
+  );
 
   // Sections / Groups state
   const partMode = formData.partMode || 'parts'; // 'parts' | 'sections'
@@ -564,6 +617,20 @@ export default function Step2BasicInfo({
       newErrors.examMonitoringPause = monitoringCheck.error;
     }
 
+    if (formData.enableNegativeMarking && formData.autoGradeMCQ) {
+      const negVal = Number(formData.negativeMarkValue);
+      if (formData.negativeMarkValue === '' || formData.negativeMarkValue === undefined || isNaN(negVal) || negVal <= 0) {
+        newErrors.negativeMarkValue = 'Please enter a valid positive negative-mark value for auto-graded MCQs.';
+      }
+    }
+
+    if (formData.timeConfiguration === 'individual_question') {
+      const qSec = Number(formData.questionTimeSeconds ?? 30);
+      if (isNaN(qSec) || qSec < 5) {
+        newErrors.questionTimeSeconds = 'Please enter at least 5 seconds per question.';
+      }
+    }
+
     setErrors(newErrors);
     return Object.keys(newErrors).length === 0;
   };
@@ -719,26 +786,42 @@ export default function Step2BasicInfo({
             <label className="form-label" htmlFor="adminName">
               Primary Admin Name <span className="req-star">*</span>
             </label>
-            <input
-              type="text"
-              id="adminName"
-              className="form-input"
-              value={formData.adminName || ''}
-              onChange={(e) => handleInputChange('adminName', e.target.value)}
-              disabled={!isOwner || !canEditBasicInfo}
-              required
-            />
+            <div className="primary-admin-input-row">
+              <input
+                type="text"
+                id="adminName"
+                className="form-input"
+                value={formData.adminName || ''}
+                onChange={(e) => handleInputChange('adminName', e.target.value)}
+                disabled={!isOwner || !canEditBasicInfo}
+                required
+              />
+              {isOwner && (
+                <button
+                  type="button"
+                  className="btn-add-admin-plus-box"
+                  onClick={() => setShowAddAdminModal(true)}
+                  title="Add More Admin Name"
+                  aria-label="Add More Admin Name"
+                >
+                  +
+                </button>
+              )}
+            </div>
           </div>
         </div>
         </fieldset>
 
-        {/* Admin Names & Add More Admin Name Button directly below Primary Admin */}
+        {/* Admin Names roster & invitation modal */}
         <AdminNamesSection
           activityId={activityId}
           activityData={formData}
           user={user}
           profileData={profileData}
           onActivityRosterUpdated={onActivityRosterUpdated}
+          externalShowInviteModal={showAddAdminModal}
+          onCloseExternalInviteModal={() => setShowAddAdminModal(false)}
+          hideBottomAddButton={true}
         />
 
         <fieldset disabled={!canEditBasicInfo} className="basic-info-fieldset mt-4">
@@ -823,11 +906,11 @@ export default function Step2BasicInfo({
       </div>
 
       <fieldset disabled={!canEditBasicInfo} className="basic-info-fieldset">
-      {/* Main Start and End Time Schedule */}
+      {/* Activity Schedule & Time & Attempt Rules (Same Card, Distinct Headings) */}
       <div className="form-card-section">
-        <h3 className="section-subtitle">Main Activity Schedule</h3>
+        <h3 className="section-subtitle">Activity Schedule</h3>
         <p className="field-hint schedule-field-hint">
-          Main activity schedule controls overall availability. Individual part times (if configured) must fall inside this schedule.
+          Activity schedule controls overall availability. Individual part times (if configured) must fall inside this schedule.
         </p>
 
         <div className="main-schedule-row">
@@ -861,6 +944,89 @@ export default function Step2BasicInfo({
               required
             />
             {errors.endTime && <span className="field-error-text">{errors.endTime}</span>}
+          </div>
+        </div>
+
+        <div className="time-attempt-rules-section">
+          <h3 className="section-subtitle">Time & Attempt Rules</h3>
+
+          <div className="time-config-options">
+            {TIME_CONFIG_OPTIONS.map((opt) => (
+              <div key={opt.id} className="mb-2">
+                <label className="radio-option-card radio-option-with-info">
+                  <div className="flex-align-center gap-2">
+                    <input
+                      type="radio"
+                      name="timeConfiguration"
+                      value={opt.id}
+                      checked={formData.timeConfiguration === opt.id}
+                      onChange={(e) => handleInputChange('timeConfiguration', e.target.value)}
+                    />
+                    <span className="radio-label text-dark text-sm">
+                      <strong>{opt.label}</strong>
+                    </span>
+                  </div>
+                  {renderInfoButton(opt.infoKey)}
+                </label>
+
+                {opt.id === 'individual_question' && formData.timeConfiguration === 'individual_question' && (
+                  <div className="individual-question-suboptions mt-2 p-3 bg-light rounded border">
+                    <div className="form-group mb-3">
+                      <label className="form-label text-xs font-semibold" htmlFor="questionTimeSeconds">
+                        Time Allotted per Question (Seconds) <span className="req-star">*</span>
+                      </label>
+                      <input
+                        type="number"
+                        id="questionTimeSeconds"
+                        className="form-input mcq-marks-input"
+                        min="5"
+                        step="1"
+                        placeholder="30"
+                        value={formData.questionTimeSeconds ?? 30}
+                        onChange={(e) => handleInputChange('questionTimeSeconds', e.target.value === '' ? '' : Number(e.target.value))}
+                      />
+                      {errors.questionTimeSeconds && (
+                        <span className="field-error-text mt-1 block">{errors.questionTimeSeconds}</span>
+                      )}
+                    </div>
+
+                    <div className="radio-options-vertical">
+                      <label className="radio-option-card mb-2">
+                        <input
+                          type="radio"
+                          name="individualQuestionMode"
+                          value="sequential"
+                          checked={(formData.individualQuestionMode || 'sequential') === 'sequential'}
+                          onChange={(e) => handleInputChange('individualQuestionMode', e.target.value)}
+                        />
+                        <span className="radio-label text-dark text-xs">
+                          <strong>Solve questions sequentially</strong>
+                          <span className="text-muted block mt-0.5">
+                            Automatically moves to the next question when time expires. After the overall activity ends, participants can view previous answers without modifying them.
+                          </span>
+                        </span>
+                      </label>
+
+                      <label className="radio-option-card">
+                        <input
+                          type="radio"
+                          name="individualQuestionMode"
+                          value="allow_navigation"
+                          checked={formData.individualQuestionMode === 'allow_navigation'}
+                          onChange={(e) => handleInputChange('individualQuestionMode', e.target.value)}
+                        />
+                        <span className="radio-label text-dark text-xs">
+                          <strong>Allow navigation without solving the previous question</strong>
+                          <span className="text-muted block mt-0.5">
+                            Moving to the next question shows a pop-up warning that timers for both current and previous questions will run simultaneously.
+                          </span>
+                        </span>
+                      </label>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ))}
           </div>
         </div>
       </div>
@@ -1511,29 +1677,7 @@ export default function Step2BasicInfo({
         )}
       </div>
 
-      {/* Time & Attempt Rules */}
-      <div className="form-card-section">
-        <h3 className="section-subtitle">Time & Attempt Rules</h3>
-
-        <div className="time-config-options">
-          {TIME_CONFIG_OPTIONS.map((opt) => (
-            <label key={opt.id} className="radio-option-card mb-2">
-              <input
-                type="radio"
-                name="timeConfiguration"
-                value={opt.id}
-                checked={formData.timeConfiguration === opt.id}
-                onChange={(e) => handleInputChange('timeConfiguration', e.target.value)}
-              />
-              <span className="radio-label text-dark text-sm">
-                <strong>{opt.label}</strong>
-              </span>
-            </label>
-          ))}
-        </div>
-      </div>
-
-      {/* SINGLE CARD: EXAM MONITORING & RESTRICTIONS (Below Time & Attempt Rules, Above Access & Participant Controls) */}
+      {/* SINGLE CARD: EXAM MONITORING & RESTRICTIONS (Below Activity Schedule, Above Access & Participant Controls) */}
       {(() => {
         const monitoring = normalizeExamMonitoring(formData.examMonitoring);
         const updateMonitoring = (patch) => {
@@ -1577,22 +1721,27 @@ export default function Step2BasicInfo({
           <div className="form-card-section exam-monitoring-card">
             <h3 className="section-subtitle mb-3">Exam Monitoring &amp; Restrictions</h3>
 
-            {/* Face Detection & Smart Device Detection */}
+            {/* Face and Smart Device Detection */}
             <div className="monitoring-item-block">
               <div className="toggle-switch-row">
                 <div className="toggle-info">
-                  <span className="toggle-title"><strong>Face Detection &amp; Smart Device Detection</strong></span>
+                  <span className="toggle-title">
+                    <strong>Face and Smart Device Detection</strong>
+                  </span>
                 </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={monitoring.faceAndDeviceDetection}
-                  className={`btn-onoff-toggle ${monitoring.faceAndDeviceDetection ? 'on' : 'off'}`}
-                  onClick={() => updateMonitoring({ faceAndDeviceDetection: !monitoring.faceAndDeviceDetection })}
-                >
-                  <span className="onoff-text">{monitoring.faceAndDeviceDetection ? 'ON' : 'OFF'}</span>
-                  <span className="onoff-slider"></span>
-                </button>
+                <div className="toggle-right-controls">
+                  {renderInfoButton('faceAndDevice')}
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={monitoring.faceAndDeviceDetection}
+                    className={`btn-onoff-toggle ${monitoring.faceAndDeviceDetection ? 'on' : 'off'}`}
+                    onClick={() => updateMonitoring({ faceAndDeviceDetection: !monitoring.faceAndDeviceDetection })}
+                  >
+                    <span className="onoff-text">{monitoring.faceAndDeviceDetection ? 'ON' : 'OFF'}</span>
+                    <span className="onoff-slider"></span>
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -1600,26 +1749,31 @@ export default function Step2BasicInfo({
             <div className="monitoring-item-block pt-3 border-top">
               <div className="toggle-switch-row">
                 <div className="toggle-info">
-                  <span className="toggle-title"><strong>Restrict Tab Change</strong></span>
+                  <span className="toggle-title">
+                    <strong>Restrict Tab Change</strong>
+                  </span>
                 </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={monitoring.restrictTabChange}
-                  className={`btn-onoff-toggle ${monitoring.restrictTabChange ? 'on' : 'off'}`}
-                  onClick={() => {
-                    const enabled = !monitoring.restrictTabChange;
-                    updateMonitoring({
-                      restrictTabChange: enabled,
-                      tabChangeAction: enabled
-                        ? (monitoring.tabChangeAction || TAB_CHANGE_ACTIONS.RESUME_EXISTING)
-                        : monitoring.tabChangeAction
-                    });
-                  }}
-                >
-                  <span className="onoff-text">{monitoring.restrictTabChange ? 'ON' : 'OFF'}</span>
-                  <span className="onoff-slider"></span>
-                </button>
+                <div className="toggle-right-controls">
+                  {renderInfoButton('restrictTabChange')}
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={monitoring.restrictTabChange}
+                    className={`btn-onoff-toggle ${monitoring.restrictTabChange ? 'on' : 'off'}`}
+                    onClick={() => {
+                      const enabled = !monitoring.restrictTabChange;
+                      updateMonitoring({
+                        restrictTabChange: enabled,
+                        tabChangeAction: enabled
+                          ? (monitoring.tabChangeAction || TAB_CHANGE_ACTIONS.RESUME_EXISTING)
+                          : monitoring.tabChangeAction
+                      });
+                    }}
+                  >
+                    <span className="onoff-text">{monitoring.restrictTabChange ? 'ON' : 'OFF'}</span>
+                    <span className="onoff-slider"></span>
+                  </button>
+                </div>
               </div>
 
               {monitoring.restrictTabChange && (
@@ -1701,18 +1855,23 @@ export default function Step2BasicInfo({
             <div className="monitoring-item-block pt-3 border-top">
               <div className="toggle-switch-row">
                 <div className="toggle-info">
-                  <span className="toggle-title"><strong>Turn Off Paste</strong></span>
+                  <span className="toggle-title">
+                    <strong>Turn Off Paste</strong>
+                  </span>
                 </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={monitoring.turnOffPaste}
-                  className={`btn-onoff-toggle ${monitoring.turnOffPaste ? 'on' : 'off'}`}
-                  onClick={() => updateMonitoring({ turnOffPaste: !monitoring.turnOffPaste })}
-                >
-                  <span className="onoff-text">{monitoring.turnOffPaste ? 'ON' : 'OFF'}</span>
-                  <span className="onoff-slider"></span>
-                </button>
+                <div className="toggle-right-controls">
+                  {renderInfoButton('turnOffPaste')}
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={monitoring.turnOffPaste}
+                    className={`btn-onoff-toggle ${monitoring.turnOffPaste ? 'on' : 'off'}`}
+                    onClick={() => updateMonitoring({ turnOffPaste: !monitoring.turnOffPaste })}
+                  >
+                    <span className="onoff-text">{monitoring.turnOffPaste ? 'ON' : 'OFF'}</span>
+                    <span className="onoff-slider"></span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -1764,44 +1923,52 @@ export default function Step2BasicInfo({
         {/* 1. Auto-Grade MCQ Toggle */}
         <div className="toggle-switch-row mb-3">
           <div className="toggle-info">
-            <span className="toggle-title">Auto-grade Multiple Choice Questions (MCQ)</span>
-            <span className="toggle-desc">Automatically calculate marks for correct MCQ selections upon submission.</span>
+            <span className="toggle-title">
+              <strong>Auto-grade MCQ</strong>
+            </span>
           </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={!!formData.autoGradeMCQ}
-            className={`btn-onoff-toggle ${formData.autoGradeMCQ ? 'on' : 'off'}`}
-            onClick={() => handleInputChange('autoGradeMCQ', !formData.autoGradeMCQ)}
-          >
-            <span className="onoff-text">{formData.autoGradeMCQ ? 'ON' : 'OFF'}</span>
-            <span className="onoff-slider"></span>
-          </button>
+          <div className="toggle-right-controls">
+            {renderInfoButton('autoGradeMCQ')}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={!!formData.autoGradeMCQ}
+              className={`btn-onoff-toggle ${formData.autoGradeMCQ ? 'on' : 'off'}`}
+              onClick={() => handleInputChange('autoGradeMCQ', !formData.autoGradeMCQ)}
+            >
+              <span className="onoff-text">{formData.autoGradeMCQ ? 'ON' : 'OFF'}</span>
+              <span className="onoff-slider"></span>
+            </button>
+          </div>
         </div>
 
-        {/* 2. Negative Marking (-ve Marking) */}
+        {/* 2. Enable Negative Marking */}
         <div className="toggle-switch-row mb-3 pt-3 border-top">
           <div className="toggle-info">
-            <span className="toggle-title">Enable Negative Marking (-ve Marking)</span>
-            <span className="toggle-desc">Deduct marks for incorrect MCQ answers.</span>
+            <span className="toggle-title">
+              <strong>Enable Negative Marking</strong>
+            </span>
           </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={!!formData.enableNegativeMarking}
-            className={`btn-onoff-toggle ${formData.enableNegativeMarking ? 'on' : 'off'}`}
-            onClick={() => handleInputChange('enableNegativeMarking', !formData.enableNegativeMarking)}
-          >
-            <span className="onoff-text">{formData.enableNegativeMarking ? 'ON' : 'OFF'}</span>
-            <span className="onoff-slider"></span>
-          </button>
+          <div className="toggle-right-controls">
+            {renderInfoButton('enableNegativeMarking')}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={!!formData.enableNegativeMarking}
+              className={`btn-onoff-toggle ${formData.enableNegativeMarking ? 'on' : 'off'}`}
+              onClick={() => handleInputChange('enableNegativeMarking', !formData.enableNegativeMarking)}
+            >
+              <span className="onoff-text">{formData.enableNegativeMarking ? 'ON' : 'OFF'}</span>
+              <span className="onoff-slider"></span>
+            </button>
+          </div>
         </div>
 
-        {formData.enableNegativeMarking && (
+        {formData.enableNegativeMarking && formData.autoGradeMCQ && (
           <div className="negative-marking-inputs p-3 bg-light rounded mb-3 border">
             <div className="form-group mb-0">
               <label className="form-label text-xs font-semibold">
-                Negative Marks per Wrong Answer (e.g. 0.25, 0.5, 1.0)
+                Negative Marks per Wrong Answer (e.g. 0.25, 0.5, 1.0) <span className="req-star">*</span>
               </label>
               <input
                 type="text"
@@ -1816,29 +1983,66 @@ export default function Step2BasicInfo({
                   }
                 }}
               />
+              {errors.negativeMarkValue && (
+                <span className="field-error-text mt-1 block">{errors.negativeMarkValue}</span>
+              )}
             </div>
           </div>
+        )}
+
+        {formData.enableNegativeMarking && !formData.autoGradeMCQ && (
+          <p className="text-xs text-muted mb-3">
+            Auto-grade MCQ is OFF — negative marks will be entered per question when creating MCQs.
+          </p>
         )}
 
         {/* 3. Show Percentage */}
         <div className="toggle-switch-row pt-3 border-top">
           <div className="toggle-info">
-            <span className="toggle-title">Show Percentage Score</span>
-            <span className="toggle-desc">Calculate and display percentage score on student scorecard and results breakdown.</span>
+            <span className="toggle-title">
+              <strong>Show Percentage Score</strong>
+            </span>
           </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={!!formData.showPercentageScore}
-            className={`btn-onoff-toggle ${formData.showPercentageScore ? 'on' : 'off'}`}
-            onClick={() => handleInputChange('showPercentageScore', !formData.showPercentageScore)}
-          >
-            <span className="onoff-text">{formData.showPercentageScore ? 'ON' : 'OFF'}</span>
-            <span className="onoff-slider"></span>
-          </button>
+          <div className="toggle-right-controls">
+            {renderInfoButton('showPercentageScore')}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={!!formData.showPercentageScore}
+              className={`btn-onoff-toggle ${formData.showPercentageScore ? 'on' : 'off'}`}
+              onClick={() => handleInputChange('showPercentageScore', !formData.showPercentageScore)}
+            >
+              <span className="onoff-text">{formData.showPercentageScore ? 'ON' : 'OFF'}</span>
+              <span className="onoff-slider"></span>
+            </button>
+          </div>
         </div>
       </div>
       </fieldset>
+
+      {/* Setting Info Popup Modal */}
+      {activeInfoKey && INFO_POPUP_CONTENT[activeInfoKey] && (
+        <div className="modal-backdrop" onClick={() => setActiveInfoKey(null)}>
+          <div className="modal-card small-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header-bar flex-between">
+              <h4 className="modal-title-text m-0">{INFO_POPUP_CONTENT[activeInfoKey].title}</h4>
+              <button
+                type="button"
+                className="modal-close-btn"
+                aria-label="Close"
+                onClick={() => setActiveInfoKey(null)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="modal-body-content py-3">
+              <p className="text-sm text-dark m-0" style={{ lineHeight: 1.6 }}>
+                {INFO_POPUP_CONTENT[activeInfoKey].description}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Cancel Basic Info Confirmation Dialog Modal */}
       {showCancelModal && (

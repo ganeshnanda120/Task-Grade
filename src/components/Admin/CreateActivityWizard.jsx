@@ -94,6 +94,8 @@ export default function CreateActivityWizard({
         timeConfiguration: (initialActivity.timeConfiguration === 'individual_question' || initialActivity.timeConfiguration === 'no_limit')
           ? initialActivity.timeConfiguration
           : 'no_limit',
+        individualQuestionMode: initialActivity.individualQuestionMode === 'allow_navigation' ? 'allow_navigation' : 'sequential',
+        questionTimeSeconds: initialActivity.questionTimeSeconds ?? 30,
         duration: initialActivity.duration || { months: 0, hours: 1, minutes: 0, seconds: 0 },
         password: initialActivity.password || '',
         participantLimit: initialActivity.participantLimit ?? '',
@@ -145,6 +147,8 @@ export default function CreateActivityWizard({
       ],
       sections: [],
       timeConfiguration: 'no_limit',
+      individualQuestionMode: 'sequential',
+      questionTimeSeconds: 30,
       duration: { months: 0, hours: 1, minutes: 0, seconds: 0 },
       password: '',
       participantLimit: '',

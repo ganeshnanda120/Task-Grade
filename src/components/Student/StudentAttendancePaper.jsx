@@ -261,6 +261,14 @@ export default function StudentAttendancePaper({
   const [submitting, setSubmitting] = useState(false);
   const [submissionValidationError, setSubmissionValidationError] = useState('');
 
+  // Individual question time mode states
+  const isIndividualQuestionTime = activity?.timeConfiguration === 'individual_question' && !isAdminPreview;
+  const individualQuestionMode = activity?.individualQuestionMode === 'allow_navigation' ? 'allow_navigation' : 'sequential';
+  const defaultQuestionTimeSec = Math.max(5, Number(activity?.questionTimeSeconds) || 30);
+  const [questionRemainingSec, setQuestionRemainingSec] = useState({});
+  const [pendingQuestionNavIdx, setPendingQuestionNavIdx] = useState(null);
+  const [isOverallTimeExpired, setIsOverallTimeExpired] = useState(false);
+
   // Submitted parts tracking (specifically for individualTime mode where submitted parts cannot be edited)
   const [submittedParts, setSubmittedParts] = useState(
     () => attemptState?.submittedParts || savedState?.submittedParts || {}
@@ -275,6 +283,9 @@ export default function StudentAttendancePaper({
   }, [isSectionBased, activeSection, activity]);
 
   const isMultiPart = activePartsList.length > 1 || (isSectionBased && sections.length > 1);
+  const singlePartDisplayTitle = activePartsList.length <= 1 && !isSectionBased
+    ? (activity?.subject?.trim() || activity?.title || 'Activity')
+    : null;
 
   // Auto-expire handler
   const handleAutoExpireSubmit = useCallback(async () => {
@@ -328,19 +339,81 @@ export default function StudentAttendancePaper({
       if (activityEndTimeMs) {
         if (now >= activityEndTimeMs) {
           clearInterval(interval);
-          handleAutoExpireSubmit();
+          if (isIndividualQuestionTime) {
+            setIsOverallTimeExpired(true);
+          } else {
+            handleAutoExpireSubmit();
+          }
+          return;
         }
       } else if (totalDurationSec !== null) {
         const elapsed = Math.floor((now - sessionStartTime) / 1000);
         if (elapsed >= totalDurationSec) {
           clearInterval(interval);
-          handleAutoExpireSubmit();
+          if (isIndividualQuestionTime) {
+            setIsOverallTimeExpired(true);
+          } else {
+            handleAutoExpireSubmit();
+          }
+          return;
+        }
+      }
+
+      // Tick individual question timers when configured
+      if (isIndividualQuestionTime) {
+        let shouldAutoAdvance = false;
+        setQuestionRemainingSec((prev) => {
+          const next = { ...prev };
+          let changed = false;
+          const activeIds = currentPageNode?.nodeType === 'group'
+            ? (activeQuestions || []).filter((q) => prev[q.id] !== undefined).map((q) => String(q.id))
+            : (currentQuestion?.id ? [String(currentQuestion.id)] : []);
+
+          // Ensure active question is initialized in timer map
+          if (currentQuestion?.id) {
+            const activeQId = String(currentQuestion.id);
+            if (next[activeQId] === undefined) {
+              next[activeQId] = Math.max(5, Number(currentQuestion.questionTimeSeconds) || defaultQuestionTimeSec);
+              changed = true;
+            }
+          }
+
+          if (individualQuestionMode === 'allow_navigation') {
+            Object.keys(next).forEach((qId) => {
+              if (next[qId] > 0) {
+                next[qId] = next[qId] - 1;
+                changed = true;
+              }
+            });
+          } else {
+            activeIds.forEach((qId) => {
+              if (next[qId] > 0) {
+                next[qId] = next[qId] - 1;
+                changed = true;
+                if (next[qId] === 0 && currentQuestion?.id && String(currentQuestion.id) === qId) {
+                  shouldAutoAdvance = true;
+                }
+              }
+            });
+          }
+          return changed ? next : prev;
+        });
+
+        if (shouldAutoAdvance && individualQuestionMode === 'sequential' && safeQIdx < pageCount - 1) {
+          setActiveQIdx((prevIdx) => Math.min(pageCount - 1, prevIdx + 1));
         }
       }
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [activityEndTimeMs, totalDurationSec, sessionStartTime, handleAutoExpireSubmit]);
+  }, [activityEndTimeMs, totalDurationSec, sessionStartTime, handleAutoExpireSubmit, isIndividualQuestionTime, individualQuestionMode, currentPageNode, currentQuestion, activeQuestions, defaultQuestionTimeSec, safeQIdx, pageCount]);
+
+  const isQuestionTimeLocked = useCallback((qId) => {
+    if (isOverallTimeExpired) return true;
+    if (!isIndividualQuestionTime) return false;
+    const rem = questionRemainingSec[String(qId)];
+    return rem !== undefined && rem <= 0;
+  }, [isOverallTimeExpired, isIndividualQuestionTime, questionRemainingSec]);
 
   // Format seconds as MM:SS or HH:MM:SS
   const formatTimer = (sec) => {
@@ -752,11 +825,27 @@ export default function StudentAttendancePaper({
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  // Navigate to a question index (with simultaneous-timer popup in allow_navigation mode)
+  const navigateToQuestionIdx = (targetIdx) => {
+    if (targetIdx === safeQIdx) return;
+    if (
+      isIndividualQuestionTime &&
+      individualQuestionMode === 'allow_navigation' &&
+      !isOverallTimeExpired &&
+      currentQuestion?.id &&
+      (questionRemainingSec[String(currentQuestion.id)] ?? 0) > 0
+    ) {
+      setPendingQuestionNavIdx(targetIdx);
+      return;
+    }
+    setActiveQIdx(targetIdx);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   // Advance to Next Question / Page
   const handleNextQuestion = () => {
     if (safeQIdx < pageCount - 1) {
-      setActiveQIdx((prev) => prev + 1);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      navigateToQuestionIdx(safeQIdx + 1);
     } else {
       handleCompletePartAction();
     }
@@ -765,8 +854,7 @@ export default function StudentAttendancePaper({
   // Go to Previous Question
   const handlePrevQuestion = () => {
     if (safeQIdx > 0) {
-      setActiveQIdx((prev) => prev - 1);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      navigateToQuestionIdx(safeQIdx - 1);
     } else if (partNavMode === 'free' && safePartIdx > 0 && isPartUnlocked(safePartIdx - 1)) {
       const prevPart = activePartsList[safePartIdx - 1];
       setActivePartIdx((prev) => prev - 1);
@@ -1123,12 +1211,14 @@ export default function StudentAttendancePaper({
                       role={isMulti ? 'checkbox' : 'radio'}
                       aria-checked={isSelected}
                       tabIndex={0}
-                      className={`student-mcq-option-btn student-option-card flex-align-center gap-3.5 p-3.5 sm:p-4 rounded-xl border cursor-pointer transition-all ${isSelected ? 'selected option-selected' : 'option-default'}`}
+                      className={`student-mcq-option-btn student-option-card flex-align-center gap-3.5 p-3.5 sm:p-4 rounded-xl border transition-all ${isQuestionTimeLocked(q.id) ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'} ${isSelected ? 'selected option-selected' : 'option-default'}`}
                       onClick={() => {
+                        if (isQuestionTimeLocked(q.id)) return;
                         notifyInteract();
                         handleMcqSelect(q.id, optIdx, isMulti);
                       }}
                       onKeyDown={(e) => {
+                        if (isQuestionTimeLocked(q.id)) return;
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
                           notifyInteract();
@@ -1181,7 +1271,9 @@ export default function StudentAttendancePaper({
                   className="form-input written-textarea p-3.5 text-sm leading-relaxed"
                   placeholder="Write your explanation or description here..."
                   value={answers[`${q.id}_description`] || ''}
+                  disabled={isQuestionTimeLocked(q.id)}
                   onChange={(e) => {
+                    if (isQuestionTimeLocked(q.id)) return;
                     notifyInteract();
                     handleWrittenChange(`${q.id}_description`, e.target.value);
                   }}
@@ -1206,7 +1298,9 @@ export default function StudentAttendancePaper({
                 className="form-input written-textarea p-3.5 text-sm leading-relaxed"
                 placeholder="Type your response here clearly..."
                 value={answers[q.id] || ''}
+                disabled={isQuestionTimeLocked(q.id)}
                 onChange={(e) => {
+                  if (isQuestionTimeLocked(q.id)) return;
                   notifyInteract();
                   handleWrittenChange(q.id, e.target.value);
                 }}
@@ -1498,6 +1592,20 @@ export default function StudentAttendancePaper({
                 </button>
               </>
             )}
+            {isIndividualQuestionTime && currentQuestion?.id && (
+              <div className={`student-timer-pill flex-align-center gap-2 ${(questionRemainingSec[String(currentQuestion.id)] ?? defaultQuestionTimeSec) <= 10 ? 'timer-critical' : ''}`}>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                  <circle cx="12" cy="12" r="10" />
+                  <polyline points="12 6 12 12 16 14" />
+                </svg>
+                <div className="timer-text-group">
+                  <span className="timer-label text-xxs font-bold uppercase block">Question Time</span>
+                  <span className="timer-value font-mono font-bold text-xs sm:text-sm leading-none">
+                    {formatTimer(questionRemainingSec[String(currentQuestion.id)] ?? defaultQuestionTimeSec)}
+                  </span>
+                </div>
+              </div>
+            )}
             {!isAdminPreview && activeTimerDisplay !== null && (
               <div className={`student-timer-pill flex-align-center gap-2 ${isTimerCritical ? 'timer-critical' : ''}`}>
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
@@ -1683,7 +1791,7 @@ export default function StudentAttendancePaper({
               Active Part Details
             </span>
             <h3 className="text-sm font-bold text-dark m-0 mb-2 leading-snug">
-              {activePart?.title || `Part ${safePartIdx + 1}`}
+              {singlePartDisplayTitle || activePart?.title || `Part ${safePartIdx + 1}`}
             </h3>
             <div className="text-xs text-muted flex-align-center gap-2 mb-3.5 font-medium">
               <span>{activeQuestions.length} Questions</span>
@@ -1737,8 +1845,8 @@ export default function StudentAttendancePaper({
                       type="button"
                       className={`palette-btn ${stateClass}`}
                       onClick={() => {
-                        setActiveQIdx(idx);
-                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                        if (isIndividualQuestionTime && individualQuestionMode === 'sequential' && idx > safeQIdx) return;
+                        navigateToQuestionIdx(idx);
                       }}
                       title={`${isNode && item.nodeType === 'group' ? `${item.operator} Combination` : `Question ${idx + 1}`}${isAns ? ' (Answered)' : isVis ? ' (Visited)' : ''}`}
                     >
@@ -1753,6 +1861,13 @@ export default function StudentAttendancePaper({
 
         {/* RIGHT / MAIN CONTENT AREA */}
         <main className="student-main-content">
+          {isOverallTimeExpired && (
+            <div className="alert alert-warning mb-4">
+              <span>
+                Overall activity time has ended. You can view your previous answers below, but modifications are locked.
+              </span>
+            </div>
+          )}
           {uploadError && (
             <div className="alert alert-error mb-4">
               <span>{uploadError}</span>
@@ -1763,7 +1878,7 @@ export default function StudentAttendancePaper({
           <div className="mobile-only-part-summary mb-4">
             <div className="p-4 bg-white border rounded-xl shadow-sm mb-3 flex-between align-center">
               <div>
-                <span className="text-xs font-bold text-dark block">{activePart?.title || `Part ${safePartIdx + 1}`}</span>
+                <span className="text-xs font-bold text-dark block">{singlePartDisplayTitle || activePart?.title || `Part ${safePartIdx + 1}`}</span>
                 <span className="text-xxs text-muted">{activeQuestions.length} Questions • {activePart?.partTotalMarks || 0} Marks</span>
               </div>
               <span className="text-xs font-bold text-primary bg-indigo-50 px-2.5 py-1 rounded-md">
@@ -1829,7 +1944,7 @@ export default function StudentAttendancePaper({
               <div className="check-icon-circle mx-auto mb-3 bg-emerald-50 text-emerald-600 w-14 h-14 rounded-full flex-center text-2xl font-bold">
                 ✓
               </div>
-              <h3 className="text-lg font-bold text-dark mb-1">{activePart?.title || `Part ${safePartIdx + 1}`} Submitted</h3>
+              <h3 className="text-lg font-bold text-dark mb-1">{singlePartDisplayTitle || activePart?.title || `Part ${safePartIdx + 1}`} Submitted</h3>
               <p className="text-sm text-muted mb-0 max-w-md mx-auto">
                 Your responses for this part have been submitted and locked. You can view or proceed to the next available Part.
               </p>
@@ -1843,8 +1958,8 @@ export default function StudentAttendancePaper({
                   <line x1="12" y1="16" x2="12.01" y2="16" />
                 </svg>
               </div>
-              <h3 className="text-lg font-bold text-dark mb-1">No Questions in this Part</h3>
-              <p className="text-muted font-medium text-sm mb-4">No questions have been configured for {activePart?.title || 'this part'} yet.</p>
+              <h3 className="text-lg font-bold text-dark mb-1">No Questions in {singlePartDisplayTitle || 'this Part'}</h3>
+              <p className="text-muted font-medium text-sm mb-4">No questions have been configured for {singlePartDisplayTitle || activePart?.title || 'this part'} yet.</p>
               {activePartsList.length > 1 && (
                 <div className="flex-center gap-2 flex-wrap">
                   {activePartsList.map((p, pIdx) => (
@@ -1985,7 +2100,7 @@ export default function StudentAttendancePaper({
             </div>
 
             <h3 className="text-xl font-extrabold text-dark mb-1">
-              {activePart?.title || `Part ${safePartIdx + 1}`} Completed ✓
+              {singlePartDisplayTitle || activePart?.title || `Part ${safePartIdx + 1}`} Completed ✓
             </h3>
             <p className="text-sm text-muted mb-5">
               Great job! You have completed this Part and are ready to move on.
@@ -2158,6 +2273,44 @@ export default function StudentAttendancePaper({
           </div>
         </div>
       )}
+      {/* Simultaneous Question Timers Warning Modal (allow_navigation mode) */}
+      {pendingQuestionNavIdx !== null && (
+        <div className="modal-backdrop" onClick={() => setPendingQuestionNavIdx(null)}>
+          <div className="modal-card small-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header-bar flex-between">
+              <h4 className="modal-title-text m-0">Simultaneous Question Timers</h4>
+              <button type="button" className="modal-close-btn" onClick={() => setPendingQuestionNavIdx(null)}>×</button>
+            </div>
+            <div className="modal-body-content py-3">
+              <p className="text-sm text-dark m-0" style={{ lineHeight: 1.6 }}>
+                Moving to the next question will trigger the timers for both the current and the previous question to run simultaneously, based on their respective allotted durations.
+              </p>
+            </div>
+            <div className="modal-footer-bar flex-end gap-2 pt-3 border-top">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setPendingQuestionNavIdx(null)}
+              >
+                Stay Here
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  const target = pendingQuestionNavIdx;
+                  setPendingQuestionNavIdx(null);
+                  setActiveQIdx(target);
+                  window.scrollTo({ top: 0, behavior: 'smooth' });
+                }}
+              >
+                Continue
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* On-Device Face & Smart Device Detection Monitor (lazy-loaded only when enabled) */}
       {examMonitoring.faceAndDeviceDetection && !isAdminPreview && (
         <Suspense fallback={null}>

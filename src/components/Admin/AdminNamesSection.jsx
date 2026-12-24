@@ -5,12 +5,14 @@ import {
   isActivityOwner
 } from '../../services/activityPermissionService';
 import {
+  buildInvitationAdminEntries,
   copyTextToClipboard,
+  createAdminInvitation,
   getCachedOwnerSessionInviteUrl,
   revokeAdditionalAdminAccess,
   revokeAdminInvitation,
   subscribeActivityInvitations,
-  updateAdditionalAdminPermissions
+  updateAdditionalAdminDetails
 } from '../../services/invitationService';
 import AdminInviteModal from './AdminInviteModal';
 
@@ -19,19 +21,38 @@ export default function AdminNamesSection({
   activityData,
   user,
   profileData,
-  onActivityRosterUpdated
+  onActivityRosterUpdated,
+  externalShowInviteModal = false,
+  onCloseExternalInviteModal,
+  hideBottomAddButton = false
 }) {
   const isOwner = activityData?.ownerUid || activityData?.adminUid
     ? isActivityOwner(activityData, user?.uid)
     : true;
 
   const [showInviteModal, setShowInviteModal] = useState(false);
+  const [inviteInitialPerms, setInviteInitialPerms] = useState(null);
+  const [openMenuId, setOpenMenuId] = useState('');
+  const isInviteModalOpen = showInviteModal || externalShowInviteModal;
+
+  useEffect(() => {
+    if (!openMenuId) return () => {};
+    const closeMenu = (e) => {
+      if (e.target?.closest?.('.three-dots-menu-wrap')) return;
+      setOpenMenuId('');
+    };
+    document.addEventListener('click', closeMenu, true);
+    return () => document.removeEventListener('click', closeMenu, true);
+  }, [openMenuId]);
   const [invitations, setInvitations] = useState([]);
   const [createdInvites, setCreatedInvites] = useState([]);
   const [busyKey, setBusyKey] = useState('');
   const [feedback, setFeedback] = useState(null);
   const [copiedInvId, setCopiedInvId] = useState('');
   const [confirmRevokeAdmin, setConfirmRevokeAdmin] = useState(null);
+  const [editingEntry, setEditingEntry] = useState(null); // { kind: 'admin'|'invite', entry, name, permissions }
+  const [editSaving, setEditSaving] = useState(false);
+  const [editError, setEditError] = useState('');
 
   useEffect(() => {
     if (!activityId || !user?.uid || !isOwner) return;
@@ -63,43 +84,23 @@ export default function AdminNamesSection({
     const remote = mergedInvitesMap.get(localInv.invitationId);
     if (!remote) {
       mergedInvitesMap.set(localInv.invitationId, localInv);
-    } else if (remote.effectiveStatus === 'pending' && localInv.inviteUrl && !remote.inviteUrl) {
-      mergedInvitesMap.set(localInv.invitationId, { ...remote, inviteUrl: localInv.inviteUrl });
+    } else if (remote.effectiveStatus === 'pending') {
+      const localEntries = buildInvitationAdminEntries(localInv);
+      const remoteEntries = buildInvitationAdminEntries(remote);
+      const bestEntries = localEntries.length >= remoteEntries.length ? localEntries : remoteEntries;
+      const bestNames = bestEntries.map((e) => e.name);
+      mergedInvitesMap.set(localInv.invitationId, {
+        ...remote,
+        inviteUrl: remote.inviteUrl || localInv.inviteUrl,
+        invitedAdmins: bestEntries.length > 0 ? bestEntries : (remote.invitedAdmins || localInv.invitedAdmins),
+        invitedNames: bestNames.length > 0 ? bestNames : (remote.invitedNames || localInv.invitedNames),
+        invitedName: bestNames.length > 0 ? bestNames.join(', ') : (remote.invitedName || localInv.invitedName)
+      });
     }
   });
   const pendingInvites = Array.from(mergedInvitesMap.values())
     .filter((inv) => (inv.effectiveStatus || inv.status) === 'pending')
     .sort((a, b) => Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0));
-
-  const handleToggleAdminPermission = async (adminEntry, permKey) => {
-    if (!isOwner || adminEntry.isOwner || adminEntry.uid === user?.uid) return;
-    const opKey = `${adminEntry.uid}_${permKey}`;
-    setBusyKey(opKey);
-    setFeedback(null);
-
-    const nextPermissions = {
-      ...adminEntry.permissions,
-      [permKey]: !adminEntry.permissions[permKey]
-    };
-
-    try {
-      const updated = await updateAdditionalAdminPermissions(
-        activityId,
-        adminEntry.uid,
-        nextPermissions,
-        user
-      );
-      if (onActivityRosterUpdated) {
-        onActivityRosterUpdated(updated);
-      }
-      setFeedback({ type: 'success', message: `Updated permissions for ${adminEntry.name}.` });
-      setTimeout(() => setFeedback(null), 3000);
-    } catch (err) {
-      setFeedback({ type: 'error', message: err.message || 'Could not update permission.' });
-    } finally {
-      setBusyKey('');
-    }
-  };
 
   const handleRevokeAdmin = async () => {
     if (!confirmRevokeAdmin || !isOwner) return;
@@ -139,6 +140,110 @@ export default function AdminNamesSection({
     }
   };
 
+  const handleOpenEditAdmin = (adm) => {
+    setEditError('');
+    setEditingEntry({
+      kind: 'admin',
+      entry: adm,
+      name: adm.name || '',
+      permissions: { ...(adm.permissions || {}) }
+    });
+  };
+
+  const handleOpenEditInvite = (inv, targetName = '', targetPerms = null) => {
+    setEditError('');
+    setEditingEntry({
+      kind: 'invite',
+      entry: inv,
+      originalName: targetName || inv.invitedName || '',
+      name: targetName || inv.invitedName || '',
+      permissions: { ...(targetPerms || inv.permissions || {}) }
+    });
+  };
+
+  const handleSaveEditedAdmin = async (e) => {
+    e.preventDefault();
+    if (!editingEntry || !isOwner) return;
+    const trimmedName = String(editingEntry.name || '').trim();
+    if (!trimmedName) {
+      setEditError('Admin name is required.');
+      return;
+    }
+    const anyPerm = Object.values(editingEntry.permissions || {}).some(Boolean);
+    if (!anyPerm) {
+      setEditError('Please enable at least one permission.');
+      return;
+    }
+
+    setEditSaving(true);
+    setEditError('');
+    try {
+      if (editingEntry.kind === 'admin') {
+        const updated = await updateAdditionalAdminDetails(
+          activityId,
+          editingEntry.entry.uid,
+          trimmedName,
+          editingEntry.permissions,
+          user
+        );
+        if (onActivityRosterUpdated) onActivityRosterUpdated(updated);
+        setFeedback({ type: 'success', message: `Updated ${trimmedName}.` });
+      } else {
+        const oldInv = editingEntry.entry;
+        const oldEntries = buildInvitationAdminEntries(oldInv);
+        const remainingEntries = oldEntries.filter(
+          (item) => item.name.toLowerCase() !== String(editingEntry.originalName || '').toLowerCase()
+        );
+        await revokeAdminInvitation(activityId, oldInv.invitationId, user);
+        const recreatedInvites = [];
+        for (const rem of remainingEntries) {
+          const resRem = await createAdminInvitation({
+            activityId,
+            invitedName: rem.name,
+            permissions: rem.permissions,
+            ownerUser: user,
+            activityData,
+            ownerProfile: profileData
+          });
+          if (resRem?.invitation) {
+            recreatedInvites.push({
+              ...resRem.invitation,
+              invitationId: resRem.invitation.invitationId || resRem.invitation.tokenHash,
+              inviteUrl: resRem.inviteUrl || '',
+              effectiveStatus: 'pending'
+            });
+          }
+        }
+        const created = await createAdminInvitation({
+          activityId,
+          invitedName: trimmedName,
+          permissions: editingEntry.permissions,
+          ownerUser: user,
+          activityData,
+          ownerProfile: profileData
+        });
+        const newId = created.invitation.invitationId || created.invitation.tokenHash;
+        setCreatedInvites((prev) => [
+          {
+            ...created.invitation,
+            invitationId: newId,
+            inviteUrl: created.inviteUrl || '',
+            effectiveStatus: 'pending'
+          },
+          ...recreatedInvites,
+          ...prev.filter((item) => (item.invitationId || item.tokenHash) !== oldInv.invitationId)
+        ]);
+        setFeedback({ type: 'success', message: `Updated admin ${trimmedName}.` });
+      }
+      setEditingEntry(null);
+      setTimeout(() => setFeedback(null), 3500);
+    } catch (err) {
+      setEditError(err.message || 'Failed to update admin details.');
+    } finally {
+      setEditSaving(false);
+    }
+  };
+
   const handleCopyInviteUrl = async (invId, explicitUrl = '') => {
     const targetUrl = explicitUrl || getCachedOwnerSessionInviteUrl(invId);
     if (!targetUrl) {
@@ -150,15 +255,48 @@ export default function AdminNamesSection({
       setCopiedInvId(invId);
       setTimeout(() => setCopiedInvId(''), 2500);
     } else {
-      setFeedback({ type: 'error', message: 'Automatic copy was blocked by browser permissions. Please copy the link manually from the box below.' });
+      setFeedback({ type: 'error', message: 'Automatic copy was blocked by browser permissions. Please copy the link manually.' });
     }
   };
 
+  const handleShareInviteUrl = async (invId, explicitUrl = '', adminName = '') => {
+    const targetUrl = explicitUrl || getCachedOwnerSessionInviteUrl(invId);
+    if (!targetUrl) {
+      setFeedback({ type: 'error', message: 'Invitation link is no longer cached in this browser. Generate a new link if needed.' });
+      return;
+    }
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: activityData?.title || 'Task Grade Admin Invitation',
+          text: adminName
+            ? `Admin invitation for ${adminName} on ${activityData?.title || 'Task Grade'}:`
+            : `Admin invitation link for ${activityData?.title || 'Task Grade'}:`,
+          url: targetUrl
+        });
+        return;
+      } catch (err) {
+        if (err?.name === 'AbortError') return;
+      }
+    }
+    await handleCopyInviteUrl(invId, targetUrl);
+    setFeedback({ type: 'success', message: 'Invitation link copied! Ready to share.' });
+    setTimeout(() => setFeedback(null), 2500);
+  };
+
+  const hasAnyAddedAdmins = additionalAdmins.length > 0 || pendingInvites.length > 0;
+
+  if (!hasAnyAddedAdmins && !feedback && hideBottomAddButton && !isInviteModalOpen && !confirmRevokeAdmin && !editingEntry) {
+    return null;
+  }
+
   return (
-    <div className="admin-names-inline-block mt-5 pt-4 border-top">
-      <div className="admin-names-inline-header">
-        <span className="form-label m-0">Admin Names</span>
-      </div>
+    <div className="admin-names-inline-block mt-4 pt-3 border-top">
+      {(hasAnyAddedAdmins || !hideBottomAddButton) && (
+        <div className="admin-names-inline-header">
+          <span className="form-label m-0">Admin Names</span>
+        </div>
+      )}
 
       {feedback && (
         <div className={`alert ${feedback.type === 'error' ? 'alert-error' : 'alert-success'} mt-2 mb-2 py-2 px-3 text-xs`}>
@@ -171,130 +309,203 @@ export default function AdminNamesSection({
         <div className="additional-admins-list mt-3">
           {additionalAdmins.map((adm) => (
             <div key={adm.uid} className="admin-roster-card additional-admin-card mb-2">
-              <div className="admin-roster-top flex-between align-center flex-wrap gap-2">
+              <div className="admin-card-row">
                 <div className="admin-identity-meta">
                   <div className="flex-align-center gap-2 flex-wrap">
                     <strong className="text-sm text-dark">{adm.name}</strong>
-                    <span className="badge-coadmin-pill">Additional Admin</span>
+                    <span className="badge-coadmin-pill sub-desktop-only-flex">Additional Admin</span>
+                    <span
+                      className="sub-mobile-only-indicator indicator-tick-green"
+                      title="Accepted Admin"
+                      aria-label="Accepted Admin"
+                    >
+                      ✓
+                    </span>
                   </div>
                 </div>
 
                 {isOwner && (
-                  <button
-                    type="button"
-                    className="btn btn-outline-danger btn-xs"
-                    onClick={() => setConfirmRevokeAdmin(adm)}
-                    disabled={busyKey === `revoke_${adm.uid}`}
-                  >
-                    Revoke Access
-                  </button>
-                )}
-              </div>
-
-              <div className="admin-perm-grid mt-2 pt-2 border-top">
-                {ACTIVITY_PERMISSION_LIST.map((perm) => {
-                  const isOn = adm.permissions?.[perm.key] === true;
-                  const isBusy = busyKey === `${adm.uid}_${perm.key}`;
-                  return (
-                    <div key={perm.key} className="admin-perm-cell">
-                      <span className="admin-perm-label">{perm.label}</span>
-                      {isOwner ? (
-                        <button
-                          type="button"
-                          className={`btn-onoff-toggle btn-onoff-compact ${isOn ? 'on' : 'off'}`}
-                          onClick={() => handleToggleAdminPermission(adm, perm.key)}
-                          disabled={isBusy}
-                          aria-pressed={isOn}
-                        >
-                          <span className="onoff-text">{isBusy ? '...' : (isOn ? 'ON' : 'OFF')}</span>
-                          <span className="onoff-slider"></span>
-                        </button>
-                      ) : (
-                        <span className={`perm-status-pill ${isOn ? 'on' : 'off'}`}>
-                          {isOn ? 'ON' : 'OFF'}
-                        </span>
+                  <div className="admin-card-actions">
+                    <div className="three-dots-menu-wrap" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        className="btn-three-dots"
+                        aria-label={`Actions for ${adm.name}`}
+                        onClick={() => setOpenMenuId((prev) => (prev === `adm_${adm.uid}` ? '' : `adm_${adm.uid}`))}
+                      >
+                        ⋮
+                      </button>
+                      {openMenuId === `adm_${adm.uid}` && (
+                        <div className="three-dots-dropdown">
+                          <button
+                            type="button"
+                            className="three-dots-item"
+                            onClick={() => {
+                              setOpenMenuId('');
+                              setInviteInitialPerms({ ...(adm.permissions || {}) });
+                              setShowInviteModal(true);
+                            }}
+                          >
+                            Add More Admin
+                          </button>
+                          <button
+                            type="button"
+                            className="three-dots-item"
+                            onClick={() => {
+                              setOpenMenuId('');
+                              handleOpenEditAdmin(adm);
+                            }}
+                          >
+                            View Permissions
+                          </button>
+                          <button
+                            type="button"
+                            className="three-dots-item text-danger"
+                            onClick={() => {
+                              setOpenMenuId('');
+                              setConfirmRevokeAdmin(adm);
+                            }}
+                            disabled={busyKey === `revoke_${adm.uid}`}
+                          >
+                            Delete
+                          </button>
+                        </div>
                       )}
                     </div>
-                  );
-                })}
+                  </div>
+                )}
               </div>
             </div>
           ))}
         </div>
       )}
 
-      {/* Pending Invitations (Owner Only) */}
+      {/* Pending Invitations (Owner Only) - Each admin rendered individually */}
       {isOwner && pendingInvites.length > 0 && (
         <div className="pending-invitations-list mt-2">
-          {pendingInvites.map((inv) => {
+          {pendingInvites.flatMap((inv) => {
             const inviteUrl = inv.inviteUrl || getCachedOwnerSessionInviteUrl(inv.invitationId);
-            return (
-              <div key={inv.invitationId} className="pending-invite-card mb-2">
-                <div className="flex-between align-center flex-wrap gap-2">
-                  <div>
+            const entries = buildInvitationAdminEntries(inv, inviteUrl);
+            const renderList = entries.length > 0
+              ? entries
+              : [{ id: inv.invitationId, name: inv.invitedName || 'Invited Admin', permissions: inv.permissions, invitationId: inv.invitationId }];
+
+            return renderList.map((admEntry) => (
+              <div key={admEntry.id} className="pending-invite-card mb-2">
+                <div className="admin-card-row">
+                  <div className="admin-identity-meta">
                     <div className="flex-align-center gap-2 flex-wrap">
-                      <strong className="text-sm text-dark">{inv.invitedName || 'Invited Admin'}</strong>
-                      <span className="badge-pending-invite">Pending Acceptance</span>
+                      <strong className="text-sm text-dark">{admEntry.name}</strong>
+                      <span className="badge-pending-invite sub-desktop-only-flex">Pending Acceptance</span>
+                      <span
+                        className="sub-mobile-only-indicator indicator-dot-orange"
+                        title="Pending Acceptance"
+                        aria-label="Pending Acceptance"
+                      >
+                        ●
+                      </span>
                     </div>
-                    <span className="text-xs text-muted block mt-0.5">
-                      {inv.expiresAt
-                        ? `Expires ${new Date(inv.expiresAt).toLocaleDateString()}`
-                        : 'Active per permission lifecycle'}
-                    </span>
                   </div>
 
-                  <div className="flex-align-center gap-2">
+                  <div className="admin-card-actions">
                     {inviteUrl && (
+                      <div className="sub-desktop-only-flex align-center gap-2">
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs admin-card-action-btn"
+                          onClick={() => handleCopyInviteUrl(inv.invitationId, inviteUrl)}
+                        >
+                          {copiedInvId === inv.invitationId ? '✓ Copied' : 'Copy'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-xs admin-card-action-btn"
+                          onClick={() => handleShareInviteUrl(inv.invitationId, inviteUrl, admEntry.name)}
+                        >
+                          Share
+                        </button>
+                      </div>
+                    )}
+                    <div className="three-dots-menu-wrap" onClick={(e) => e.stopPropagation()}>
                       <button
                         type="button"
-                        className="btn btn-secondary btn-xs"
-                        onClick={() => handleCopyInviteUrl(inv.invitationId, inviteUrl)}
+                        className="btn-three-dots"
+                        aria-label={`Actions for ${admEntry.name}`}
+                        onClick={() => setOpenMenuId((prev) => (prev === admEntry.id ? '' : admEntry.id))}
                       >
-                        {copiedInvId === inv.invitationId ? '✓ Copied' : 'Copy Link'}
+                        ⋮
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn btn-outline-danger btn-xs"
-                      onClick={() => handleRevokeInvite(inv)}
-                      disabled={busyKey === `inv_${inv.invitationId}`}
-                    >
-                      {busyKey === `inv_${inv.invitationId}` ? 'Revoking...' : 'Revoke'}
-                    </button>
+                      {openMenuId === admEntry.id && (
+                        <div className="three-dots-dropdown">
+                          {inviteUrl && (
+                            <>
+                              <button
+                                type="button"
+                                className="three-dots-item admin-mobile-only-menu-item"
+                                onClick={() => {
+                                  setOpenMenuId('');
+                                  handleCopyInviteUrl(inv.invitationId, inviteUrl);
+                                }}
+                              >
+                                {copiedInvId === inv.invitationId ? '✓ Copied' : 'Copy'}
+                              </button>
+                              <button
+                                type="button"
+                                className="three-dots-item admin-mobile-only-menu-item"
+                                onClick={() => {
+                                  setOpenMenuId('');
+                                  handleShareInviteUrl(inv.invitationId, inviteUrl, admEntry.name);
+                                }}
+                              >
+                                Share
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            className="three-dots-item"
+                            onClick={() => {
+                              setOpenMenuId('');
+                              setInviteInitialPerms({ ...(admEntry.permissions || {}) });
+                              setShowInviteModal(true);
+                            }}
+                          >
+                            Add More Admin
+                          </button>
+                          <button
+                            type="button"
+                            className="three-dots-item"
+                            onClick={() => {
+                              setOpenMenuId('');
+                              handleOpenEditInvite(inv, admEntry.name, admEntry.permissions);
+                            }}
+                          >
+                            View Permissions
+                          </button>
+                          <button
+                            type="button"
+                            className="three-dots-item text-danger"
+                            onClick={() => {
+                              setOpenMenuId('');
+                              handleRevokeInvite(inv);
+                            }}
+                            disabled={busyKey === `inv_${inv.invitationId}`}
+                          >
+                            {busyKey === `inv_${inv.invitationId}` ? 'Deleting...' : 'Delete'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
                   </div>
-                </div>
-
-                {inviteUrl && (
-                  <div className="generated-link-copy-row mt-2">
-                    <input
-                      type="text"
-                      className="form-input generated-link-input text-xs"
-                      value={inviteUrl}
-                      readOnly
-                      aria-label={`Invitation link for ${inv.invitedName || 'Invited Admin'}`}
-                      onClick={(e) => e.target.select()}
-                    />
-                  </div>
-                )}
-
-                <div className="perm-pills-wrap mt-2">
-                  {ACTIVITY_PERMISSION_LIST.map((p) => {
-                    const isOn = inv.permissions?.[p.key] === true;
-                    return (
-                      <span key={p.key} className={`perm-status-pill ${isOn ? 'on' : 'off'}`}>
-                        {p.shortLabel}: {isOn ? 'ON' : 'OFF'}
-                      </span>
-                    );
-                  })}
                 </div>
               </div>
-            );
+            ));
           })}
         </div>
       )}
 
       {/* Add More Admin Name button placed below created admin boxes */}
-      {isOwner && (
+      {isOwner && !hideBottomAddButton && (
         <div className="admin-add-more-below mt-3">
           <button
             type="button"
@@ -344,26 +555,114 @@ export default function AdminNamesSection({
         </div>
       )}
 
+      {/* Edit Admin Name & Permissions Modal */}
+      {editingEntry && isOwner && (
+        <div className="modal-backdrop" onClick={() => !editSaving && setEditingEntry(null)}>
+          <div className="modal-card medium-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header-bar flex-between">
+              <h4 className="modal-title-text m-0">Admin Permissions &amp; Details</h4>
+              <button
+                type="button"
+                className="modal-close-btn"
+                onClick={() => !editSaving && setEditingEntry(null)}
+              >
+                ×
+              </button>
+            </div>
+            <form onSubmit={handleSaveEditedAdmin} className="modal-body-content py-3">
+              {editError && (
+                <div className="alert alert-error mb-3 py-2 px-3 text-xs">
+                  <span>{editError}</span>
+                </div>
+              )}
+              <div className="form-group mb-4">
+                <label className="form-label" htmlFor="edit-admin-name">
+                  Admin Name <span className="req-star">*</span>
+                </label>
+                <input
+                  id="edit-admin-name"
+                  type="text"
+                  className="form-input"
+                  value={editingEntry.name}
+                  onChange={(e) => setEditingEntry((prev) => ({ ...prev, name: e.target.value }))}
+                  required
+                />
+              </div>
+              <div className="form-group mb-3">
+                <span className="form-label block mb-2">Permissions</span>
+                <div className="flex flex-col gap-2">
+                  {ACTIVITY_PERMISSION_LIST.map((perm) => {
+                    const isOn = editingEntry.permissions?.[perm.key] === true;
+                    return (
+                      <div key={perm.key} className="toggle-switch-row py-1">
+                        <span className="text-sm font-semibold text-dark">{perm.label}</span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={isOn}
+                          className={`btn-onoff-toggle btn-onoff-compact ${isOn ? 'on' : 'off'}`}
+                          onClick={() =>
+                            setEditingEntry((prev) => ({
+                              ...prev,
+                              permissions: {
+                                ...prev.permissions,
+                                [perm.key]: !isOn
+                              }
+                            }))
+                          }
+                        >
+                          <span className="onoff-text">{isOn ? 'ON' : 'OFF'}</span>
+                          <span className="onoff-slider"></span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="modal-footer-bar flex-end gap-2 pt-3 border-top">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setEditingEntry(null)}
+                  disabled={editSaving}
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="btn btn-primary btn-sm" disabled={editSaving}>
+                  {editSaving ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Invite Admin Modal */}
-      {showInviteModal && isOwner && (
+      {isInviteModalOpen && isOwner && (
         <AdminInviteModal
           activityId={activityId}
           activityData={activityData}
           user={user}
           profileData={profileData}
-          onClose={() => setShowInviteModal(false)}
+          initialPermissions={inviteInitialPerms}
+          onClose={() => {
+            setShowInviteModal(false);
+            setInviteInitialPerms(null);
+            if (onCloseExternalInviteModal) onCloseExternalInviteModal();
+          }}
           onInviteCreated={(result) => {
             if (result?.invitation) {
+              const invId = result.invitation.invitationId || result.invitation.tokenHash;
               setCreatedInvites((prev) => [
                 {
                   ...result.invitation,
+                  invitationId: invId,
                   inviteUrl: result.inviteUrl || '',
                   effectiveStatus: 'pending'
                 },
-                ...prev.filter((item) => item.invitationId !== result.invitation.invitationId)
+                ...prev.filter((item) => (item.invitationId || item.tokenHash) !== invId)
               ]);
             }
-            setFeedback({ type: 'success', message: 'Admin invitation link created.' });
           }}
         />
       )}

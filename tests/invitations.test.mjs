@@ -6,6 +6,7 @@ import {
 } from '../src/services/activityPermissionService.js';
 import {
   buildAdminInvitationUrl,
+  buildInvitationAdminEntries,
   copyTextToClipboard,
   createAdminInvitation,
   generateSecureInvitationToken,
@@ -134,4 +135,51 @@ test('getCachedOwnerSessionInviteUrl falls back to localStorage when sessionStor
     if (origLocal) Object.defineProperty(globalThis, 'localStorage', origLocal);
     else delete globalThis.localStorage;
   }
+});
+
+test('buildInvitationAdminEntries separates shared-link and distinct-permission admins cleanly', () => {
+  const sharedInvite = {
+    invitationId: 'hash_shared_1',
+    invitedName: 'Ganesh, Suraj, ganesh,  ',
+    invitedNames: ['Ganesh', 'Suraj', 'ganesh', '  '],
+    permissions: {
+      questionGeneration: true,
+      participantFormGeneration: false,
+      evaluation: true,
+      edit: false,
+      preview: false
+    }
+  };
+  const sharedEntries = buildInvitationAdminEntries(sharedInvite, 'https://app.test/invite/1');
+  assert.equal(sharedEntries.length, 2);
+  assert.equal(sharedEntries[0].name, 'Ganesh');
+  assert.equal(sharedEntries[1].name, 'Suraj');
+  assert.notEqual(sharedEntries[0].id, sharedEntries[1].id);
+  assert.equal(sharedEntries[0].permissions.questionGeneration, true);
+  assert.equal(sharedEntries[1].permissions.evaluation, true);
+  assert.equal(sharedEntries[0].inviteUrl, 'https://app.test/invite/1');
+
+  const explicitInvite = {
+    invitationId: 'hash_explicit_2',
+    invitedAdmins: [
+      {
+        id: 'adm_a',
+        name: 'Ganesh',
+        permissions: { questionGeneration: true, evaluation: true }
+      },
+      {
+        id: 'adm_b',
+        name: 'Suraj',
+        permissions: { participantFormGeneration: true, edit: true }
+      }
+    ]
+  };
+  const explicitEntries = buildInvitationAdminEntries(explicitInvite, 'https://app.test/invite/2');
+  assert.equal(explicitEntries.length, 2);
+  assert.equal(explicitEntries[0].id, 'adm_a');
+  assert.equal(explicitEntries[0].permissions.questionGeneration, true);
+  assert.equal(explicitEntries[0].permissions.edit, false);
+  assert.equal(explicitEntries[1].id, 'adm_b');
+  assert.equal(explicitEntries[1].permissions.questionGeneration, false);
+  assert.equal(explicitEntries[1].permissions.edit, true);
 });
