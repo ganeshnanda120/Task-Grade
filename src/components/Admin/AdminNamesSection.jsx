@@ -342,11 +342,10 @@ export default function AdminNamesSection({
                             className="three-dots-item"
                             onClick={() => {
                               setOpenMenuId('');
-                              setInviteInitialPerms({ ...(adm.permissions || {}) });
-                              setShowInviteModal(true);
+                              handleOpenEditAdmin(adm);
                             }}
                           >
-                            Add More Admin
+                            Edit
                           </button>
                           <button
                             type="button"
@@ -357,6 +356,17 @@ export default function AdminNamesSection({
                             }}
                           >
                             View Permissions
+                          </button>
+                          <button
+                            type="button"
+                            className="three-dots-item"
+                            onClick={() => {
+                              setOpenMenuId('');
+                              setInviteInitialPerms({ ...(adm.permissions || {}) });
+                              setShowInviteModal(true);
+                            }}
+                          >
+                            Add More Admin
                           </button>
                           <button
                             type="button"
@@ -466,11 +476,10 @@ export default function AdminNamesSection({
                             className="three-dots-item"
                             onClick={() => {
                               setOpenMenuId('');
-                              setInviteInitialPerms({ ...(admEntry.permissions || {}) });
-                              setShowInviteModal(true);
+                              handleOpenEditInvite(inv, admEntry.name, admEntry.permissions);
                             }}
                           >
-                            Add More Admin
+                            Edit
                           </button>
                           <button
                             type="button"
@@ -481,6 +490,17 @@ export default function AdminNamesSection({
                             }}
                           >
                             View Permissions
+                          </button>
+                          <button
+                            type="button"
+                            className="three-dots-item"
+                            onClick={() => {
+                              setOpenMenuId('');
+                              setInviteInitialPerms({ ...(admEntry.permissions || {}) });
+                              setShowInviteModal(true);
+                            }}
+                          >
+                            Add More Admin
                           </button>
                           <button
                             type="button"
