@@ -174,25 +174,25 @@ export default function ManageAdminsModal({
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card wide-modal manage-admins-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header-bar flex-between align-center">
-          <div>
+        <div className="modal-header-bar manage-admins-header flex-between align-center">
+          <div className="manage-admins-header-info">
             <h3 className="modal-title-text m-0">Manage Activity Admins</h3>
-            <p className="modal-subtext">
+            <p className="modal-subtext" title={`${activity?.title || 'Activity'} • ${activityId}`}>
               {activity?.title || 'Activity'} • <code>{activityId}</code>
             </p>
           </div>
 
-          <div className="flex-align-center gap-2">
+          <div className="manage-admins-header-actions flex-align-center gap-2">
             {isOwner && (
               <button
                 type="button"
-                className="btn btn-primary btn-sm"
+                className="btn btn-primary btn-sm manage-add-admin-btn"
                 onClick={() => setShowInviteModal(true)}
               >
                 + Add More Admin Name
               </button>
             )}
-            <button type="button" className="modal-close-btn" onClick={onClose} aria-label="Close">
+            <button type="button" className="modal-close-btn manage-close-btn" onClick={onClose} aria-label="Close">
               ×
             </button>
           </div>

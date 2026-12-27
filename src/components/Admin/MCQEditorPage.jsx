@@ -447,7 +447,7 @@ export default function MCQEditorPage({
                     <polyline points="17 8 12 3 7 8"/>
                     <line x1="12" y1="3" x2="12" y2="15"/>
                   </svg>
-                  <span>+ Upload</span>
+                  <span>Upload</span>
                 </label>
 
                 {onSaveAndCombine && (
@@ -736,7 +736,7 @@ export default function MCQEditorPage({
                     <line x1="12" y1="5" x2="12" y2="19" />
                     <line x1="5" y1="12" x2="19" y2="12" />
                   </svg>
-                  <span>+ Add Option</span>
+                  <span>Add Option</span>
                 </button>
               ) : (
                 <span className="max-options-notice text-xs text-muted block font-semibold text-center">

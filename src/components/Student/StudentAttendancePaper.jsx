@@ -1308,6 +1308,15 @@ export default function StudentAttendancePaper({
                 onDrop={handleAnswerPasteBlock}
                 onKeyDown={handleAnswerPasteKeyDown}
               ></textarea>
+              <div className="written-answer-stats-row">
+                <span>
+                  {(() => {
+                    const txt = String(answers[q.id] || '').trim();
+                    const words = txt ? txt.split(/\s+/).length : 0;
+                    return `${words} ${words === 1 ? 'word' : 'words'} • ${String(answers[q.id] || '').length} chars`;
+                  })()}
+                </span>
+              </div>
             </div>
           </div>
         )}
@@ -1562,17 +1571,10 @@ export default function StudentAttendancePaper({
       {/* 1. CLEAN TOP APP BAR (Logo, Activity Title, Live Timer, Answered Pill) */}
       <header className="student-sticky-appbar">
         <div className="student-appbar-inner flex-between align-center">
-          {/* Left: Brand Logo & Title */}
+          {/* Left: Brand Logo & Brand Name */}
           <div className="student-appbar-left flex-align-center gap-3">
             <img src={logoImg} alt="Task Grade" className="student-appbar-logo" />
-            <div className="student-appbar-title-box">
-              <h1 className="student-appbar-title truncate font-bold text-dark m-0">
-                {activity?.title || 'Task Grade Activity'}
-              </h1>
-              {activity?.subject && (
-                <span className="text-xs text-muted block truncate font-medium">{activity.subject}</span>
-              )}
-            </div>
+            <span className="student-appbar-brand-name">Task Grade</span>
           </div>
 
           {/* Right: Live Countdown Timer & Answered Count */}
@@ -1623,9 +1625,6 @@ export default function StudentAttendancePaper({
               </div>
             )}
 
-            <div className="student-progress-pill text-xs font-semibold">
-              <span className="answered-num text-primary font-bold">{totalAnsweredCount}</span>/{targetSectionQuestions.length} Answered
-            </div>
           </div>
         </div>
 
@@ -1861,6 +1860,15 @@ export default function StudentAttendancePaper({
 
         {/* RIGHT / MAIN CONTENT AREA */}
         <main className="student-main-content">
+          <div className="student-activity-title-banner">
+            <h1 className="student-activity-main-title" title={activity?.title || 'Task Grade Activity'}>
+              {activity?.title || 'Task Grade Activity'}
+            </h1>
+            <div className="student-progress-pill text-xs font-semibold">
+              <span className="answered-num text-primary font-bold">{totalAnsweredCount}</span>/{targetSectionQuestions.length} Answered
+            </div>
+          </div>
+
           {isOverallTimeExpired && (
             <div className="alert alert-warning mb-4">
               <span>
@@ -1876,9 +1884,11 @@ export default function StudentAttendancePaper({
 
           {/* MOBILE PART INFO & PALETTE (Displayed on top only on small screens) */}
           <div className="mobile-only-part-summary mb-4">
-            <div className="p-4 bg-white border rounded-xl shadow-sm mb-3 flex-between align-center">
-              <div>
-                <span className="text-xs font-bold text-dark block">{singlePartDisplayTitle || activePart?.title || `Part ${safePartIdx + 1}`}</span>
+            <div className="p-4 bg-white border rounded-xl shadow-sm mb-3 flex-between align-center gap-2">
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <span className="text-xs font-bold text-dark block truncate" title={singlePartDisplayTitle || activePart?.title || `Part ${safePartIdx + 1}`}>
+                  {singlePartDisplayTitle || activePart?.title || `Part ${safePartIdx + 1}`}
+                </span>
                 <span className="text-xxs text-muted">{activeQuestions.length} Questions • {activePart?.partTotalMarks || 0} Marks</span>
               </div>
               <span className="text-xs font-bold text-primary bg-indigo-50 px-2.5 py-1 rounded-md">

@@ -156,7 +156,31 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
   const displayName = profileData?.fullName || user?.displayName || user?.email?.split('@')[0] || 'User';
   const { greeting, quote } = getTimeBasedGreeting(displayName);
 
-  const profilePicUrl = profileData?.photoURL || profileData?.profileImageUrl || user?.photoURL || '';
+  const userUid = user?.uid;
+  const rawProfilePicUrl = profileData?.photoURL || profileData?.profileImageUrl || user?.photoURL || '';
+  const profilePicUrl = useMemo(() => {
+    if (rawProfilePicUrl) {
+      return rawProfilePicUrl;
+    }
+    if (userUid) {
+      try {
+        return localStorage.getItem(`taskgrade_avatar_${userUid}`) || '';
+      } catch {
+        return '';
+      }
+    }
+    return '';
+  }, [rawProfilePicUrl, userUid]);
+
+  useEffect(() => {
+    if (rawProfilePicUrl && userUid) {
+      try {
+        localStorage.setItem(`taskgrade_avatar_${userUid}`, rawProfilePicUrl);
+      } catch {
+        // Ignore
+      }
+    }
+  }, [rawProfilePicUrl, userUid]);
 
   // Close dropdown when clicking outside
   useEffect(() => {
@@ -426,7 +450,14 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
                 aria-expanded={showDropdown}
               >
                 {profilePicUrl ? (
-                  <img src={profilePicUrl} alt={displayName} className="user-avatar-img" />
+                  <img
+                    src={profilePicUrl}
+                    alt={displayName}
+                    className="user-avatar-img"
+                    referrerPolicy="no-referrer"
+                    fetchPriority="high"
+                    decoding="async"
+                  />
                 ) : (
                   <div className="user-avatar-badge">{getInitials(displayName)}</div>
                 )}
@@ -437,7 +468,13 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
               <div className="profile-dropdown-menu">
                 <div className="dropdown-user-header">
                   {profilePicUrl ? (
-                    <img src={profilePicUrl} alt={displayName} className="dropdown-avatar-sm" />
+                    <img
+                      src={profilePicUrl}
+                      alt={displayName}
+                      className="dropdown-avatar-sm"
+                      referrerPolicy="no-referrer"
+                      decoding="async"
+                    />
                   ) : (
                     <div className="dropdown-avatar-fallback">{getInitials(displayName)}</div>
                   )}
@@ -654,7 +691,7 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
                   <div className="found-actions mt-4 pt-3 border-top">
                     <button
                       type="button"
-                      className="btn btn-success btn-lg w-full"
+                      className="btn btn-primary btn-lg w-full found-start-btn"
                       onClick={() => {
                         navigate(`/activity/${joinedActivity.activityId}`);
                       }}

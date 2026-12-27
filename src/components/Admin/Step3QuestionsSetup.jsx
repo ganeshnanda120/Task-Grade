@@ -57,6 +57,17 @@ export default function Step3QuestionsSetup({
   const [showPreviewModal, setShowPreviewModal] = useState(false);
   const [previewActiveSectionIdx, setPreviewActiveSectionIdx] = useState(0);
   const [previewActivePartIdx, setPreviewActivePartIdx] = useState(0);
+  const [openQMenuId, setOpenQMenuId] = useState(null);
+
+  useEffect(() => {
+    if (!openQMenuId) return () => {};
+    const closeMenu = (e) => {
+      if (e.target?.closest?.('.three-dots-menu-wrap')) return;
+      setOpenQMenuId(null);
+    };
+    document.addEventListener('click', closeMenu, true);
+    return () => document.removeEventListener('click', closeMenu, true);
+  }, [openQMenuId]);
 
   const [error, setError] = useState('');
 
@@ -717,28 +728,40 @@ export default function Step3QuestionsSetup({
                 </button>
               </div>
             )}
-            <button
-              type="button"
-              className="btn-q-action edit"
-              onClick={() => openEditor(pIdx, q.type, q, qIdx, sIdx)}
-              title="Edit Question"
-            >
-              ✏️ Edit
-            </button>
-            <button
-              type="button"
-              className="btn-q-action delete"
-              onClick={() => setDeletingTarget({ secIdx: sIdx, partIndex: pIdx, qIdx, question: q })}
-              title="Delete Question"
-            >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="15" height="15" style={{ marginRight: '4px' }}>
-                <polyline points="3 6 5 6 21 6"/>
-                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
-                <line x1="10" y1="11" x2="10" y2="17"/>
-                <line x1="14" y1="11" x2="14" y2="17"/>
-              </svg>
-              <span>Delete</span>
-            </button>
+            <div className="three-dots-menu-wrap" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                className="btn-three-dots"
+                aria-label="Question actions"
+                onClick={() => setOpenQMenuId((prev) => (prev === q.id ? null : q.id))}
+              >
+                ⋮
+              </button>
+              {openQMenuId === q.id && (
+                <div className="three-dots-dropdown">
+                  <button
+                    type="button"
+                    className="three-dots-item"
+                    onClick={() => {
+                      setOpenQMenuId(null);
+                      openEditor(pIdx, q.type, q, qIdx, sIdx);
+                    }}
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    className="three-dots-item text-danger"
+                    onClick={() => {
+                      setOpenQMenuId(null);
+                      setDeletingTarget({ secIdx: sIdx, partIndex: pIdx, qIdx, question: q });
+                    }}
+                  >
+                    Delete
+                  </button>
+                </div>
+              )}
+            </div>
           </>
         )}
       </div>
@@ -1031,7 +1054,7 @@ export default function Step3QuestionsSetup({
                                   <polyline points="17 8 12 3 7 8"/>
                                   <line x1="12" y1="3" x2="12" y2="15"/>
                                 </svg>
-                                <span>+ Upload</span>
+                                <span>Upload</span>
                               </button>
                             </div>
                           </div>
@@ -1110,7 +1133,7 @@ export default function Step3QuestionsSetup({
                           <polyline points="17 8 12 3 7 8"/>
                           <line x1="12" y1="3" x2="12" y2="15"/>
                         </svg>
-                        <span>+ Upload</span>
+                        <span>Upload</span>
                       </button>
                     </div>
                   </div>

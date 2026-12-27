@@ -1663,6 +1663,7 @@ input[type="number"] {
   align-items: center;
   gap: 12px;
   min-width: 0;
+  flex: 1;
 }
 
 .history-item-main h4 {
@@ -1670,6 +1671,11 @@ input[type="number"] {
   font-size: 0.95rem;
   font-weight: 700;
   color: var(--text-dark);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .admin-completed-title-wrap {
@@ -2969,12 +2975,24 @@ input[type="number"] {
 }
 
 
-.default-field-label-box,
+.field-name-display-wrapper {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
 
 .field-static-name {
   color: #0f172a;
+  font-size: 1rem;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 0 1 auto;
 }
-
 
 .custom-pill {
   display: inline-flex;
@@ -2987,12 +3005,14 @@ input[type="number"] {
   font-weight: 700;
   color: #4338ca;
   letter-spacing: 0.3px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .field-card-controls {
   display: flex;
   align-items: center;
-  gap: 20px;
+  gap: 14px;
   flex-shrink: 0;
 }
 
@@ -3004,6 +3024,8 @@ input[type="number"] {
   font-weight: 600;
   cursor: pointer;
   user-select: none;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .field-checkbox-input {
@@ -3110,6 +3132,8 @@ input[type="number"] {
   .field-card-controls {
     width: 100%;
     justify-content: space-between;
+    gap: 10px;
+    flex-wrap: nowrap;
     padding-top: 8px;
     border-top: 1px solid #f1f5f9;
   }
@@ -3132,15 +3156,22 @@ input[type="number"] {
   display: flex;
   gap: 8px;
   font-size: 0.875rem;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .pill-label {
   color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .pill-val {
   font-weight: 800;
   color: var(--primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
 .share-card-container {
@@ -3383,6 +3414,25 @@ input[type="number"] {
   border: 1.5px solid var(--primary);
   border-radius: var(--radius-md);
   padding: 20px;
+  margin-top: 20px;
+}
+
+.found-actions {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid rgba(99, 102, 241, 0.2);
+}
+
+.found-start-btn {
+  background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%) !important;
+  color: #ffffff !important;
+  border: none !important;
+  box-shadow: 0 6px 18px rgba(37, 99, 235, 0.3) !important;
+}
+
+.found-start-btn:hover:not(:disabled) {
+  background: linear-gradient(135deg, #1d4ed8 0%, #1e40af 100%) !important;
+  box-shadow: 0 8px 22px rgba(37, 99, 235, 0.4) !important;
 }
 
 .found-activity-header {
@@ -3390,6 +3440,7 @@ input[type="number"] {
   align-items: center;
   gap: 10px;
   margin-bottom: 6px;
+  min-width: 0;
 }
 
 .type-tag-badge {
@@ -3400,12 +3451,18 @@ input[type="number"] {
   background: var(--primary);
   color: #ffffff;
   border-radius: var(--radius-full);
+  flex-shrink: 0;
 }
 
 .found-title {
   font-size: 1.2rem;
   font-weight: 800;
   color: var(--text-dark);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
 }
 
 .found-institution, .found-admin {
@@ -3921,6 +3978,7 @@ input[type="number"] {
   border: 1px solid var(--border-color);
   border-radius: var(--radius-lg);
   padding: 18px 24px;
+  margin-bottom: 20px;
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -4185,6 +4243,10 @@ input[type="number"] {
   color: var(--text-dark);
   margin-bottom: 6px;
   line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
 }
 
 .card-activity-subject {
@@ -4919,6 +4981,7 @@ input[type="number"] {
   }
 
   .question-display-card {
+    position: relative !important;
     flex-direction: column !important;
     align-items: stretch !important;
     padding: 12px 14px !important;
@@ -4927,6 +4990,10 @@ input[type="number"] {
 
   .q-card-main-content {
     width: 100% !important;
+  }
+
+  .q-card-title-row {
+    padding-right: 42px !important;
   }
 
   .q-card-actions-right {
@@ -4938,6 +5005,13 @@ input[type="number"] {
     border-top: 1px solid #f1f5f9 !important;
     padding-top: 10px !important;
     gap: 8px !important;
+  }
+
+  .q-card-actions-right .three-dots-menu-wrap {
+    position: absolute !important;
+    top: 10px !important;
+    right: 10px !important;
+    z-index: 20 !important;
   }
 
   .q-reorder-btns {
@@ -6036,17 +6110,24 @@ img, video, canvas, svg {
   }
 
   .single-row-bottom-actions {
+    display: flex !important;
     flex-direction: column !important;
-    gap: 8px !important;
+    align-items: stretch !important;
+    gap: 10px !important;
     width: 100% !important;
   }
 
   .single-row-bottom-actions button,
   .single-row-bottom-actions .btn {
+    flex: none !important;
     width: 100% !important;
-    height: 42px !important;
+    min-height: 44px !important;
+    height: auto !important;
+    padding: 10px 14px !important;
     font-size: 0.875rem !important;
+    white-space: normal !important;
     justify-content: center !important;
+    text-align: center !important;
   }
 }
 
@@ -7114,6 +7195,7 @@ img, video, canvas, svg {
 /* Activity Info Section */
 .activity-info-box {
   margin-bottom: 20px !important;
+  min-width: 0 !important;
 }
 
 .activity-purpose-label {
@@ -7136,7 +7218,10 @@ img, video, canvas, svg {
   color: #0f172a !important;
   line-height: 1.3 !important;
   margin: 4px 0 8px 0 !important;
-  word-break: break-word !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+  max-width: 100% !important;
 }
 
 .activity-subject-badge {
@@ -7274,10 +7359,10 @@ img, video, canvas, svg {
   font-size: 1.05rem !important;
   font-weight: 800 !important;
   border-radius: 12px !important;
-  background: linear-gradient(135deg, #4f46e5 0%, #4338ca 100%) !important;
+  background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%) !important;
   color: #ffffff !important;
   border: none !important;
-  box-shadow: 0 6px 18px rgba(79, 70, 229, 0.35) !important;
+  box-shadow: 0 6px 18px rgba(37, 99, 235, 0.35) !important;
   cursor: pointer !important;
   display: flex !important;
   align-items: center !important;
@@ -7289,7 +7374,7 @@ img, video, canvas, svg {
 
 .btn-start-active:hover {
   transform: translateY(-2px) !important;
-  box-shadow: 0 8px 24px rgba(79, 70, 229, 0.45) !important;
+  box-shadow: 0 8px 24px rgba(37, 99, 235, 0.45) !important;
 }
 
 .access-footer-hint {
@@ -7306,6 +7391,7 @@ img, video, canvas, svg {
   border: 1px solid #e2e8f0 !important;
   border-radius: 14px !important;
   padding: 16px 18px !important;
+  margin-top: 20px !important;
   margin-bottom: 24px !important;
   text-align: left !important;
 }
@@ -7314,9 +7400,30 @@ img, video, canvas, svg {
   display: flex !important;
   justify-content: space-between !important;
   align-items: center !important;
-  padding: 9px 0 !important;
+  gap: 12px !important;
+  padding: 10px 0 !important;
   border-bottom: 1px solid #f1f5f9 !important;
   font-size: 0.85rem !important;
+}
+
+.share-input-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.share-actions-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  flex-wrap: nowrap;
+}
+
+.share-actions-row .btn {
+  flex: 1;
+  max-width: 180px;
+  justify-content: center;
 }
 
 .info-detail-row:last-child {
@@ -7384,6 +7491,36 @@ img, video, canvas, svg {
   height: 34px !important;
   width: auto !important;
   flex-shrink: 0 !important;
+}
+
+.student-appbar-brand-name {
+  font-size: 1.15rem !important;
+  font-weight: 800 !important;
+  color: #0f172a !important;
+  letter-spacing: -0.02em !important;
+  white-space: nowrap !important;
+}
+
+.student-activity-title-banner {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: flex-start !important;
+  gap: 8px !important;
+  margin-bottom: 18px !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+}
+
+.student-activity-main-title {
+  margin: 0 !important;
+  font-size: 1.3rem !important;
+  font-weight: 800 !important;
+  color: #0f172a !important;
+  line-height: 1.3 !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  white-space: nowrap !important;
+  max-width: 100% !important;
 }
 
 .student-appbar-title {
@@ -8533,6 +8670,7 @@ img, video, canvas, svg {
   display: flex !important;
   justify-content: space-between !important;
   align-items: center !important;
+  flex-wrap: wrap !important;
   width: 100% !important;
   margin-bottom: 18px !important;
   gap: 12px !important;
@@ -8854,6 +8992,11 @@ img, video, canvas, svg {
   border-bottom: 1px solid #e2e8f0;
   padding-bottom: 14px;
   gap: 12px;
+}
+
+.checker-top-bar {
+  flex-wrap: wrap !important;
+  gap: 10px !important;
 }
 
 .checker-top-bar .btn {
@@ -9479,6 +9622,29 @@ img, video, canvas, svg {
   white-space: nowrap;
 }
 
+.admin-active-mobile-row {
+  display: none !important;
+}
+
+.written-textarea {
+  width: 100%;
+  min-height: 170px;
+  resize: vertical;
+  line-height: 1.65;
+  border-radius: 12px;
+  box-sizing: border-box;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.written-answer-stats-row {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #64748b;
+}
+
 
 /* Admin Invite Modal */
 .admin-invite-modal {
@@ -9557,12 +9723,44 @@ img, video, canvas, svg {
 }
 
 /* Manage Admins Modal */
+.manage-admins-header {
+  position: relative;
+  gap: 12px;
+}
+
+.manage-admins-header-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.manage-admins-modal .modal-subtext {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+  margin: 4px 0 0;
+}
+
+.manage-admins-header-actions {
+  flex-shrink: 0;
+}
+
+.manage-add-admin-btn {
+  white-space: nowrap;
+}
+
 .manage-admins-tabs {
   display: flex;
   gap: 8px;
   padding: 10px 20px 0;
   border-bottom: 1px solid #e2e8f0;
   background: #f8fafc;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.manage-admins-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .manage-tab-btn {
@@ -9575,6 +9773,41 @@ img, video, canvas, svg {
   border-bottom: 2px solid transparent;
   cursor: pointer;
   transition: all 0.15s ease;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+@media (max-width: 640px) {
+  .manage-admins-header {
+    flex-direction: column;
+    align-items: stretch !important;
+    padding-right: 46px !important;
+  }
+
+  .manage-admins-header-actions {
+    width: 100%;
+  }
+
+  .manage-add-admin-btn {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .manage-close-btn {
+    position: absolute;
+    top: 14px;
+    right: 14px;
+  }
+
+  .manage-admins-tabs {
+    padding: 8px 12px 0;
+    gap: 4px;
+  }
+
+  .manage-tab-btn {
+    padding: 8px 10px;
+    font-size: 0.78rem;
+  }
 }
 
 .manage-tab-btn.active {
@@ -9978,6 +10211,64 @@ img, video, canvas, svg {
 
   .admin-mobile-only-menu-item {
     display: block !important;
+  }
+
+  .admin-active-desktop-card {
+    display: none !important;
+  }
+
+  .admin-active-item-shell {
+    min-width: 0 !important;
+    width: 100% !important;
+  }
+
+  .admin-active-mobile-row {
+    display: flex !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    gap: 10px !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+  }
+
+  .admin-active-mobile-row .history-minimal-main {
+    display: flex !important;
+    align-items: center !important;
+    gap: 8px !important;
+    flex: 1 !important;
+    min-width: 0 !important;
+    overflow: hidden !important;
+  }
+
+  .admin-active-mobile-row .history-item-top-inline {
+    display: inline-flex !important;
+    align-items: center !important;
+    gap: 6px !important;
+    flex-shrink: 0 !important;
+    white-space: nowrap !important;
+  }
+
+  .admin-active-mobile-row .active-badge-pill {
+    white-space: nowrap !important;
+    flex-shrink: 0 !important;
+  }
+
+  .admin-active-mobile-row .history-minimal-title {
+    flex: 1 !important;
+    min-width: 0 !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+    white-space: nowrap !important;
+  }
+
+  .admin-active-mobile-row .history-minimal-meta {
+    flex-shrink: 0 !important;
+  }
+
+  .admin-active-cards-wrapper {
+    grid-template-columns: minmax(0, 1fr) !important;
+    gap: 10px !important;
   }
 
   /* Fix Mobile Preview Appbar & Part Header */

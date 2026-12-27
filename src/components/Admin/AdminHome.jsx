@@ -50,16 +50,20 @@ export default function AdminHome({
   const [deletingActivity, setDeletingActivity] = useState(false);
   const [openCompletedMenuId, setOpenCompletedMenuId] = useState(null);
   const [openCompletedMenuUp, setOpenCompletedMenuUp] = useState(false);
+  const [openActiveMenuId, setOpenActiveMenuId] = useState(null);
+  const [openActiveMenuUp, setOpenActiveMenuUp] = useState(false);
+  const [activeDetailsModalAct, setActiveDetailsModalAct] = useState(null);
 
   useEffect(() => {
-    if (!openCompletedMenuId) return () => {};
+    if (!openCompletedMenuId && !openActiveMenuId) return () => {};
     const handleOutsideClick = (e) => {
       if (e.target?.closest?.('.three-dots-menu-wrap')) return;
       setOpenCompletedMenuId(null);
+      setOpenActiveMenuId(null);
     };
     document.addEventListener('click', handleOutsideClick, true);
     return () => document.removeEventListener('click', handleOutsideClick, true);
-  }, [openCompletedMenuId]);
+  }, [openCompletedMenuId, openActiveMenuId]);
 
   // Load direct-routed activity if not yet in activities list
   const directTargetId = initialSubmissionsActivityId && initialSubmissionsActivityId !== 'all'
@@ -561,7 +565,7 @@ export default function AdminHome({
             </p>
           </div>
         ) : (
-          <div className="activities-grid">
+          <div className="activities-grid admin-active-cards-wrapper">
             {activeActivities.map((act) => {
               const permsInfo = getActivityPermissionsForUser(act, user?.uid);
               const canEval = permsInfo.isOwner || permsInfo.permissions.evaluation;
@@ -571,9 +575,148 @@ export default function AdminHome({
               const participantCount = actSubmissions.length;
               const link = act.shareUrl || `${window.location.origin}/activity/${act.activityId}`;
               const isCopied = copiedId === act.activityId;
+              const isMobileMenuOpen = openActiveMenuId === act.activityId;
 
               return (
-                <div key={act.activityId} className="activity-card active-card-theme">
+                <div key={act.activityId} className="admin-active-item-shell">
+                  {/* Mobile-only History-style compact row */}
+                  <div className="history-item-card history-minimal-row admin-active-mobile-row">
+                    <div className="history-item-main history-minimal-main">
+                      <div className="history-item-top-inline">
+                        <span className={`purpose-tag tag-${(act.purpose || 'Exam').toLowerCase()}`}>
+                          {act.purpose || 'Exam'}
+                        </span>
+                        <span className="active-badge-pill">● Active</span>
+                      </div>
+                      <h4 className="history-item-title history-minimal-title">
+                        {act.title || 'Untitled Activity'}
+                      </h4>
+                    </div>
+
+                    <div className="history-item-meta history-minimal-meta">
+                      <div className="three-dots-menu-wrap" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          className="btn-three-dots"
+                          aria-label={`Actions for ${act.title || 'Activity'}`}
+                          onClick={(e) => {
+                            if (isMobileMenuOpen) {
+                              setOpenActiveMenuId(null);
+                            } else {
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              setOpenActiveMenuUp(window.innerHeight - rect.bottom < 260);
+                              setOpenActiveMenuId(act.activityId);
+                            }
+                          }}
+                        >
+                          ⋮
+                        </button>
+
+                        {isMobileMenuOpen && (
+                          <div className={`three-dots-dropdown ${openActiveMenuUp ? 'open-up' : ''}`}>
+                            <button
+                              type="button"
+                              className="three-dots-item"
+                              onClick={() => {
+                                setOpenActiveMenuId(null);
+                                setActiveDetailsModalAct({ act, participantCount, link, canEval });
+                              }}
+                            >
+                              Details
+                            </button>
+                            {(permsInfo.isOwner || permsInfo.permissions?.preview === true) && (
+                              <button
+                                type="button"
+                                className="three-dots-item"
+                                onClick={() => {
+                                  setOpenActiveMenuId(null);
+                                  navigate(`/activity/${act.activityId}?preview=1`);
+                                }}
+                              >
+                                Preview
+                              </button>
+                            )}
+                            {showWorkspaceBtn && (
+                              <button
+                                type="button"
+                                className="three-dots-item"
+                                onClick={() => {
+                                  setOpenActiveMenuId(null);
+                                  const subsCount = getSubmissionsForActivity(act.activityId).length;
+                                  if (onEditActivity) {
+                                    onEditActivity({ ...act, participantSubmissionsCount: subsCount });
+                                  }
+                                }}
+                              >
+                                {getWorkspaceButtonLabel(permsInfo)}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="three-dots-item"
+                              onClick={() => {
+                                setOpenActiveMenuId(null);
+                                handleCopyLink(act);
+                              }}
+                            >
+                              {isCopied ? '✓ Copied!' : 'Copy Link'}
+                            </button>
+                            <button
+                              type="button"
+                              className="three-dots-item"
+                              onClick={() => {
+                                setOpenActiveMenuId(null);
+                                if (onOpenShareLink) onOpenShareLink(act);
+                              }}
+                            >
+                              Share Link
+                            </button>
+                            {canEval && (
+                              <button
+                                type="button"
+                                className="three-dots-item"
+                                onClick={() => {
+                                  setOpenActiveMenuId(null);
+                                  if (onOpenSubmissions) onOpenSubmissions(act);
+                                  else setManualSubmissionsActivity(act);
+                                }}
+                              >
+                                View Submissions
+                              </button>
+                            )}
+                            {permsInfo.isOwner && (
+                              <button
+                                type="button"
+                                className="three-dots-item"
+                                onClick={() => {
+                                  setOpenActiveMenuId(null);
+                                  if (onOpenManageAdmins) onOpenManageAdmins(act);
+                                  else setManualManageAdminsActivity(act);
+                                }}
+                              >
+                                Manage Admins
+                              </button>
+                            )}
+                            {permsInfo.isOwner && (
+                              <button
+                                type="button"
+                                className="three-dots-item danger"
+                                onClick={() => {
+                                  setOpenActiveMenuId(null);
+                                  setDeleteTargetActivity(act);
+                                }}
+                              >
+                                Delete
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Desktop Active Card (unchanged) */}
+                  <div className="activity-card active-card-theme admin-active-desktop-card">
                   <div className="card-top-bar">
                     <span className={`purpose-tag tag-${(act.purpose || 'Exam').toLowerCase()}`}>
                       {act.purpose || 'Exam'}
@@ -764,6 +907,7 @@ export default function AdminHome({
                         <span>Delete</span>
                       </button>
                     )}
+                  </div>
                   </div>
                 </div>
               );
@@ -1204,6 +1348,75 @@ export default function AdminHome({
                 type="button"
                 className="btn btn-secondary"
                 onClick={handleCloseResults}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile Active Activity Details Modal */}
+      {activeDetailsModalAct && (
+        <div className="modal-backdrop" onClick={() => setActiveDetailsModalAct(null)}>
+          <div className="modal-card small-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header-bar flex-between">
+              <h4 className="modal-title-text m-0">
+                {activeDetailsModalAct.act?.title || 'Activity Details'}
+              </h4>
+              <button
+                type="button"
+                className="modal-close-btn"
+                onClick={() => setActiveDetailsModalAct(null)}
+                aria-label="Close"
+              >
+                ×
+              </button>
+            </div>
+            <div className="modal-body-content py-3 flex flex-col gap-2 text-sm">
+              <div className="info-detail-row">
+                <span className="text-xs font-semibold text-muted">Start Date &amp; Time</span>
+                <span className="text-xs font-bold text-dark">
+                  {activeDetailsModalAct.act?.startTime
+                    ? new Date(activeDetailsModalAct.act.startTime).toLocaleString()
+                    : 'Not Set'}
+                </span>
+              </div>
+              <div className="info-detail-row">
+                <span className="text-xs font-semibold text-muted">End Date &amp; Time</span>
+                <span className="text-xs font-bold text-dark">
+                  {activeDetailsModalAct.act?.endTime
+                    ? new Date(activeDetailsModalAct.act.endTime).toLocaleString()
+                    : 'Not Set'}
+                </span>
+              </div>
+              {activeDetailsModalAct.canEval && (
+                <div className="info-detail-row">
+                  <span className="text-xs font-semibold text-muted">Participants</span>
+                  <span className="text-xs font-bold text-dark">
+                    {activeDetailsModalAct.participantCount}{' '}
+                    {activeDetailsModalAct.participantCount === 1 ? 'Participant' : 'Participants'}
+                  </span>
+                </div>
+              )}
+              <div className="info-detail-row" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: '4px' }}>
+                <span className="text-xs font-semibold text-muted">Activity Link</span>
+                <a
+                  href={activeDetailsModalAct.link}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="activity-url-link text-xs"
+                  style={{ wordBreak: 'break-all' }}
+                >
+                  {activeDetailsModalAct.link}
+                </a>
+              </div>
+            </div>
+            <div className="modal-footer-bar flex-end pt-3 border-top">
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => setActiveDetailsModalAct(null)}
               >
                 Close
               </button>

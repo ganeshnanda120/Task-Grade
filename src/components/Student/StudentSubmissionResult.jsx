@@ -153,10 +153,6 @@ export default function StudentSubmissionResult({
                 </div>
               )}
               <div className="flex-between py-1 border-bottom">
-                <span className="text-muted">Submission ID:</span>
-                <code className="text-slate-700">{submission?.submissionId}</code>
-              </div>
-              <div className="flex-between py-1 border-bottom">
                 <span className="text-muted">Submitted At:</span>
                 <span className="text-slate-800 font-medium">{formatDateTime(submission?.submittedAt)}</span>
               </div>

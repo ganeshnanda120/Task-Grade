@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { getValidParticipantFields, isParticipantFormValid } from '../../utils/participantFormUtils';
 
 const COMMON_PRESETS = [
@@ -42,6 +42,18 @@ export default function Step4ParticipantForm({
   // Delete Confirmation Modal State
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [deleteTargetIndex, setDeleteTargetIndex] = useState(null);
+  const [openFieldMenuIdx, setOpenFieldMenuIdx] = useState(null);
+  const [openFieldMenuUp, setOpenFieldMenuUp] = useState(false);
+
+  useEffect(() => {
+    if (openFieldMenuIdx === null) return () => {};
+    const closeMenu = (e) => {
+      if (e.target?.closest?.('.three-dots-menu-wrap')) return;
+      setOpenFieldMenuIdx(null);
+    };
+    document.addEventListener('click', closeMenu, true);
+    return () => document.removeEventListener('click', closeMenu, true);
+  }, [openFieldMenuIdx]);
 
   // All fields start with isOptional: false (unchecked) by default
   const participantFields = Array.isArray(formData?.participantForm)
@@ -506,11 +518,13 @@ export default function Step4ParticipantForm({
                 <div key={field.id || index} className="participant-field-card">
                 <div className="field-card-main">
                   <span className="field-index-badge">{index + 1}</span>
-                  <div className="field-name-display-wrapper flex-align-center">
-                    <span className="field-static-name font-bold text-dark text-base">{field.label}</span>
-                    {field.isCustom && <span className="custom-pill ml-2">Custom</span>}
+                  <div className="field-name-display-wrapper">
+                    <span className="field-static-name font-bold text-dark" title={field.label}>
+                      {field.label}
+                    </span>
+                    {field.isCustom && <span className="custom-pill">Custom</span>}
                     {locked && (
-                      <span className="locked-saved-pill ml-2" title="Edit permission required to alter saved field">
+                      <span className="locked-saved-pill" title="Edit permission required to alter saved field">
                         🔒 Saved
                       </span>
                     )}
@@ -563,37 +577,66 @@ export default function Step4ParticipantForm({
                         </svg>
                       </button>
 
-                      {/* Edit button for custom added fields */}
-                      {field.isCustom && (
+                      {/* Custom fields: 3-dot menu with Edit & Delete; Preset fields: Delete icon */}
+                      {field.isCustom ? (
+                        <div className="three-dots-menu-wrap" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            className="btn-three-dots"
+                            aria-label={`Actions for ${field.label}`}
+                            onClick={(e) => {
+                              if (openFieldMenuIdx === index) {
+                                setOpenFieldMenuIdx(null);
+                              } else {
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                setOpenFieldMenuUp(window.innerHeight - rect.bottom < 140);
+                                setOpenFieldMenuIdx(index);
+                              }
+                            }}
+                          >
+                            ⋮
+                          </button>
+                          {openFieldMenuIdx === index && (
+                            <div className={`three-dots-dropdown ${openFieldMenuUp ? 'open-up' : ''}`}>
+                              <button
+                                type="button"
+                                className="three-dots-item"
+                                onClick={() => {
+                                  setOpenFieldMenuIdx(null);
+                                  handleOpenEditModal(index);
+                                }}
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                className="three-dots-item text-danger"
+                                onClick={() => {
+                                  setOpenFieldMenuIdx(null);
+                                  handleRequestDelete(index);
+                                }}
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
                         <button
                           type="button"
-                          className="btn-edit-field-icon"
-                          onClick={() => handleOpenEditModal(index)}
-                          title={`Edit ${field.label}`}
-                          aria-label={`Edit ${field.label}`}
+                          className="btn-delete-field-icon"
+                          onClick={() => handleRequestDelete(index)}
+                          title={`Delete ${field.label}`}
+                          aria-label={`Delete ${field.label}`}
                         >
-                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                            <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
-                            <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+                          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="3 6 5 6 21 6" />
+                            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                            <line x1="10" y1="11" x2="10" y2="17" />
+                            <line x1="14" y1="11" x2="14" y2="17" />
                           </svg>
                         </button>
                       )}
-
-                      {/* Delete button */}
-                      <button
-                        type="button"
-                        className="btn-delete-field-icon"
-                        onClick={() => handleRequestDelete(index)}
-                        title={`Delete ${field.label}`}
-                        aria-label={`Delete ${field.label}`}
-                      >
-                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                          <polyline points="3 6 5 6 21 6" />
-                          <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                          <line x1="10" y1="11" x2="10" y2="17" />
-                          <line x1="14" y1="11" x2="14" y2="17" />
-                        </svg>
-                      </button>
                     </>
                   )}
                 </div>
