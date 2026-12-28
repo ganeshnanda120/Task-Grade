@@ -1,16 +1,43 @@
-import { useMemo } from 'react';
+import { useMemo, useState, useEffect } from 'react';
 import {
   normalizeActivityQuestions,
   getQuestionUploadedFiles,
   getQuestionDescriptionText
 } from '../../utils/questionUtils';
+import { loadSubmissionEvaluationDetails } from '../../services/evaluationService';
 
 export default function StudentSubmissionResult({
-  submission,
+  submission: rawSubmission,
   activity,
   onFinish,
   isModal = false
 }) {
+  const [externalDetails, setExternalDetails] = useState(null);
+
+  useEffect(() => {
+    if (!rawSubmission?.hasExternalEvaluationChunks) return () => {};
+    let active = true;
+    loadSubmissionEvaluationDetails(rawSubmission)
+      .then((details) => {
+        if (active && details) setExternalDetails(details);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [rawSubmission]);
+
+  const submission = useMemo(() => {
+    if (!rawSubmission?.hasExternalEvaluationChunks || !externalDetails) return rawSubmission;
+    return {
+      ...rawSubmission,
+      questionGrades: {
+        ...(rawSubmission.questionGrades || {}),
+        ...(externalDetails.questionGrades || {})
+      },
+      overallRemark: externalDetails.overallRemark || rawSubmission.overallRemark || ''
+    };
+  }, [rawSubmission, externalDetails]);
   const isPublished = submission?.isPublished === true || submission?.publicationStatus === 'published';
   const normalized = useMemo(() => normalizeActivityQuestions(activity), [activity]);
 

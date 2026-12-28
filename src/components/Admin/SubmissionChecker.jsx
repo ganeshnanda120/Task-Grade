@@ -3,7 +3,14 @@ import {
   calculateSubmissionEvaluation,
   validateQuestionMarks,
   saveEvaluation,
-  unpublishSubmissionResult
+  unpublishSubmissionResult,
+  getSubmissionsByActivity,
+  getSubmissionEvaluationStatus,
+  getSubmissionPublicationStatus,
+  isAutoGradedMcqQuestion,
+  getEffectiveMcqCorrectIndices,
+  applyMcqAnswerKeyCorrection,
+  loadSubmissionEvaluationDetails
 } from '../../services/evaluationService';
 import { subscribeActivityById } from '../../services/activityService';
 import {
@@ -21,6 +28,7 @@ import {
   getQuestionDescriptionText
 } from '../../utils/questionUtils';
 import ActivityAccessDenied from './ActivityAccessDenied';
+import ClickableTruncatedText from '../Common/ClickableTruncatedText';
 
 export default function SubmissionChecker({
   submission,
@@ -32,8 +40,13 @@ export default function SubmissionChecker({
   onReloadSubmission = null
 }) {
   const [liveActivity, setLiveActivity] = useState(initialActivity);
+  const [liveSubmission, setLiveSubmission] = useState(null);
   const activity = liveActivity || initialActivity;
-  const activityId = activity?.activityId || submission?.activityId;
+  const activeSubmission =
+    liveSubmission && liveSubmission.submissionId === submission?.submissionId
+      ? liveSubmission
+      : submission;
+  const activityId = activity?.activityId || activeSubmission?.activityId;
   const isSharedSession = Boolean(shareContext?.tokenHash);
   const isReadOnlyShare = isSharedSession && !shareContext?.canEdit;
   const [leaseConflict, setLeaseConflict] = useState(null);
@@ -111,11 +124,12 @@ export default function SubmissionChecker({
     shareContext?.canEdit
   ]);
 
+  const userUid = user?.uid;
   const canEvaluate = useMemo(() => {
     if (isSharedSession) return true;
-    if (!activity || !user?.uid) return true;
-    return hasActivityPermission(activity, user.uid, ACTIVITY_PERMISSIONS.EVALUATION);
-  }, [activity, user?.uid, isSharedSession]);
+    if (!activity || !userUid) return true;
+    return hasActivityPermission(activity, userUid, ACTIVITY_PERMISSIONS.EVALUATION);
+  }, [activity, userUid, isSharedSession]);
 
   const normalized = useMemo(() => normalizeActivityQuestions(activity), [activity]);
 
@@ -157,12 +171,46 @@ export default function SubmissionChecker({
 
   const [overallRemark, setOverallRemark] = useState(submission.overallRemark || '');
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!activeSubmission?.hasExternalEvaluationChunks) return () => {};
+    let active = true;
+    loadSubmissionEvaluationDetails(activeSubmission)
+      .then((details) => {
+        if (!active || !details) return;
+        setGrades((prev) => {
+          const next = { ...prev };
+          Object.entries(details.questionGrades || {}).forEach(([qId, qData]) => {
+            if (!next[qId] || next[qId].marksAwarded === '' || next[qId].marksAwarded === undefined) {
+              next[qId] = {
+                marksAwarded: qData.marksAwarded ?? '',
+                feedback: qData.feedback || '',
+                isManuallyOverridden: qData.isManuallyOverridden || false
+              };
+            }
+          });
+          return next;
+        });
+        if (details.overallRemark) {
+          setOverallRemark((prev) => (prev ? prev : details.overallRemark));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [activeSubmission]);
   const [saveSuccessMsg, setSaveSuccessMsg] = useState('');
   const [error, setError] = useState('');
   const [validationErrors, setValidationErrors] = useState({});
   const [activeQuestionIdx, setActiveQuestionIdx] = useState(0);
   const [showPublishModal, setShowPublishModal] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
+
+  // Auto-graded MCQ Answer-Key Edit Modal State
+  const [answerKeyModal, setAnswerKeyModal] = useState(null);
+  const [answerKeySaving, setAnswerKeySaving] = useState(false);
+  const [answerKeyError, setAnswerKeyError] = useState('');
 
   // Question refs for smooth scrolling navigation
   const questionRefs = useRef({});
@@ -186,8 +234,220 @@ export default function SubmissionChecker({
 
   // Real-time calculation of overall, part-wise, and section-wise results
   const evaluationResult = useMemo(() => {
-    return calculateSubmissionEvaluation(activity, submission, grades);
-  }, [activity, submission, grades]);
+    return calculateSubmissionEvaluation(activity, activeSubmission, grades);
+  }, [activity, activeSubmission, grades]);
+
+  const formatOptionLabel = useCallback((question, idx) => {
+    const numIdx = Number(idx);
+    const opt = question?.options?.[numIdx];
+    if (opt && typeof opt === 'object') {
+      return opt.text ?? opt.label ?? `Option ${numIdx + 1}`;
+    }
+    return opt !== undefined && opt !== null && opt !== '' ? String(opt) : `Option ${numIdx + 1}`;
+  }, []);
+
+  const handleOpenEditAnswerModal = async (question) => {
+    if (isSharedSession || !canEvaluate || !isAutoGradedMcqQuestion(question, activity)) return;
+    setAnswerKeyError('');
+    const currentIndices = getEffectiveMcqCorrectIndices(question, activeSubmission);
+
+    // Pre-fetch activity submission stats so we only show relevant confirmation questions
+    let evaluatedCount = 0;
+    let publishedCount = 0;
+    let totalSubmissionsCount;
+    try {
+      const allSubs = await getSubmissionsByActivity(activityId);
+      totalSubmissionsCount = allSubs.length;
+      allSubs.forEach((s) => {
+        if (getSubmissionPublicationStatus(s) === 'published') publishedCount += 1;
+        if (getSubmissionEvaluationStatus(s, activity) !== 'pending' || Boolean(s.lastEvaluatedAt)) {
+          evaluatedCount += 1;
+        }
+      });
+    } catch {
+      // Fallback to current submission flags if offline
+      if (getSubmissionPublicationStatus(activeSubmission) === 'published') publishedCount = 1;
+      if (getSubmissionEvaluationStatus(activeSubmission, activity) !== 'pending') evaluatedCount = 1;
+      totalSubmissionsCount = 1;
+    }
+
+    setAnswerKeyModal({
+      step: 'edit', // 'edit' | 'confirm_scope' | 'confirm_evaluated' | 'confirm_published'
+      question,
+      oldIndices: currentIndices,
+      selectedIndices: [...currentIndices],
+      scope: null, // 'single' | 'all' (never auto-selected)
+      updateEvaluated: null, // true | false (never auto-selected)
+      updatePublished: null, // true | false (never auto-selected)
+      evaluatedCount,
+      publishedCount,
+      totalSubmissionsCount
+    });
+  };
+
+  const handleToggleAnswerKeyOption = (optIdx) => {
+    setAnswerKeyError('');
+    setAnswerKeyModal((prev) => {
+      if (!prev) return prev;
+      const allowMulti = Boolean(prev.question?.allowMultipleChoices);
+      if (allowMulti) {
+        const exists = prev.selectedIndices.includes(optIdx);
+        const next = exists
+          ? prev.selectedIndices.filter((i) => i !== optIdx)
+          : [...prev.selectedIndices, optIdx].sort((a, b) => a - b);
+        return { ...prev, selectedIndices: next };
+      }
+      return { ...prev, selectedIndices: [optIdx] };
+    });
+  };
+
+  const handleProceedFromEditStep = () => {
+    if (!answerKeyModal) return;
+    if (!answerKeyModal.selectedIndices || answerKeyModal.selectedIndices.length === 0) {
+      setAnswerKeyError('Please select at least one correct option.');
+      return;
+    }
+    const oldSorted = [...answerKeyModal.oldIndices].sort((a, b) => a - b).join(',');
+    const newSorted = [...answerKeyModal.selectedIndices].sort((a, b) => a - b).join(',');
+    if (oldSorted === newSorted) {
+      setAnswerKeyError('Please select a different option from the current correct answer.');
+      return;
+    }
+    setAnswerKeyError('');
+    setAnswerKeyModal((prev) => ({ ...prev, step: 'confirm_scope', scope: null }));
+  };
+
+  const executeAnswerKeyCorrection = async ({ scope, updateEvaluated, updatePublished }) => {
+    if (!answerKeyModal) return;
+    setAnswerKeySaving(true);
+    setAnswerKeyError('');
+    try {
+      const res = await applyMcqAnswerKeyCorrection({
+        activity,
+        questionId: answerKeyModal.question.id,
+        newCorrectIndices: answerKeyModal.selectedIndices,
+        scope,
+        targetSubmissionId: activeSubmission?.submissionId,
+        updateEvaluated: scope === 'all' ? Boolean(updateEvaluated) : true,
+        updatePublished: scope === 'all' ? Boolean(updatePublished) : false,
+        evaluator: {
+          uid: user?.uid || '',
+          name: user?.displayName || user?.email?.split('@')[0] || 'Admin',
+          email: user?.email || ''
+        },
+        expectedCorrectionVersion: activity?.answerKeyCorrectionVersion ?? null
+      });
+
+      if (scope === 'all' && res.updatedActivity) {
+        setLiveActivity(res.updatedActivity);
+      }
+
+      if (res.updatedTargetSubmission) {
+        setLiveSubmission(res.updatedTargetSubmission);
+        const qId = answerKeyModal.question.id;
+        const nextQGrade = res.updatedTargetSubmission.questionGrades?.[qId];
+        if (nextQGrade) {
+          setGrades((prev) => ({
+            ...prev,
+            [qId]: {
+              ...(prev[qId] || {}),
+              marksAwarded: nextQGrade.marksAwarded,
+              feedback: nextQGrade.feedback || '',
+              isManuallyOverridden: false
+            }
+          }));
+        }
+        setExpectedVersion(Number(res.updatedTargetSubmission.evaluationVersion || 0));
+        if (onGraded) {
+          onGraded(res.updatedTargetSubmission);
+        }
+      } else if (onReloadSubmission) {
+        onReloadSubmission();
+      }
+
+      const summaryParts = [
+        `Answer key updated (${res.recalculatedCount} submission${res.recalculatedCount === 1 ? '' : 's'} recalculated`
+      ];
+      if (res.excludedEvaluatedCount > 0) {
+        summaryParts.push(`${res.excludedEvaluatedCount} evaluated preserved`);
+      }
+      if (res.excludedPublishedCount > 0) {
+        summaryParts.push(`${res.excludedPublishedCount} published preserved`);
+      }
+      if (res.failedSubmissionIds?.length > 0) {
+        summaryParts.push(`${res.failedSubmissionIds.length} failed — please retry`);
+      }
+
+      setSaveSuccessMsg(`${summaryParts.join(', ')}).`);
+      setAnswerKeyModal(null);
+    } catch (err) {
+      setAnswerKeyError(err?.message || 'Failed to update MCQ answer key. Please try again.');
+    } finally {
+      setAnswerKeySaving(false);
+    }
+  };
+
+  const handleConfirmScopeStep = () => {
+    if (!answerKeyModal || !answerKeyModal.scope) {
+      setAnswerKeyError('Please select where to apply this corrected MCQ answer key.');
+      return;
+    }
+    setAnswerKeyError('');
+    if (answerKeyModal.scope === 'single') {
+      executeAnswerKeyCorrection({
+        scope: 'single',
+        updateEvaluated: true,
+        updatePublished: false
+      });
+      return;
+    }
+    // All Participants: check if Confirmation 2 (previously evaluated) is needed
+    if (answerKeyModal.evaluatedCount > 0) {
+      setAnswerKeyModal((prev) => ({ ...prev, step: 'confirm_evaluated', updateEvaluated: null }));
+      return;
+    }
+    // Skip Confirmation 2, check Confirmation 3 (published results)
+    if (answerKeyModal.publishedCount > 0) {
+      setAnswerKeyModal((prev) => ({ ...prev, step: 'confirm_published', updateEvaluated: true, updatePublished: null }));
+      return;
+    }
+    // Skip both confirmations if neither exists
+    executeAnswerKeyCorrection({
+      scope: 'all',
+      updateEvaluated: true,
+      updatePublished: false
+    });
+  };
+
+  const handleConfirmEvaluatedStep = () => {
+    if (!answerKeyModal || answerKeyModal.updateEvaluated === null) {
+      setAnswerKeyError('Please choose whether previously evaluated answer sheets should be updated.');
+      return;
+    }
+    setAnswerKeyError('');
+    if (answerKeyModal.publishedCount > 0) {
+      setAnswerKeyModal((prev) => ({ ...prev, step: 'confirm_published', updatePublished: null }));
+      return;
+    }
+    executeAnswerKeyCorrection({
+      scope: 'all',
+      updateEvaluated: answerKeyModal.updateEvaluated,
+      updatePublished: false
+    });
+  };
+
+  const handleConfirmPublishedStep = () => {
+    if (!answerKeyModal || answerKeyModal.updatePublished === null) {
+      setAnswerKeyError('Please choose whether published results should be updated.');
+      return;
+    }
+    setAnswerKeyError('');
+    executeAnswerKeyCorrection({
+      scope: 'all',
+      updateEvaluated: answerKeyModal.evaluatedCount > 0 ? answerKeyModal.updateEvaluated : true,
+      updatePublished: answerKeyModal.updatePublished
+    });
+  };
 
   // Handle individual marks input with validation
   const handleMarksChange = (question, val) => {
@@ -447,9 +707,13 @@ export default function SubmissionChecker({
                 <span className="badge badge-secondary text-xs">✍ Manual Evaluation</span>
               )}
             </div>
-            <h3 className="modal-title-text m-0">
-              {submission.participantData?.Name || submission.participantDetails?.Name || submission.participantName || 'Participant'} — {activity?.title}
-            </h3>
+            <ClickableTruncatedText
+              as="h3"
+              className="modal-title-text m-0"
+              label="Title"
+              prefix={`${submission.participantData?.Name || submission.participantDetails?.Name || submission.participantName || 'Participant'} — `}
+              text={activity?.title || 'Activity'}
+            />
           </div>
 
           <div className="checker-header-right flex-align-center gap-2">
@@ -739,12 +1003,11 @@ export default function SubmissionChecker({
                                     const formatMcqOption = (idx) => {
                                       const numIdx = Number(idx);
                                       const opt = q.options?.[numIdx];
-                                      if (opt && typeof opt === 'object') {
-                                        return opt.text ?? opt.label ?? `Option ${numIdx + 1}`;
-                                      }
-                                      return opt !== undefined && opt !== null && opt !== ''
-                                        ? opt
-                                        : `Option ${numIdx + 1}`;
+                                      const text =
+                                        opt && typeof opt === 'object'
+                                          ? (opt.text ?? opt.label ?? `Option ${numIdx + 1}`)
+                                          : (opt !== undefined && opt !== null && opt !== '' ? opt : `Option ${numIdx + 1}`);
+                                      return `${numIdx + 1}. ${text}`;
                                     };
                                     const hasMcqAns =
                                       studentAnswer !== undefined &&
@@ -756,12 +1019,9 @@ export default function SubmissionChecker({
                                           ? studentAnswer.map(formatMcqOption).join(', ')
                                           : formatMcqOption(studentAnswer))
                                       : null;
-                                    const validCorrectIndices =
-                                      Array.isArray(q.correctIndices) && q.correctIndices.length > 0
-                                        ? q.correctIndices
-                                        : (q.correctOptionIndex !== undefined && q.correctOptionIndex !== null
-                                            ? [q.correctOptionIndex]
-                                            : []);
+                                    const validCorrectIndices = getEffectiveMcqCorrectIndices(q, activeSubmission);
+                                    const hasParticipantOverride = Boolean(activeSubmission?.mcqAnswerKeyOverrides?.[q.id]);
+                                    const canEditThisMcqKey = !isSharedSession && canEvaluate && isAutoGradedMcqQuestion(q, activity);
                                     const correctKeyText =
                                       validCorrectIndices.length > 0
                                         ? validCorrectIndices.map(formatMcqOption).join(', ')
@@ -780,9 +1040,23 @@ export default function SubmissionChecker({
 
                                         {/* Correct Answer Display (Only when Auto-Grading MCQ is ON) */}
                                         {isAutoGradeEnabled && (
-                                          <div className="correct-choice-reference mt-2 p-2 bg-emerald-50 border border-emerald-200 rounded text-xs text-emerald-800">
-                                            <strong>Correct Key:</strong>{' '}
-                                            {correctKeyText}
+                                          <div className="correct-choice-reference mt-2 p-2 bg-emerald-50 border border-emerald-200 rounded text-xs text-emerald-800 flex-between align-center flex-wrap gap-2">
+                                            <div className="correct-key-text-wrap">
+                                              <strong>Correct Key:</strong>{' '}
+                                              <span>{correctKeyText}</span>
+                                              {hasParticipantOverride && (
+                                                <span className="badge badge-info text-xxs ml-2">Participant Override</span>
+                                              )}
+                                            </div>
+                                            {canEditThisMcqKey && (
+                                              <button
+                                                type="button"
+                                                className="btn btn-secondary btn-xs btn-edit-mcq-key"
+                                                onClick={() => handleOpenEditAnswerModal(q)}
+                                              >
+                                                Edit Answer
+                                              </button>
+                                            )}
                                           </div>
                                         )}
                                       </div>
@@ -868,6 +1142,7 @@ export default function SubmissionChecker({
                                       step="0.25"
                                       value={currentMarksAwarded}
                                       disabled={isReadOnlyShare}
+                                      onWheel={(e) => e.currentTarget.blur()}
                                       onChange={(e) => handleMarksChange(q, e.target.value)}
                                     />
                                     <span className="marks-suffix">/ {q.marks || 0}</span>
@@ -1080,6 +1355,335 @@ export default function SubmissionChecker({
                     {saving ? 'Publishing...' : 'Yes, Publish Result'}
                   </button>
                 </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* AUTO-GRADED MCQ ANSWER-KEY EDIT & CONFIRMATION MODAL */}
+        {answerKeyModal && (
+          <div className="modal-backdrop" onClick={() => !answerKeySaving && setAnswerKeyModal(null)}>
+            <div className="modal-card wide-modal answer-key-edit-modal" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-header-bar flex-between align-center">
+                <div className="min-w-0">
+                  <h3 className="modal-title-text m-0">
+                    {answerKeyModal.step === 'edit' && 'Edit Auto-Graded MCQ Answer Key'}
+                    {answerKeyModal.step === 'confirm_scope' && 'Confirm Scope of Answer Key Change'}
+                    {answerKeyModal.step === 'confirm_evaluated' && 'Previously Evaluated Answer Sheets'}
+                    {answerKeyModal.step === 'confirm_published' && 'Already Published Results'}
+                  </h3>
+                  <p className="text-xs text-muted m-0 mt-1">
+                    Updates only the correct answer key for auto-graded MCQ scoring. Participant-selected answers remain unchanged.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="modal-close-btn"
+                  onClick={() => !answerKeySaving && setAnswerKeyModal(null)}
+                  aria-label="Close"
+                >
+                  &times;
+                </button>
+              </div>
+
+              <div className="modal-body-scroll answer-key-modal-body">
+                {answerKeyError && (
+                  <div className="alert alert-error mb-3 text-xs" role="alert">
+                    <span>{answerKeyError}</span>
+                  </div>
+                )}
+
+                {answerKeyModal.step === 'edit' && (
+                  <div className="answer-key-edit-step">
+                    <div className="p-3 bg-slate-50 border rounded-xl mb-3">
+                      <span className="text-xxs font-bold uppercase tracking-wider text-muted block mb-1">Question</span>
+                      <p className="text-sm font-semibold text-dark m-0 answer-key-question-text">
+                        {answerKeyModal.question.questionText || 'MCQ Question'}
+                      </p>
+                    </div>
+
+                    <div className="answer-key-comparison-grid mb-3">
+                      <div className="p-3 rounded-xl border bg-slate-50">
+                        <span className="text-xxs font-bold uppercase tracking-wider text-muted block mb-1">
+                          Previous Correct Answer
+                        </span>
+                        <strong className="text-xs text-slate-800 break-words">
+                          {answerKeyModal.oldIndices.length > 0
+                            ? answerKeyModal.oldIndices.map((idx) => formatOptionLabel(answerKeyModal.question, idx)).join(', ')
+                            : 'Not specified'}
+                        </strong>
+                      </div>
+                      <div className="p-3 rounded-xl border bg-emerald-50 border-emerald-200">
+                        <span className="text-xxs font-bold uppercase tracking-wider text-emerald-700 block mb-1">
+                          New Correct Answer
+                        </span>
+                        <strong className="text-xs text-emerald-900 break-words">
+                          {answerKeyModal.selectedIndices.length > 0
+                            ? answerKeyModal.selectedIndices.map((idx) => formatOptionLabel(answerKeyModal.question, idx)).join(', ')
+                            : 'Select an option below'}
+                        </strong>
+                      </div>
+                    </div>
+
+                    <span className="text-xs font-bold text-dark block mb-2">
+                      Select New Correct {answerKeyModal.question.allowMultipleChoices ? 'Options' : 'Option'}:
+                    </span>
+                    <div className="answer-key-options-list">
+                      {(answerKeyModal.question.options || []).map((opt, idx) => {
+                        const isChecked = answerKeyModal.selectedIndices.includes(idx);
+                        const labelText = formatOptionLabel(answerKeyModal.question, idx);
+                        return (
+                          <label
+                            key={idx}
+                            className={`answer-key-option-row ${isChecked ? 'selected' : ''}`}
+                          >
+                            <input
+                              type={answerKeyModal.question.allowMultipleChoices ? 'checkbox' : 'radio'}
+                              name="mcq-correct-key-edit"
+                              checked={isChecked}
+                              onChange={() => handleToggleAnswerKeyOption(idx)}
+                            />
+                            <span className="answer-key-opt-letter">{String.fromCharCode(65 + idx)}.</span>
+                            <span className="answer-key-opt-text">{labelText}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {answerKeyModal.step === 'confirm_scope' && (
+                  <div className="answer-key-confirm-step">
+                    <h4 className="text-sm font-bold text-dark mb-3">
+                      Where should this corrected MCQ answer key be applied?
+                    </h4>
+                    <div className="answer-key-choice-stack">
+                      <label className={`answer-key-choice-card ${answerKeyModal.scope === 'single' ? 'selected' : ''}`}>
+                        <input
+                          type="radio"
+                          name="answer-key-scope"
+                          checked={answerKeyModal.scope === 'single'}
+                          onChange={() => {
+                            setAnswerKeyError('');
+                            setAnswerKeyModal((prev) => ({ ...prev, scope: 'single' }));
+                          }}
+                        />
+                        <div>
+                          <strong className="text-sm text-dark block">A. Only This Participant</strong>
+                          <span className="text-xs text-muted">
+                            Recalculate only this participant&apos;s auto-graded MCQ marks for this question. The shared activity answer key and other participants will not be modified.
+                          </span>
+                        </div>
+                      </label>
+
+                      <label className={`answer-key-choice-card ${answerKeyModal.scope === 'all' ? 'selected' : ''}`}>
+                        <input
+                          type="radio"
+                          name="answer-key-scope"
+                          checked={answerKeyModal.scope === 'all'}
+                          onChange={() => {
+                            setAnswerKeyError('');
+                            setAnswerKeyModal((prev) => ({ ...prev, scope: 'all' }));
+                          }}
+                        />
+                        <div>
+                          <strong className="text-sm text-dark block">B. All Participants</strong>
+                          <span className="text-xs text-muted">
+                            Update the shared correct answer key for this MCQ question and apply it to eligible participant submissions ({answerKeyModal.totalSubmissionsCount} total submission{answerKeyModal.totalSubmissionsCount === 1 ? '' : 's'}).
+                          </span>
+                        </div>
+                      </label>
+                    </div>
+                  </div>
+                )}
+
+                {answerKeyModal.step === 'confirm_evaluated' && (
+                  <div className="answer-key-confirm-step">
+                    <h4 className="text-sm font-bold text-dark mb-3">
+                      Some participant answer sheets have already been checked/evaluated. Should their auto-graded MCQ marks for this question also be updated?
+                    </h4>
+                    <div className="answer-key-choice-stack">
+                      <label className={`answer-key-choice-card ${answerKeyModal.updateEvaluated === true ? 'selected' : ''}`}>
+                        <input
+                          type="radio"
+                          name="answer-key-eval-policy"
+                          checked={answerKeyModal.updateEvaluated === true}
+                          onChange={() => {
+                            setAnswerKeyError('');
+                            setAnswerKeyModal((prev) => ({ ...prev, updateEvaluated: true }));
+                          }}
+                        />
+                        <div>
+                          <strong className="text-sm text-dark block">A. Yes, Update Previously Evaluated Answer Sheets</strong>
+                          <span className="text-xs text-muted">
+                            Recalculate this auto-graded MCQ question and update totals while preserving original answers, Written/Upload marks, and evaluator remarks.
+                          </span>
+                        </div>
+                      </label>
+
+                      <label className={`answer-key-choice-card ${answerKeyModal.updateEvaluated === false ? 'selected' : ''}`}>
+                        <input
+                          type="radio"
+                          name="answer-key-eval-policy"
+                          checked={answerKeyModal.updateEvaluated === false}
+                          onChange={() => {
+                            setAnswerKeyError('');
+                            setAnswerKeyModal((prev) => ({ ...prev, updateEvaluated: false }));
+                          }}
+                        />
+                        <div>
+                          <strong className="text-sm text-dark block">B. No, Keep Previously Evaluated Answer Sheets Unchanged</strong>
+                          <span className="text-xs text-muted">
+                            Preserve existing marks and totals for previously evaluated submissions and apply the new key only to unevaluated submissions.
+                          </span>
+                        </div>
+                      </label>
+                    </div>
+                  </div>
+                )}
+
+                {answerKeyModal.step === 'confirm_published' && (
+                  <div className="answer-key-confirm-step">
+                    <h4 className="text-sm font-bold text-dark mb-3">
+                      Some participant results have already been published. Should their auto-graded MCQ marks and published results also be updated?
+                    </h4>
+                    <div className="answer-key-choice-stack">
+                      <label className={`answer-key-choice-card ${answerKeyModal.updatePublished === true ? 'selected' : ''}`}>
+                        <input
+                          type="radio"
+                          name="answer-key-pub-policy"
+                          checked={answerKeyModal.updatePublished === true}
+                          onChange={() => {
+                            setAnswerKeyError('');
+                            setAnswerKeyModal((prev) => ({ ...prev, updatePublished: true }));
+                          }}
+                        />
+                        <div>
+                          <strong className="text-sm text-dark block">A. Yes, Update Published Results</strong>
+                          <span className="text-xs text-muted">
+                            Recalculate this auto-graded MCQ, update totals and percentages, keep results published, and record the previous marks in audit history.
+                          </span>
+                        </div>
+                      </label>
+
+                      <label className={`answer-key-choice-card ${answerKeyModal.updatePublished === false ? 'selected' : ''}`}>
+                        <input
+                          type="radio"
+                          name="answer-key-pub-policy"
+                          checked={answerKeyModal.updatePublished === false}
+                          onChange={() => {
+                            setAnswerKeyError('');
+                            setAnswerKeyModal((prev) => ({ ...prev, updatePublished: false }));
+                          }}
+                        />
+                        <div>
+                          <strong className="text-sm text-dark block">B. No, Keep Published Results Unchanged</strong>
+                          <span className="text-xs text-muted">
+                            Keep all published results and marks unchanged, and apply the new key only to eligible unpublished submissions.
+                          </span>
+                        </div>
+                      </label>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="modal-footer-bar answer-key-modal-footer">
+                {answerKeyModal.step === 'edit' && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => setAnswerKeyModal(null)}
+                      disabled={answerKeySaving}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={handleProceedFromEditStep}
+                      disabled={answerKeySaving}
+                    >
+                      Save
+                    </button>
+                  </>
+                )}
+
+                {answerKeyModal.step === 'confirm_scope' && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => {
+                        setAnswerKeyError('');
+                        setAnswerKeyModal((prev) => ({ ...prev, step: 'edit' }));
+                      }}
+                      disabled={answerKeySaving}
+                    >
+                      Back
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={handleConfirmScopeStep}
+                      disabled={answerKeySaving || !answerKeyModal.scope}
+                    >
+                      {answerKeySaving ? 'Applying...' : 'Continue'}
+                    </button>
+                  </>
+                )}
+
+                {answerKeyModal.step === 'confirm_evaluated' && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => {
+                        setAnswerKeyError('');
+                        setAnswerKeyModal((prev) => ({ ...prev, step: 'confirm_scope' }));
+                      }}
+                      disabled={answerKeySaving}
+                    >
+                      Back
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={handleConfirmEvaluatedStep}
+                      disabled={answerKeySaving || answerKeyModal.updateEvaluated === null}
+                    >
+                      {answerKeySaving ? 'Applying...' : 'Continue'}
+                    </button>
+                  </>
+                )}
+
+                {answerKeyModal.step === 'confirm_published' && (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => {
+                        setAnswerKeyError('');
+                        setAnswerKeyModal((prev) => ({
+                          ...prev,
+                          step: prev.evaluatedCount > 0 ? 'confirm_evaluated' : 'confirm_scope'
+                        }));
+                      }}
+                      disabled={answerKeySaving}
+                    >
+                      Back
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={handleConfirmPublishedStep}
+                      disabled={answerKeySaving || answerKeyModal.updatePublished === null}
+                    >
+                      {answerKeySaving ? 'Updating Results...' : 'Confirm & Apply'}
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           </div>

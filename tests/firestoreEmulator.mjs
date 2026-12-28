@@ -479,3 +479,113 @@ test('Regression Tests 1-8: participantLimit=3 allows 3 unique participants, han
   });
   assert.equal(validUids.size, 1);
 });
+
+test('Large Evaluation & Security: Owner and Eval Admin save/publish large chunked submissions while participants/edit-only/unrelated users are blocked', async () => {
+  const largeWrittenAnswer = 'LargeAnswer_'.repeat(30_000); // ~360 KB
+  const largeParticipantForm = {
+    Name: 'Large Participant',
+    LongBio: 'Bio_'.repeat(30_000) // ~120 KB
+  };
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'submissions', 'sub_large_1'), {
+      submissionId: 'sub_large_1',
+      activityId: 'act_1',
+      userUid: 'student_1',
+      answers: { q_written_1: largeWrittenAnswer, q_mcq_1: 0 },
+      participantData: largeParticipantForm,
+      questionGrades: {},
+      evaluationStatus: 'pending',
+      isPublished: false,
+      evaluationVersion: 0
+    });
+  });
+
+  const ownerDb = testEnv.authenticatedContext('owner_1').firestore();
+  const evalAdminDb = testEnv.authenticatedContext('eval_admin_1').firestore();
+  const editOnlyDb = testEnv.authenticatedContext('edit_only_admin').firestore();
+  const studentDb = testEnv.authenticatedContext('student_1').firestore();
+  const outsiderDb = testEnv.authenticatedContext('outsider_99').firestore();
+
+  // 1. Evaluation Admin writes chunk_0 and evaluationData/summary and updates submission draft
+  await assertSucceeds(
+    setDoc(doc(evalAdminDb, 'submissions', 'sub_large_1', 'evaluationChunks', 'chunk_0'), {
+      chunkId: 'chunk_0',
+      chunkIndex: 0,
+      submissionId: 'sub_large_1',
+      activityId: 'act_1',
+      userUid: 'student_1',
+      questionGrades: { q_written_1: { marksAwarded: 9, maxMarks: 10, feedback: 'Great detail' } },
+      updatedAt: new Date().toISOString()
+    })
+  );
+  await assertSucceeds(
+    setDoc(doc(evalAdminDb, 'submissions', 'sub_large_1', 'evaluationData', 'summary'), {
+      submissionId: 'sub_large_1',
+      activityId: 'act_1',
+      userUid: 'student_1',
+      overallRemark: 'Draft saved cleanly',
+      score: 9,
+      isPublished: false,
+      updatedAt: new Date().toISOString()
+    })
+  );
+  await assertSucceeds(
+    updateDoc(doc(evalAdminDb, 'submissions', 'sub_large_1'), {
+      hasExternalEvaluationChunks: true,
+      evaluationChunkIds: ['chunk_0'],
+      score: 9,
+      evaluationStatus: 'partially_checked',
+      evaluationVersion: 1,
+      updatedAt: new Date().toISOString()
+    })
+  );
+
+  // 2. Owner publishes the large evaluation
+  await assertSucceeds(
+    updateDoc(doc(ownerDb, 'submissions', 'sub_large_1'), {
+      isPublished: true,
+      publicationStatus: 'published',
+      evaluationStatus: 'completed',
+      evaluationVersion: 2,
+      updatedAt: new Date().toISOString()
+    })
+  );
+
+  // 3. Participant can read their own published summary and chunks, but CANNOT modify marks or publish
+  await assertSucceeds(getDoc(doc(studentDb, 'submissions', 'sub_large_1', 'evaluationData', 'summary')));
+  await assertSucceeds(getDoc(doc(studentDb, 'submissions', 'sub_large_1', 'evaluationChunks', 'chunk_0')));
+  await assertFails(
+    updateDoc(doc(studentDb, 'submissions', 'sub_large_1'), { score: 100, isPublished: true })
+  );
+  await assertFails(
+    setDoc(doc(studentDb, 'submissions', 'sub_large_1', 'evaluationChunks', 'chunk_0'), {
+      activityId: 'act_1',
+      userUid: 'student_1',
+      questionGrades: { q_written_1: { marksAwarded: 100 } }
+    })
+  );
+
+  // 4. Edit-only Admin and unrelated outsider CANNOT write evaluation chunks, summary, or submission marks
+  await assertFails(
+    updateDoc(doc(editOnlyDb, 'submissions', 'sub_large_1'), { score: 5 })
+  );
+  await assertFails(
+    setDoc(doc(editOnlyDb, 'submissions', 'sub_large_1', 'evaluationData', 'summary'), {
+      activityId: 'act_1',
+      userUid: 'student_1',
+      score: 5
+    })
+  );
+  await assertFails(getDoc(doc(outsiderDb, 'submissions', 'sub_large_1', 'evaluationChunks', 'chunk_0')));
+
+  // 5. Cross-activity tampering is rejected
+  await assertFails(
+    setDoc(doc(evalAdminDb, 'submissions', 'sub_large_1', 'evaluationChunks', 'chunk_tamper'), {
+      activityId: 'other_activity',
+      userUid: 'student_1',
+      questionGrades: {}
+    })
+  );
+});

@@ -107,10 +107,7 @@ service cloud.firestore {
       return canReadSubmissionViaShare(activityId, submissionId, resource.data) &&
         share.editingPermission == 'ALLOW_CHANGES' &&
         (share.shareType == 'INDIVIDUAL' || share.visibilityMode != 'CHECKED') &&
-        request.resource.data.userUid == resource.data.userUid &&
-        request.resource.data.activityId == resource.data.activityId &&
-        request.resource.data.answers == resource.data.answers &&
-        request.resource.data.participantData == resource.data.participantData &&
+        !anyKeyChanged(['userUid', 'activityId', 'answers', 'participantData']) &&
         (!('isPublished' in resource.data) || request.resource.data.isPublished == resource.data.isPublished) &&
         (!('publicationStatus' in resource.data) || request.resource.data.publicationStatus == resource.data.publicationStatus) &&
         (!('resultsPublished' in resource.data) || request.resource.data.resultsPublished == resource.data.resultsPublished) &&
@@ -189,6 +186,10 @@ service cloud.firestore {
       let touchesBasic = anyKeyChanged(basicKeys);
       let touchesQuestions = anyKeyChanged(questionKeys);
       let touchesForm = anyKeyChanged(formKeys);
+      let isAnswerKeyOnlyUpdate = onlyKeysChanged([
+        'parts', 'sections', 'answerKeyCorrectionVersion',
+        'updatedAt', 'lastModifiedByUid', 'lastModifiedByName'
+      ]);
 
       return isActiveAdminOf(resource.data) &&
         unchangedAdminFields() &&
@@ -201,11 +202,11 @@ service cloud.firestore {
           'duration', 'password', 'participantLimit', 'autoGradeMCQ',
           'enableNegativeMarking', 'negativeMarkValue', 'showPercentageScore',
           'examMonitoring',
-          'parts', 'sections', 'participantForm',
+          'parts', 'sections', 'answerKeyCorrectionVersion', 'participantForm',
           'updatedAt', 'lastModifiedByUid', 'lastModifiedByName'
         ]) &&
         (!touchesBasic || hasPerm(resource.data, 'edit')) &&
-        (!touchesQuestions || hasPerm(resource.data, 'questionGeneration')) &&
+        (!touchesQuestions || hasPerm(resource.data, 'questionGeneration') || (isAnswerKeyOnlyUpdate && hasPerm(resource.data, 'evaluation'))) &&
         (!touchesForm || hasPerm(resource.data, 'participantFormGeneration')) &&
         (!touchesQuestions || hasPerm(resource.data, 'edit') ||
           ((!('parts' in resource.data) || !(resource.data.parts is list) || request.resource.data.parts.size() >= resource.data.parts.size()) &&
@@ -514,28 +515,87 @@ service cloud.firestore {
         canListSubmissionsViaShare(resource.data.activityId)
       );
 
-      allow create: if isSignedIn() &&
-        request.resource.data.userUid == request.auth.uid &&
+      allow create: if isSignedIn() && (
+        hasActivityPermById(request.resource.data.activityId, 'evaluation') ||
         (
-          !exists(/databases/$(database)/documents/activities/$(request.resource.data.activityId)/attempts/$(request.auth.uid)) ||
+          request.resource.data.userUid == request.auth.uid &&
           (
-            get(/databases/$(database)/documents/activities/$(request.resource.data.activityId)/attempts/$(request.auth.uid)).data.attemptStatus != 'BLOCKED' &&
-            get(/databases/$(database)/documents/activities/$(request.resource.data.activityId)/attempts/$(request.auth.uid)).data.attemptStatus != 'PAUSED'
+            !exists(/databases/$(database)/documents/activities/$(request.resource.data.activityId)/attempts/$(request.auth.uid)) ||
+            (
+              get(/databases/$(database)/documents/activities/$(request.resource.data.activityId)/attempts/$(request.auth.uid)).data.attemptStatus != 'BLOCKED' &&
+              get(/databases/$(database)/documents/activities/$(request.resource.data.activityId)/attempts/$(request.auth.uid)).data.attemptStatus != 'PAUSED'
+            )
           )
-        );
+        )
+      );
 
       allow update: if isSignedIn() && (
         (
           hasActivityPermById(resource.data.activityId, 'evaluation') &&
-          request.resource.data.userUid == resource.data.userUid &&
-          request.resource.data.activityId == resource.data.activityId &&
-          request.resource.data.answers == resource.data.answers &&
-          request.resource.data.participantData == resource.data.participantData
+          !anyKeyChanged(['userUid', 'activityId', 'answers', 'participantData'])
         ) ||
         canUpdateSubmissionViaShare(resource.data.activityId, submissionId)
       );
 
       allow delete: if isSignedIn() && isActivityOwnerById(resource.data.activityId);
+
+      // Large Evaluation Summary Subcollection (1 MiB-safe overflow storage)
+      match /evaluationData/{docId} {
+        allow read: if isSignedIn() && exists(/databases/$(database)/documents/submissions/$(submissionId)) && (
+          get(/databases/$(database)/documents/submissions/$(submissionId)).data.userUid == request.auth.uid ||
+          hasActivityPermById(get(/databases/$(database)/documents/submissions/$(submissionId)).data.activityId, 'evaluation') ||
+          canReadSubmissionViaShare(
+            get(/databases/$(database)/documents/submissions/$(submissionId)).data.activityId,
+            submissionId,
+            get(/databases/$(database)/documents/submissions/$(submissionId)).data
+          )
+        );
+        allow create, update: if isSignedIn() &&
+          exists(/databases/$(database)/documents/submissions/$(submissionId)) &&
+          request.resource.data.activityId == get(/databases/$(database)/documents/submissions/$(submissionId)).data.activityId &&
+          request.resource.data.userUid == get(/databases/$(database)/documents/submissions/$(submissionId)).data.userUid &&
+          (
+            hasActivityPermById(get(/databases/$(database)/documents/submissions/$(submissionId)).data.activityId, 'evaluation') ||
+            (
+              canUpdateSubmissionViaShare(
+                get(/databases/$(database)/documents/submissions/$(submissionId)).data.activityId,
+                submissionId
+              ) &&
+              (!('isPublished' in request.resource.data) ||
+               request.resource.data.isPublished == get(/databases/$(database)/documents/submissions/$(submissionId)).data.isPublished)
+            )
+          );
+        allow delete: if isSignedIn() &&
+          exists(/databases/$(database)/documents/submissions/$(submissionId)) &&
+          hasActivityPermById(get(/databases/$(database)/documents/submissions/$(submissionId)).data.activityId, 'evaluation');
+      }
+
+      // Chunked Question-Level Evaluation Subcollection (1 MiB-safe per-question marks/feedback)
+      match /evaluationChunks/{chunkId} {
+        allow read: if isSignedIn() && exists(/databases/$(database)/documents/submissions/$(submissionId)) && (
+          get(/databases/$(database)/documents/submissions/$(submissionId)).data.userUid == request.auth.uid ||
+          hasActivityPermById(get(/databases/$(database)/documents/submissions/$(submissionId)).data.activityId, 'evaluation') ||
+          canReadSubmissionViaShare(
+            get(/databases/$(database)/documents/submissions/$(submissionId)).data.activityId,
+            submissionId,
+            get(/databases/$(database)/documents/submissions/$(submissionId)).data
+          )
+        );
+        allow create, update: if isSignedIn() &&
+          exists(/databases/$(database)/documents/submissions/$(submissionId)) &&
+          request.resource.data.activityId == get(/databases/$(database)/documents/submissions/$(submissionId)).data.activityId &&
+          request.resource.data.userUid == get(/databases/$(database)/documents/submissions/$(submissionId)).data.userUid &&
+          (
+            hasActivityPermById(get(/databases/$(database)/documents/submissions/$(submissionId)).data.activityId, 'evaluation') ||
+            canUpdateSubmissionViaShare(
+              get(/databases/$(database)/documents/submissions/$(submissionId)).data.activityId,
+              submissionId
+            )
+          );
+        allow delete: if isSignedIn() &&
+          exists(/databases/$(database)/documents/submissions/$(submissionId)) &&
+          hasActivityPermById(get(/databases/$(database)/documents/submissions/$(submissionId)).data.activityId, 'evaluation');
+      }
     }
   }
 }

@@ -20,6 +20,7 @@ import SubmissionChecker from './SubmissionChecker';
 import ActivityAccessDenied from './ActivityAccessDenied';
 import { AnswerSheetShareWizardModal, ShareManagementModal } from './AnswerSheetShareModals';
 import { SHARE_TYPES } from '../../services/answerSheetShareService';
+import ClickableTruncatedText from '../Common/ClickableTruncatedText';
 
 export default function SubmissionsList({ user, onBack, filterActivityId }) {
   const [submissions, setSubmissions] = useState([]);
@@ -516,7 +517,12 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
           <div className="toolbar-left">
             <span className="badge badge-primary">{currentActivity?.purpose || 'Exam'} Submissions</span>
             {currentActivity?.subject && (
-              <span className="badge badge-secondary">{currentActivity.subject}</span>
+              <ClickableTruncatedText
+                as="span"
+                className="badge badge-secondary"
+                label="Subject"
+                text={currentActivity.subject}
+              />
             )}
           </div>
         ) : (
@@ -524,15 +530,23 @@ export default function SubmissionsList({ user, onBack, filterActivityId }) {
             <button type="button" className="btn btn-ghost btn-sm mb-2" onClick={onBack}>
               ← Back to Admin Home
             </button>
-            <div className="flex-align-center gap-2 mb-1">
+            <div className="flex-align-center gap-2 mb-1 flex-wrap" style={{ minWidth: 0, maxWidth: '100%' }}>
               <span className="badge badge-primary">{currentActivity?.purpose || 'Exam'} Submissions</span>
               {currentActivity?.subject && (
-                <span className="badge badge-secondary">{currentActivity.subject}</span>
+                <ClickableTruncatedText
+                  as="span"
+                  className="badge badge-secondary"
+                  label="Subject"
+                  text={currentActivity.subject}
+                />
               )}
             </div>
-            <h2 className="view-title m-0">
-              {currentActivity?.title || 'Participant Submissions Review'}
-            </h2>
+            <ClickableTruncatedText
+              as="h2"
+              className="view-title m-0"
+              label="Title"
+              text={currentActivity?.title || 'Participant Submissions Review'}
+            />
             <p className="view-subtitle mt-1">
               Review participant answers, evaluate responses, award marks, and publish official results.
             </p>

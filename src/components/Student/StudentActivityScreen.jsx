@@ -11,6 +11,7 @@ import {
   ensureParticipantSlotWithinLimit
 } from '../../services/submissionService';
 import { syncServerTime, getSynchronizedTime, parseActivityTime } from '../../services/timeSyncService';
+import ClickableTruncatedText from '../Common/ClickableTruncatedText';
 import {
   getParticipantAttempt,
   subscribeParticipantAttempt,
@@ -867,13 +868,20 @@ export default function StudentActivityScreen({
               <span className="activity-purpose-label">
                 {activity.purpose || 'Exam'}
               </span>
-              <h2 className="activity-title-headline">
-                {activity.title}
-              </h2>
+              <ClickableTruncatedText
+                as="h2"
+                className="activity-title-headline"
+                label="Title"
+                text={activity.title}
+              />
               {activity.subject && (
-                <span className="activity-subject-badge">
-                  Subject: {activity.subject}
-                </span>
+                <ClickableTruncatedText
+                  as="span"
+                  className="activity-subject-badge"
+                  label="Subject"
+                  prefix="Subject: "
+                  text={activity.subject}
+                />
               )}
             </div>
 
@@ -1118,8 +1126,14 @@ export default function StudentActivityScreen({
                 const isReq = field.isOptional !== true;
                 return (
                   <div key={field.id || key} className="form-group mb-0 text-left">
-                    <label className="form-label text-xs font-bold">
-                      {field.label} {isReq && <span className="req-star">*</span>}
+                    <label className="form-label text-xs font-bold participant-form-field-label">
+                      <ClickableTruncatedText
+                        as="span"
+                        className="participant-field-label-ellipsis"
+                        label="Field Label"
+                        text={field.label || 'Field'}
+                      />
+                      {isReq && <span className="req-star ml-1">*</span>}
                     </label>
                     <input
                       type="text"
@@ -1466,7 +1480,12 @@ export default function StudentActivityScreen({
               <span className="activity-purpose-label">
                 Participant Details
               </span>
-              <h3 className="participant-form-title">{activity.title}</h3>
+              <ClickableTruncatedText
+                as="h3"
+                className="participant-form-title"
+                label="Title"
+                text={activity.title}
+              />
               {hasMultipleSections && selectedSectionName && (
                 <div className="selected-group-badge-box mb-3 p-2.5 bg-indigo-50 border border-indigo-200 rounded-lg flex-between align-center">
                   <span className="text-xs text-indigo-950 font-semibold">
@@ -1501,13 +1520,18 @@ export default function StudentActivityScreen({
 
                 return (
                   <div key={f.id || idx} className="form-group mb-0">
-                    <label className="form-label font-semibold text-sm flex-between align-center mb-1">
-                      <span>
-                        {f.label || `Field ${idx + 1}`}
+                    <label className="form-label font-semibold text-sm flex-between align-center gap-2 mb-1 participant-form-field-label-row">
+                      <span className="participant-field-label-left">
+                        <ClickableTruncatedText
+                          as="span"
+                          className="participant-field-label-ellipsis"
+                          label="Field Label"
+                          text={f.label || `Field ${idx + 1}`}
+                        />
                         {isRequired && <span className="req-star ml-1 text-danger font-bold">*</span>}
                       </span>
                       {!isRequired && (
-                        <span className="badge badge-secondary text-xs font-normal">Optional</span>
+                        <span className="badge badge-secondary text-xs font-normal" style={{ flexShrink: 0 }}>Optional</span>
                       )}
                     </label>
                     <input
@@ -1582,13 +1606,20 @@ export default function StudentActivityScreen({
               <span className="activity-purpose-label">
                 {activity.purpose || 'Exam'}
               </span>
-              <h2 className="activity-title-headline">
-                {activity.title}
-              </h2>
+              <ClickableTruncatedText
+                as="h2"
+                className="activity-title-headline"
+                label="Title"
+                text={activity.title}
+              />
               {activity.subject && (
-                <span className="activity-subject-badge">
-                  Subject: {activity.subject}
-                </span>
+                <ClickableTruncatedText
+                  as="span"
+                  className="activity-subject-badge"
+                  label="Subject"
+                  prefix="Subject: "
+                  text={activity.subject}
+                />
               )}
             </div>
 
@@ -1686,9 +1717,12 @@ export default function StudentActivityScreen({
             <span className="activity-purpose-label">
               {activity.purpose || 'Exam'}
             </span>
-            <h2 className="activity-title-headline">
-              {activity.title}
-            </h2>
+            <ClickableTruncatedText
+              as="h2"
+              className="activity-title-headline"
+              label="Title"
+              text={activity.title}
+            />
           </div>
 
           {/* ACTIVITY SUMMARY DETAILS */}
@@ -1696,7 +1730,12 @@ export default function StudentActivityScreen({
             {activity.subject && (
               <div className="info-detail-row">
                 <span className="text-xs font-semibold text-muted">Subject</span>
-                <span className="text-xs font-bold text-dark">{activity.subject}</span>
+                <ClickableTruncatedText
+                  as="span"
+                  className="text-xs font-bold text-dark info-detail-value"
+                  label="Subject"
+                  text={activity.subject}
+                />
               </div>
             )}
 

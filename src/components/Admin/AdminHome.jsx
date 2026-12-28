@@ -16,6 +16,7 @@ import { sortNewestFirst } from '../../utils/timeUtils';
 import SubmissionsList from './SubmissionsList';
 import ManageAdminsModal from './ManageAdminsModal';
 import ActivityAccessDenied from './ActivityAccessDenied';
+import ClickableTruncatedText from '../Common/ClickableTruncatedText';
 
 export default function AdminHome({
   user,
@@ -457,18 +458,33 @@ export default function AdminHome({
 
                   {renderRoleAndPermissionsBadges(act)}
 
-                  <h3 className="card-activity-title">{act.title || 'Untitled Activity Draft'}</h3>
+                  <ClickableTruncatedText
+                    as="h3"
+                    className="card-activity-title"
+                    label="Title"
+                    text={act.title || 'Untitled Activity Draft'}
+                  />
 
                   {act.subject && (
                     <p className="card-activity-subject">
-                      <strong>Subject:</strong> {act.subject}
+                      <ClickableTruncatedText
+                        as="span"
+                        label="Subject"
+                        prefix={<strong>Subject: </strong>}
+                        text={act.subject}
+                      />
                     </p>
                   )}
 
                   <div className="card-info-list">
                     <div className="info-item">
                       <span className="info-label">Primary Owner:</span>
-                      <span className="info-value">{act.ownerName || act.adminName || 'Owner'}</span>
+                      <ClickableTruncatedText
+                        as="span"
+                        className="info-value"
+                        label="Admin Name"
+                        text={act.ownerName || act.adminName || 'Owner'}
+                      />
                     </div>
                     <div className="info-item">
                       <span className="info-label">Last Updated:</span>
@@ -588,9 +604,12 @@ export default function AdminHome({
                         </span>
                         <span className="active-badge-pill">● Active</span>
                       </div>
-                      <h4 className="history-item-title history-minimal-title">
-                        {act.title || 'Untitled Activity'}
-                      </h4>
+                      <ClickableTruncatedText
+                        as="h4"
+                        className="history-item-title history-minimal-title"
+                        label="Title"
+                        text={act.title || 'Untitled Activity'}
+                      />
                     </div>
 
                     <div className="history-item-meta history-minimal-meta">
@@ -726,11 +745,21 @@ export default function AdminHome({
 
                   {renderRoleAndPermissionsBadges(act)}
 
-                  <h3 className="card-activity-title">{act.title || 'Untitled Activity'}</h3>
+                  <ClickableTruncatedText
+                    as="h3"
+                    className="card-activity-title"
+                    label="Title"
+                    text={act.title || 'Untitled Activity'}
+                  />
 
                   {act.subject && (
                     <p className="card-activity-subject">
-                      <strong>Subject:</strong> {act.subject}
+                      <ClickableTruncatedText
+                        as="span"
+                        label="Subject"
+                        prefix={<strong>Subject: </strong>}
+                        text={act.subject}
+                      />
                     </p>
                   )}
 
@@ -1022,9 +1051,18 @@ export default function AdminHome({
                       {act.purpose || 'Exam'}
                     </span>
                     <div className="admin-completed-title-wrap">
-                      <h4>{act.title || 'Untitled Activity'}</h4>
+                      <ClickableTruncatedText
+                        as="h4"
+                        label="Title"
+                        text={act.title || 'Untitled Activity'}
+                      />
                       {act.subject && (
-                        <span className="text-xs text-muted">{act.subject}</span>
+                        <ClickableTruncatedText
+                          as="span"
+                          className="text-xs text-muted admin-completed-subject"
+                          label="Subject"
+                          text={act.subject}
+                        />
                       )}
                     </div>
                   </div>
@@ -1219,10 +1257,14 @@ export default function AdminHome({
         <div className="modal-backdrop" onClick={handleCloseSubmissions}>
           <div className="modal-card extra-wide-modal fullscreen-modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header-bar flex-between">
-              <div>
-                <h3 className="modal-title-text">
-                  Submissions: {selectedSubmissionsActivity.title || 'Activity'}
-                </h3>
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <ClickableTruncatedText
+                  as="h3"
+                  className="modal-title-text"
+                  label="Title"
+                  prefix="Submissions: "
+                  text={selectedSubmissionsActivity.title || 'Activity'}
+                />
                 <p className="modal-subtext">Review answers, grade student papers, and update scores.</p>
               </div>
               <button

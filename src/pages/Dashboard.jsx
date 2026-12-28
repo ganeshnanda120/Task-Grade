@@ -4,6 +4,7 @@ import { auth } from '../firebase';
 import { useRouter, matchRoute } from '../router';
 import { getTimeBasedGreeting } from '../utils/greetingUtils';
 import ActivityAccessDenied from '../components/Admin/ActivityAccessDenied';
+import ClickableTruncatedText from '../components/Common/ClickableTruncatedText';
 
 const ProfileModal = lazy(() => import('../components/Profile/ProfileModal'));
 const CreateActivityWizard = lazy(() => import('../components/Admin/CreateActivityWizard'));
@@ -681,12 +682,31 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
                 <div className="found-activity-card fade-in mt-4">
                   <div className="found-activity-header">
                     <span className="type-tag-badge">{joinedActivity.purpose || 'Exam'}</span>
-                    <h3 className="found-title">{joinedActivity.title}</h3>
+                    <ClickableTruncatedText
+                      as="h3"
+                      className="found-title"
+                      label="Title"
+                      text={joinedActivity.title}
+                    />
                   </div>
                   {joinedActivity.institutionName && (
-                    <p className="found-institution">Institution: {joinedActivity.institutionName}</p>
+                    <p className="found-institution">
+                      <ClickableTruncatedText
+                        as="span"
+                        label="Institution"
+                        prefix="Institution: "
+                        text={joinedActivity.institutionName}
+                      />
+                    </p>
                   )}
-                  <p className="found-admin">Admin: {joinedActivity.adminName}</p>
+                  <p className="found-admin">
+                    <ClickableTruncatedText
+                      as="span"
+                      label="Admin Name"
+                      prefix="Admin: "
+                      text={joinedActivity.adminName}
+                    />
+                  </p>
 
                   <div className="found-actions mt-4 pt-3 border-top">
                     <button
@@ -780,7 +800,11 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
                           <span className={`type-badge ${item.type}`}>
                             {item.purpose || item.type.toUpperCase()}
                           </span>
-                          <h4>{item.title}</h4>
+                          <ClickableTruncatedText
+                            as="h4"
+                            label="Title"
+                            text={item.title}
+                          />
                           {item.isDeletedByAdmin && (
                             <span
                               className="history-deleted-warning"

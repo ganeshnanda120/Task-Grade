@@ -389,7 +389,7 @@ export default function MCQEditorPage({
               {showPartBadge && <span className="badge-part-name">Part: {partTitle}</span>}
             </div>
             <h1 className="mcq-page-title" style={{ margin: 0, padding: 0, lineHeight: '1.2' }}>
-              {editingQuestionIndex !== null ? 'Edit MCQ' : 'Add New MCQ'}
+              {editingQuestionIndex !== null ? 'Edit MCQ' : 'MCQ'}
             </h1>
           </div>
         </div>

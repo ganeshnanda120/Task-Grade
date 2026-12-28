@@ -23,6 +23,7 @@ import {
   resolveSelectedOrBranch
 } from '../../utils/questionCombinationUtils';
 import logoImg from '../../assets/logo.png';
+import ClickableTruncatedText from '../Common/ClickableTruncatedText';
 
 export default function StudentAttendancePaper({
   activity,
@@ -1789,9 +1790,12 @@ export default function StudentAttendancePaper({
             <span className="text-xxs font-bold uppercase tracking-wider text-primary block mb-2">
               Active Part Details
             </span>
-            <h3 className="text-sm font-bold text-dark m-0 mb-2 leading-snug">
-              {singlePartDisplayTitle || activePart?.title || `Part ${safePartIdx + 1}`}
-            </h3>
+            <ClickableTruncatedText
+              as="h3"
+              className="text-sm font-bold text-dark m-0 mb-2 leading-snug block"
+              label="Active Part Details"
+              text={singlePartDisplayTitle || activePart?.title || `Part ${safePartIdx + 1}`}
+            />
             <div className="text-xs text-muted flex-align-center gap-2 mb-3.5 font-medium">
               <span>{activeQuestions.length} Questions</span>
               {activePart?.partTotalMarks && <span>• {activePart.partTotalMarks} Marks</span>}
@@ -1861,9 +1865,12 @@ export default function StudentAttendancePaper({
         {/* RIGHT / MAIN CONTENT AREA */}
         <main className="student-main-content">
           <div className="student-activity-title-banner">
-            <h1 className="student-activity-main-title" title={activity?.title || 'Task Grade Activity'}>
-              {activity?.title || 'Task Grade Activity'}
-            </h1>
+            <ClickableTruncatedText
+              as="h1"
+              className="student-activity-main-title"
+              label="Title"
+              text={activity?.title || 'Task Grade Activity'}
+            />
             <div className="student-progress-pill text-xs font-semibold">
               <span className="answered-num text-primary font-bold">{totalAnsweredCount}</span>/{targetSectionQuestions.length} Answered
             </div>
@@ -1886,9 +1893,12 @@ export default function StudentAttendancePaper({
           <div className="mobile-only-part-summary mb-4">
             <div className="p-4 bg-white border rounded-xl shadow-sm mb-3 flex-between align-center gap-2">
               <div style={{ minWidth: 0, flex: 1 }}>
-                <span className="text-xs font-bold text-dark block truncate" title={singlePartDisplayTitle || activePart?.title || `Part ${safePartIdx + 1}`}>
-                  {singlePartDisplayTitle || activePart?.title || `Part ${safePartIdx + 1}`}
-                </span>
+                <ClickableTruncatedText
+                  as="span"
+                  className="text-xs font-bold text-dark block"
+                  label="Active Part Details"
+                  text={singlePartDisplayTitle || activePart?.title || `Part ${safePartIdx + 1}`}
+                />
                 <span className="text-xxs text-muted">{activeQuestions.length} Questions • {activePart?.partTotalMarks || 0} Marks</span>
               </div>
               <span className="text-xs font-bold text-primary bg-indigo-50 px-2.5 py-1 rounded-md">

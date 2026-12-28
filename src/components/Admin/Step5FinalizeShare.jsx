@@ -6,6 +6,7 @@ import {
   getCachedOwnerSessionInviteUrl,
   subscribeActivityInvitations
 } from '../../services/invitationService';
+import ClickableTruncatedText from '../Common/ClickableTruncatedText';
 
 export default function Step5FinalizeShare({
   activityId,
@@ -123,7 +124,12 @@ export default function Step5FinalizeShare({
       <div className="activity-summary-pill-box">
         <div className="summary-pill">
           <span className="pill-label">Title</span>
-          <span className="pill-val">{activityData?.title}</span>
+          <ClickableTruncatedText
+            as="span"
+            className="pill-val"
+            label="Title"
+            text={activityData?.title}
+          />
         </div>
         <div className="summary-pill">
           <span className="pill-label">Type</span>

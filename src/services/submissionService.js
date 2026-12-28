@@ -562,8 +562,21 @@ export const submitStudentActivity = async (activityId, submissionPayload) => {
     ? parseFloat(selectedSectionMeta.totalMarks)
     : targetQuestions.reduce((acc, q) => acc + (parseFloat(q.marks) || 0), 0);
 
+  const compactActivityMeta = submissionPayload.activity
+    ? {
+        activityId: submissionPayload.activity.activityId || activityId,
+        title: submissionPayload.activity.title || '',
+        purpose: submissionPayload.activity.purpose || 'Exam',
+        adminUid: submissionPayload.activity.adminUid || '',
+        autoGradeMCQ: submissionPayload.activity.autoGradeMCQ === true,
+        enableNegativeMarking: Boolean(submissionPayload.activity.enableNegativeMarking),
+        negativeMarkValue: submissionPayload.activity.negativeMarkValue || '0.25'
+      }
+    : null;
+
   const finalPayload = {
     ...submissionPayload,
+    activity: compactActivityMeta,
     submissionId,
     activityId,
     adminUid: submissionPayload.activity?.adminUid || '',

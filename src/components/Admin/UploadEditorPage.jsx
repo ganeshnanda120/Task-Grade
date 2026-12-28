@@ -406,7 +406,7 @@ export default function UploadEditorPage({
               {showPartBadge && <span className="badge-part-name">Part: {partTitle}</span>}
             </div>
             <h1 className="mcq-page-title" style={{ margin: 0, padding: 0, lineHeight: '1.2' }}>
-              {editingQuestionIndex !== null ? 'Edit Uploads' : 'Add New Uploads'}
+              {editingQuestionIndex !== null ? 'Edit Uploads' : 'Uploads'}
             </h1>
           </div>
         </div>

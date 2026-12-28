@@ -293,7 +293,7 @@ export default function WrittenEditorPage({
               {showPartBadge && <span className="badge-part-name">Part: {partTitle}</span>}
             </div>
             <h1 className="mcq-page-title" style={{ margin: 0, padding: 0, lineHeight: '1.2' }}>
-              {editingQuestionIndex !== null ? 'Edit Written' : 'Add New Written'}
+              {editingQuestionIndex !== null ? 'Edit Written' : 'Written'}
             </h1>
           </div>
         </div>
