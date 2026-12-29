@@ -779,25 +779,3 @@ export const isQuestionAnswered = (questionOrId, answers = {}) => {
   return false;
 };
 
-/**
- * Counts total answered questions in a questions array.
- * @param {Array} questions 
- * @param {object} answers 
- * @returns {number}
- */
-export const countAnsweredQuestions = (questions = [], answers = {}) => {
-  if (!Array.isArray(questions)) return 0;
-  return questions.filter((q) => isQuestionAnswered(q, answers)).length;
-};
-
-/**
- * Counts total unanswered questions in a questions array.
- * @param {Array} questions 
- * @param {object} answers 
- * @returns {number}
- */
-export const countUnansweredQuestions = (questions = [], answers = {}) => {
-  if (!Array.isArray(questions)) return 0;
-  return questions.filter((q) => !isQuestionAnswered(q, answers)).length;
-};
-

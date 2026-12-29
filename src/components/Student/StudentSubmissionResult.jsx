@@ -5,6 +5,7 @@ import {
   getQuestionDescriptionText
 } from '../../utils/questionUtils';
 import { loadSubmissionEvaluationDetails } from '../../services/evaluationService';
+import ClickableTruncatedText from '../Common/ClickableTruncatedText';
 
 export default function StudentSubmissionResult({
   submission: rawSubmission,
@@ -153,16 +154,58 @@ export default function StudentSubmissionResult({
             <h2 className="result-main-title font-extrabold text-2xl text-slate-900 m-0">
               {isPublished ? 'Activity Evaluation & Results' : 'Activity Submitted Successfully!'}
             </h2>
-            <p className="result-subtitle text-sm text-muted mt-1">
-              {isPublished
-                ? `Results for "${activity?.title || 'this activity'}" have been published by your instructor.`
-                : `Your responses for "${activity?.title || 'this activity'}" have been securely recorded and are in review.`}
+            <p className="result-subtitle text-sm text-muted mt-1 flex-align-center justify-center flex-wrap gap-1">
+              <span>{isPublished ? 'Results for' : 'Your responses for'}</span>
+              <ClickableTruncatedText
+                as="strong"
+                className="result-subtitle-title text-slate-800"
+                label="Title"
+                text={activity?.title || 'this activity'}
+              />
+              <span>
+                {isPublished
+                  ? 'have been published by your instructor.'
+                  : 'have been securely recorded and are in review.'}
+              </span>
             </p>
           </div>
 
           {/* Submission Metadata Box */}
           <div className="result-details-box p-4 bg-slate-50 rounded-xl border border-slate-200 mb-6 text-xs">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {activity?.title && (
+                <div className="flex-between py-1 border-bottom gap-2" style={{ minWidth: 0 }}>
+                  <span className="text-muted" style={{ flexShrink: 0 }}>Title:</span>
+                  <ClickableTruncatedText
+                    as="strong"
+                    className="text-slate-800 result-meta-trunc"
+                    label="Title"
+                    text={activity.title}
+                  />
+                </div>
+              )}
+              {activity?.subject && (
+                <div className="flex-between py-1 border-bottom gap-2" style={{ minWidth: 0 }}>
+                  <span className="text-muted" style={{ flexShrink: 0 }}>Subject:</span>
+                  <ClickableTruncatedText
+                    as="strong"
+                    className="text-slate-800 result-meta-trunc"
+                    label="Subject"
+                    text={activity.subject}
+                  />
+                </div>
+              )}
+              {activity?.institutionName && (
+                <div className="flex-between py-1 border-bottom gap-2" style={{ minWidth: 0 }}>
+                  <span className="text-muted" style={{ flexShrink: 0 }}>Institution:</span>
+                  <ClickableTruncatedText
+                    as="strong"
+                    className="text-slate-800 result-meta-trunc"
+                    label="Institution"
+                    text={activity.institutionName}
+                  />
+                </div>
+              )}
               <div className="flex-between py-1 border-bottom">
                 <span className="text-muted">Participant:</span>
                 <strong className="text-slate-800">{participantName}</strong>

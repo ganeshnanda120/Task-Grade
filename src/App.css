@@ -3761,16 +3761,25 @@ input[type="number"] {
     flex-direction: column !important;
     align-items: stretch !important;
     gap: 10px !important;
-    padding: 12px 44px 12px 14px !important;
+    padding: 12px 14px !important;
+  }
+
+  .checker-header-left {
+    flex: 0 0 auto !important;
+    width: 100% !important;
+    min-width: 0 !important;
   }
 
   .checker-badges-row {
     flex-wrap: wrap !important;
     gap: 6px !important;
+    padding-right: 40px !important;
+    max-width: 100% !important;
   }
 
   .checker-badges-row > * {
     white-space: nowrap !important;
+    max-width: 100% !important;
   }
 
   .checker-header-right {
@@ -8466,11 +8475,27 @@ img, video, canvas, svg {
   background: #ffffff;
 }
 
+.student-result-modal-card .student-q-review-card {
+  flex-shrink: 0 !important;
+}
+
 .result-modal-close-x {
   position: absolute !important;
-  top: 50% !important;
-  right: 16px !important;
-  transform: translateY(-50%) !important;
+  top: 10px !important;
+  right: 12px !important;
+  transform: none !important;
+}
+
+.result-subtitle-title {
+  display: inline-block;
+  max-width: min(320px, 100%);
+  vertical-align: bottom;
+}
+
+.result-meta-trunc {
+  min-width: 0;
+  max-width: 65%;
+  text-align: right;
 }
 
 .student-result-container {
@@ -9395,8 +9420,10 @@ img, video, canvas, svg {
 }
 
 .selected-choice-line .choice-val {
-  font-weight: 800 !important;
-  color: #0f172a !important;
+  font-weight: 400 !important;
+  font-size: 0.875rem !important;
+  line-height: 1.5 !important;
+  color: #1e293b !important;
   min-width: 0 !important;
   flex: 1 1 180px !important;
   word-break: break-word !important;
@@ -10415,6 +10442,10 @@ img, video, canvas, svg {
   .admin-active-cards-wrapper {
     grid-template-columns: minmax(0, 1fr) !important;
     gap: 10px !important;
+  }
+
+  .evaluation-filter-toolbar .filter-pills-row {
+    display: none !important;
   }
 
   /* Fix Mobile Preview Appbar & Part Header */

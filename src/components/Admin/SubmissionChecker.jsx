@@ -1031,11 +1031,11 @@ export default function SubmissionChecker({
                                       <div className="mcq-review-display">
                                         <div className="selected-choice-line">
                                           <span className="choice-lbl">Selected Choice:</span>{' '}
-                                          <strong className="choice-val">
+                                          <span className="choice-val">
                                             {selectedText !== null
                                               ? selectedText
                                               : <span className="text-danger italic">Unanswered</span>}
-                                          </strong>
+                                          </span>
                                         </div>
 
                                         {/* Correct Answer Display (Only when Auto-Grading MCQ is ON) */}

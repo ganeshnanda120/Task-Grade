@@ -1119,12 +1119,15 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
               className="modal-card student-result-modal-card"
               onClick={(e) => e.stopPropagation()}
             >
-              <div className="modal-header-bar flex-between" style={{ padding: '18px 24px', borderBottom: '1px solid #e2e8f0' }}>
-                <div>
+              <div className="modal-header-bar flex-between" style={{ padding: '18px 24px', borderBottom: '1px solid #e2e8f0', flexShrink: 0 }}>
+                <div style={{ minWidth: 0, flex: 1 }}>
                   <h3 className="modal-title-text m-0">Submitted Answers</h3>
-                  <p className="modal-subtext m-0">
-                    {selectedAnswersSub.activityTitle || selectedAnswersSub.activity?.title || 'Activity'}
-                  </p>
+                  <ClickableTruncatedText
+                    as="p"
+                    className="modal-subtext m-0"
+                    label="Title"
+                    text={selectedAnswersSub.activityTitle || selectedAnswersSub.activity?.title || 'Activity'}
+                  />
                 </div>
                 <button
                   type="button"

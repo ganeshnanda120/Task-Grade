@@ -4,16 +4,7 @@
  */
 
 let serverClockOffset = 0; // serverTime - localClientTime
-let isSynchronized = false;
 let ongoingSyncPromise = null;
-
-/**
- * Checks whether the server time has been successfully synchronized.
- * @returns {boolean}
- */
-export function isServerTimeSynchronized() {
-  return isSynchronized;
-}
 
 /**
  * Syncs the local browser clock with the server's real-time clock via HTTP Date header.
@@ -39,7 +30,6 @@ export async function syncServerTime() {
       if (dateHeader) {
         const serverTime = new Date(dateHeader).getTime() + Math.floor(roundTripMs / 2);
         serverClockOffset = serverTime - requestEnd;
-        isSynchronized = true;
       }
     } catch (err) {
       console.warn("Time synchronization notice (using device clock fallback):", err.message);
