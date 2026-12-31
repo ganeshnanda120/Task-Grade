@@ -17,8 +17,10 @@ export default function Step4ParticipantForm({
   updateFormData,
   onNext,
   onBack,
+  onSaveChanges = null,
   onResetQuestions,
   saving,
+  savingChanges = false,
   publishingError = '',
   isEditMode = false,
   isOwner = true,
@@ -653,26 +655,52 @@ export default function Step4ParticipantForm({
           type="button"
           className="btn btn-secondary"
           onClick={() => (isOwner ? setShowCancelModal(true) : (onBack && onBack()))}
-          disabled={saving}
+          disabled={saving || savingChanges}
         >
           {isOwner ? 'Cancel' : 'Back'}
         </button>
-        <button type="submit" className="btn btn-primary" disabled={saving}>
-          {saving ? (
-            <div className="spinner-container">
-              <div className="spinner"></div>
-              <span>{isEditMode || !isOwner ? 'Saving Changes...' : 'Finalizing Activity...'}</span>
-            </div>
-          ) : (
-            <span>
-              {!isOwner
-                ? 'Save Participant Form'
-                : isEditMode
-                ? 'Save Changes & Update Activity'
-                : 'Continue to Share Link \u2192'}
-            </span>
+        <div className="wizard-actions-right">
+          {onSaveChanges && (
+            <button
+              type="button"
+              className="btn btn-save-changes"
+              onClick={() => {
+                const validFields = getValidParticipantFields(formData?.participantForm);
+                if (!isParticipantFormValid(validFields)) return;
+                onSaveChanges({
+                  ...formData,
+                  participantForm: validFields
+                });
+              }}
+              disabled={saving || savingChanges}
+            >
+              {savingChanges ? (
+                <div className="spinner-container">
+                  <div className="spinner"></div>
+                  <span>Saving Changes...</span>
+                </div>
+              ) : (
+                <span>Save Changes</span>
+              )}
+            </button>
           )}
-        </button>
+          <button type="submit" className="btn btn-primary" disabled={saving || savingChanges}>
+            {saving ? (
+              <div className="spinner-container">
+                <div className="spinner"></div>
+                <span>{isEditMode || !isOwner ? 'Saving Changes...' : 'Finalizing Activity...'}</span>
+              </div>
+            ) : (
+              <span>
+                {!isOwner
+                  ? 'Save Participant Form'
+                  : isEditMode
+                  ? 'Save Changes & Update Activity'
+                  : 'Continue to Share Link \u2192'}
+              </span>
+            )}
+          </button>
+        </div>
       </div>
 
       {/* STUDENT PARTICIPANT FORM PREVIEW MODAL */}

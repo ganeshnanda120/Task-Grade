@@ -13,6 +13,14 @@ import {
 } from '../../services/invitationService';
 import ClickableTruncatedText from '../Common/ClickableTruncatedText';
 
+const INITIAL_INVITE_ADMIN_PERMISSIONS = {
+  questionGeneration: true,
+  participantFormGeneration: true,
+  evaluation: true,
+  edit: true,
+  preview: true
+};
+
 export default function AdminInviteModal({
   activityId,
   activityData,
@@ -25,7 +33,7 @@ export default function AdminInviteModal({
 }) {
   const [invitedName, setInvitedName] = useState('');
   const [permissions, setPermissions] = useState(() => ({
-    ...DEFAULT_ADMIN_PERMISSIONS,
+    ...INITIAL_INVITE_ADMIN_PERMISSIONS,
     ...(initialPermissions || {})
   }));
 
@@ -39,7 +47,7 @@ export default function AdminInviteModal({
       name: '',
       email: '',
       permissions: {
-        ...DEFAULT_ADMIN_PERMISSIONS,
+        ...INITIAL_INVITE_ADMIN_PERMISSIONS,
         ...(initialPermissions || {})
       }
     }
@@ -130,7 +138,7 @@ export default function AdminInviteModal({
       {
         name: '',
         email: '',
-        permissions: { ...DEFAULT_ADMIN_PERMISSIONS }
+        permissions: { ...INITIAL_INVITE_ADMIN_PERMISSIONS }
       }
     ]);
   };
@@ -204,12 +212,12 @@ export default function AdminInviteModal({
   const handleResetForAnother = () => {
     setInvitedName('');
     setOptionalEmail('');
-    setPermissions({ ...DEFAULT_ADMIN_PERMISSIONS });
+    setPermissions({ ...INITIAL_INVITE_ADMIN_PERMISSIONS });
     setEmailEntries([
       {
         name: '',
         email: '',
-        permissions: { ...DEFAULT_ADMIN_PERMISSIONS }
+        permissions: { ...INITIAL_INVITE_ADMIN_PERMISSIONS }
       }
     ]);
     setGeneratedResult(null);
@@ -725,7 +733,7 @@ export default function AdminInviteModal({
                   setShowEmailModePrompt(false);
                   setError('');
                   setEmailEntries((prev) => {
-                    const first = prev[0] || { name: '', email: '', permissions: { ...DEFAULT_ADMIN_PERMISSIONS } };
+                    const first = prev[0] || { name: '', email: '', permissions: { ...INITIAL_INVITE_ADMIN_PERMISSIONS } };
                     return [
                       {
                         name: invitedName || first.name || '',

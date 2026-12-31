@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { collection, query, where, getDocs } from 'firebase/firestore';
 import { db } from '../../firebase';
-import { getActivityById } from '../../services/activityService';
+import { getActivityById, subscribeActivityById } from '../../services/activityService';
 import { isActivityOwner, hasActivityPermission } from '../../services/activityPermissionService';
 import {
   submitStudentActivity,
@@ -19,7 +19,8 @@ import {
   completeRestartAttempt,
   resumeFromPauseAttempt,
   markAttemptSubmitted,
-  clearLocalAttemptAndSession
+  clearLocalAttemptAndSession,
+  resetParticipantAttemptForReschedule
 } from '../../services/examAttemptService';
 import {
   ATTEMPT_STATUSES,
@@ -120,10 +121,17 @@ export default function StudentActivityScreen({
   const [selectedSectionId, setSelectedSectionId] = useState(() => savedActiveSession?.selectedSectionId || null);
   const [selectedSectionName, setSelectedSectionName] = useState(() => savedActiveSession?.selectedSectionName || null);
 
-  // Screen Flow States: 'landing' | 'participant_form' | 'section_select' | 'attending' | 'submitted' | 'expired_notice'
+  // Screen Flow States: 'landing' | 'participant_form' | 'section_select' | 'attending' | 'submitted' | 'expired_notice' | 'deleted_notice'
   const [screenFlow, setScreenFlow] = useState('landing');
   const [submittedData, setSubmittedData] = useState(null);
   const [expiredReason, setExpiredReason] = useState('');
+  const [activityDeleted, setActivityDeleted] = useState(false);
+  const [rescheduledNotice, setRescheduledNotice] = useState(false);
+  const sessionScheduleVersionRef = useRef(1);
+  const screenFlowRef = useRef(screenFlow);
+  useEffect(() => {
+    screenFlowRef.current = screenFlow;
+  }, [screenFlow]);
 
   // Participant Form Data state
   const [participantValues, setParticipantValues] = useState(() => {
@@ -199,6 +207,7 @@ export default function StudentActivityScreen({
           }
           setActivity(data);
           setNotFound(false);
+          sessionScheduleVersionRef.current = Number(data.scheduleVersion || 1);
 
           const canPreviewDirectly =
             isPreviewQuery &&
@@ -249,26 +258,42 @@ export default function StudentActivityScreen({
                 // Load authoritative server attempt state for monitoring/restriction recovery
                 const existingAttempt = await getParticipantAttempt(activityId, user.uid);
                 if (existingAttempt && isMounted) {
-                  setAttemptState(existingAttempt);
-                  if (existingAttempt.attemptStatus === ATTEMPT_STATUSES.RESTART_REQUIRED) {
-                    clearLocalAttemptAndSession(activityId, user.uid);
-                    setSelectedSectionId(null);
-                    setSelectedSectionName(null);
-                    const pCfg = data.participantForm || [];
-                    setScreenFlow(pCfg.length > 0 ? 'participant_form' : 'landing');
-                  } else if (
-                    existingAttempt.attemptStatus === ATTEMPT_STATUSES.IN_PROGRESS &&
-                    existingAttempt.savedAnswers &&
-                    Object.keys(existingAttempt.savedAnswers).length > 0
-                  ) {
-                    if (existingAttempt.participantData) {
-                      setParticipantValues((prev) => ({ ...prev, ...existingAttempt.participantData }));
+                  const actVer = Number(data.scheduleVersion || 1);
+                  const attVer = Number(existingAttempt.scheduleVersion || 1);
+                  const newStartMs = parseActivityTime(data.startTime);
+                  const isRescheduledPending = Boolean(
+                    data.rescheduledFromActive &&
+                    attVer < actVer &&
+                    newStartMs &&
+                    newStartMs > getSynchronizedTime()
+                  );
+                  if (isRescheduledPending) {
+                    await resetParticipantAttemptForReschedule(activityId, user.uid, actVer);
+                    setAttemptState(null);
+                    setRescheduledNotice(true);
+                    setScreenFlow('landing');
+                  } else {
+                    setAttemptState(existingAttempt);
+                    if (existingAttempt.attemptStatus === ATTEMPT_STATUSES.RESTART_REQUIRED) {
+                      clearLocalAttemptAndSession(activityId, user.uid);
+                      setSelectedSectionId(null);
+                      setSelectedSectionName(null);
+                      const pCfg = data.participantForm || [];
+                      setScreenFlow(pCfg.length > 0 ? 'participant_form' : 'landing');
+                    } else if (
+                      existingAttempt.attemptStatus === ATTEMPT_STATUSES.IN_PROGRESS &&
+                      existingAttempt.savedAnswers &&
+                      Object.keys(existingAttempt.savedAnswers).length > 0
+                    ) {
+                      if (existingAttempt.participantData) {
+                        setParticipantValues((prev) => ({ ...prev, ...existingAttempt.participantData }));
+                      }
+                      if (existingAttempt.selectedSectionId) {
+                        setSelectedSectionId(existingAttempt.selectedSectionId);
+                        setSelectedSectionName(existingAttempt.selectedSectionName || null);
+                      }
+                      setScreenFlow('attending');
                     }
-                    if (existingAttempt.selectedSectionId) {
-                      setSelectedSectionId(existingAttempt.selectedSectionId);
-                      setSelectedSectionName(existingAttempt.selectedSectionName || null);
-                    }
-                    setScreenFlow('attending');
                   }
                 }
               }
@@ -307,6 +332,66 @@ export default function StudentActivityScreen({
       isMounted = false;
     };
   }, [activityId, user, isPreviewQuery]);
+
+  // Real-time activity subscription: detects deletion and rescheduling immediately (including after reconnect)
+  useEffect(() => {
+    if (!activityId || isAuthorizedAdminPreview) return () => {};
+    let active = true;
+
+    const handleActivityDeletion = () => {
+      if (!active) return;
+      clearLocalAttemptAndSession(activityId, user?.uid);
+      setActivityDeleted(true);
+      setScreenFlow('deleted_notice');
+    };
+
+    const unsubscribe = subscribeActivityById(activityId, (freshData) => {
+      if (!active) return;
+      if (!freshData || freshData.isDeleted || freshData.status === 'deleted' || freshData.trashed) {
+        handleActivityDeletion();
+        return;
+      }
+
+      setActivity(freshData);
+      const freshVer = Number(freshData.scheduleVersion || 1);
+      const freshStartMs = parseActivityTime(freshData.startTime);
+      const isRescheduledActive = Boolean(
+        freshData.rescheduledFromActive &&
+        freshData.rescheduledAt &&
+        freshStartMs &&
+        freshStartMs > getSynchronizedTime()
+      );
+
+      if (freshVer > sessionScheduleVersionRef.current) {
+        sessionScheduleVersionRef.current = freshVer;
+        if (isRescheduledActive && screenFlowRef.current !== 'submitted') {
+          resetParticipantAttemptForReschedule(activityId, user?.uid, freshVer);
+          setAttemptState(null);
+          setRescheduledNotice(true);
+          setScreenFlow('landing');
+        }
+      }
+    });
+
+    const handleOnlineCheck = async () => {
+      if (!active) return;
+      try {
+        const latest = await getActivityById(activityId);
+        if (!latest || latest.isDeleted || latest.status === 'deleted' || latest.trashed) {
+          handleActivityDeletion();
+        }
+      } catch {
+        // Ignore transient reconnect error
+      }
+    };
+
+    window.addEventListener('online', handleOnlineCheck);
+    return () => {
+      active = false;
+      unsubscribe();
+      window.removeEventListener('online', handleOnlineCheck);
+    };
+  }, [activityId, user?.uid, isAuthorizedAdminPreview]);
 
   // Real-time attempt subscription & auto-resume when pause countdown expires
   useEffect(() => {
@@ -1193,6 +1278,45 @@ export default function StudentActivityScreen({
     );
   }
 
+  // 3.5 Full-screen Activity Deleted Notice (when admin deletes activity while participant is active)
+  if (!isAuthorizedAdminPreview && (activityDeleted || screenFlow === 'deleted_notice')) {
+    return (
+      <div className="student-access-viewport fade-in">
+        <div className="student-access-container">
+          <div className="access-brand-header text-center mb-6">
+            <img src={logoImg} alt="Task Grade" className="access-brand-logo" />
+            <h2 className="access-brand-title">Task Grade</h2>
+          </div>
+
+          <div className="access-status-card expired-card bg-white p-8 rounded-2xl shadow-lg border border-slate-100 text-center">
+            <div className="status-badge-header expired-badge mb-4">
+              <span className="status-badge-pill-expired">ACTIVITY DELETED</span>
+            </div>
+
+            <h2 className="access-card-main-title font-extrabold text-2xl text-dark mb-2">
+              Activity Deleted
+            </h2>
+            <p className="access-card-subtitle text-sm text-muted mb-6">
+              The administrator has deleted this activity. You can no longer continue participating.
+            </p>
+
+            <button
+              type="button"
+              className="btn btn-primary w-full"
+              onClick={() => {
+                clearLocalAttemptAndSession(activityId, user?.uid);
+                if (onNavigateHome) onNavigateHome();
+                else window.location.href = '/dashboard';
+              }}
+            >
+              Close Activity &amp; Go to Dashboard
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   // 4. Submitted Success Screen
   if (screenFlow === 'submitted' && submittedData) {
     return (
@@ -1351,6 +1475,7 @@ export default function StudentActivityScreen({
         onSubmit={handleActivitySubmit}
         onExpire={handleSessionExpired}
         isAdminPreview={isAuthorizedAdminPreview}
+        isSessionAborted={activityDeleted || rescheduledNotice}
         attemptState={attemptState}
         onAttemptStateChanged={(nextAttempt) => {
           if (nextAttempt) setAttemptState(nextAttempt);
@@ -1622,6 +1747,17 @@ export default function StudentActivityScreen({
                 />
               )}
             </div>
+
+            {rescheduledNotice && (
+              <div className="alert alert-warning mb-4 text-left" role="alert">
+                <div>
+                  <strong className="block text-sm font-bold mb-1">Activity Time Changed</strong>
+                  <span className="text-xs block">
+                    The administrator has changed the activity start time. Your previous activity session has been reset. Please wait for the new start time.
+                  </span>
+                </div>
+              </div>
+            )}
 
             {/* SCHEDULE TIME */}
             <div className="scheduled-time-card">

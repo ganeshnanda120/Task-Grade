@@ -6,6 +6,7 @@ import {
   normalizeExamMonitoring,
   validateExamMonitoring
 } from '../../utils/examMonitoringUtils';
+import { parseScheduleTimeMs, validateStartTimeUpdate } from '../../utils/scheduleUtils';
 
 const TIME_CONFIG_OPTIONS = [
   { id: 'individual_question', label: 'Individual question time', infoKey: 'individualQuestionTime' },
@@ -57,7 +58,11 @@ export default function Step2BasicInfo({
   updateFormData,
   onNext,
   onBack,
+  onSaveChanges = null,
   saving,
+  savingChanges = false,
+  isEditMode = false,
+  initialStartTime = '',
   isOwner = true,
   canEditBasicInfo = true,
   canMoveToQuestions = true,
@@ -486,8 +491,13 @@ export default function Step2BasicInfo({
       }
     }
 
-    if (!formData.startTime) {
-      newErrors.startTime = 'Starting Date & Time is required.';
+    const startValidation = validateStartTimeUpdate({
+      startTime: formData.startTime,
+      initialStartTime,
+      isEditMode
+    });
+    if (!startValidation.valid) {
+      newErrors.startTime = startValidation.error;
     }
 
     if (!formData.endTime) {
@@ -643,6 +653,35 @@ export default function Step2BasicInfo({
     }
     if (validateForm()) {
       onNext();
+    }
+  };
+
+  const [mountNowMs] = useState(() => Date.now());
+  const isBusy = Boolean(saving || savingChanges);
+  const startIsUnchangedInEdit = Boolean(
+    isEditMode &&
+    initialStartTime &&
+    formData.startTime === initialStartTime
+  );
+  const initialStartMs = parseScheduleTimeMs(initialStartTime);
+  const nextStartMs = parseScheduleTimeMs(formData.startTime);
+  const isReschedulingStartedActivity = Boolean(
+    isEditMode &&
+    initialStartMs !== null &&
+    initialStartMs <= mountNowMs &&
+    nextStartMs !== null &&
+    formData.startTime !== initialStartTime &&
+    nextStartMs > mountNowMs
+  );
+
+  const handleSaveChangesClick = () => {
+    if (isBusy || !onSaveChanges) return;
+    if (!canEditBasicInfo) {
+      onSaveChanges(formData);
+      return;
+    }
+    if (validateForm()) {
+      onSaveChanges(formData);
     }
   };
 
@@ -922,11 +961,16 @@ export default function Step2BasicInfo({
               type="datetime-local"
               id="startTime"
               className="form-input schedule-datetime-input"
-              min={minStartStr}
+              min={startIsUnchangedInEdit ? undefined : minStartStr}
               value={formData.startTime || ''}
               onChange={(e) => handleInputChange('startTime', e.target.value)}
               required
             />
+            {isReschedulingStartedActivity && (
+              <span className="text-xs text-primary mt-1 block">
+                Changing the start time to a future time will reschedule this activity and reset active participant sessions.
+              </span>
+            )}
             {errors.startTime && <span className="field-error-text">{errors.startTime}</span>}
           </div>
 
@@ -938,7 +982,7 @@ export default function Step2BasicInfo({
               type="datetime-local"
               id="endTime"
               className="form-input schedule-datetime-input"
-              min={formData.startTime || minStartStr}
+              min={formData.startTime || (isEditMode ? undefined : minStartStr)}
               value={formData.endTime || ''}
               onChange={(e) => handleInputChange('endTime', e.target.value)}
               required
@@ -1255,7 +1299,7 @@ export default function Step2BasicInfo({
                                 type="datetime-local"
                                 className="form-input form-input-sm"
                                 value={part.individualStartTime || ''}
-                                min={formData.startTime || minStartStr}
+                                min={formData.startTime || (isEditMode ? undefined : minStartStr)}
                                 max={formData.endTime || undefined}
                                 onChange={(e) => handlePartChange(index, 'individualStartTime', e.target.value)}
                                 required
@@ -1570,7 +1614,7 @@ export default function Step2BasicInfo({
                                           type="datetime-local"
                                           className="form-input form-input-sm"
                                           value={part.individualStartTime || ''}
-                                          min={formData.startTime || minStartStr}
+                                          min={formData.startTime || (isEditMode ? undefined : minStartStr)}
                                           max={formData.endTime || undefined}
                                           onChange={(e) => handleSectionPartChange(sIdx, pIdx, 'individualStartTime', e.target.value)}
                                           required
@@ -2089,26 +2133,45 @@ export default function Step2BasicInfo({
           type="button"
           className="btn btn-secondary"
           onClick={() => (isOwner ? setShowCancelModal(true) : (onBack && onBack()))}
-          disabled={saving}
+          disabled={isBusy}
         >
           {isOwner ? 'Cancel' : 'Back to Dashboard'}
         </button>
-        {(canEditBasicInfo || canMoveToQuestions || canMoveToForm) && (
-          <button type="submit" className="btn btn-primary" disabled={saving}>
-            {saving ? (
-              <div className="spinner-container">
-                <div className="spinner"></div>
-                <span>Saving...</span>
-              </div>
-            ) : (
-              <span>
-                {!canEditBasicInfo
-                  ? (canMoveToQuestions ? 'Continue to Questions \u2192' : 'Continue to Participant Form \u2192')
-                  : (canMoveToQuestions ? 'Move to Questions \u2192' : (canMoveToForm ? 'Save & Go to Participant Form \u2192' : 'Save Basic Info Changes'))}
-              </span>
-            )}
-          </button>
-        )}
+        <div className="wizard-actions-right">
+          {onSaveChanges && canEditBasicInfo && (
+            <button
+              type="button"
+              className="btn btn-save-changes"
+              onClick={handleSaveChangesClick}
+              disabled={isBusy}
+            >
+              {savingChanges ? (
+                <div className="spinner-container">
+                  <div className="spinner"></div>
+                  <span>Saving Changes...</span>
+                </div>
+              ) : (
+                <span>Save Changes</span>
+              )}
+            </button>
+          )}
+          {(canEditBasicInfo || canMoveToQuestions || canMoveToForm) && (
+            <button type="submit" className="btn btn-primary" disabled={isBusy}>
+              {saving ? (
+                <div className="spinner-container">
+                  <div className="spinner"></div>
+                  <span>Saving...</span>
+                </div>
+              ) : (
+                <span>
+                  {!canEditBasicInfo
+                    ? (canMoveToQuestions ? 'Continue to Questions \u2192' : 'Continue to Participant Form \u2192')
+                    : (canMoveToQuestions ? 'Move to Questions \u2192' : (canMoveToForm ? 'Save & Go to Participant Form \u2192' : 'Save Basic Info Changes'))}
+                </span>
+              )}
+            </button>
+          )}
+        </div>
       </div>
     </form>
   );

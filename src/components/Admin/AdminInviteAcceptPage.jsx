@@ -4,6 +4,7 @@ import { auth } from '../../firebase';
 import { useRouter } from '../../router';
 import { ACTIVITY_PERMISSION_LIST } from '../../services/activityPermissionService';
 import { acceptAdminInvitation, validateAdminInvitation } from '../../services/invitationService';
+import ClickableTruncatedText from '../Common/ClickableTruncatedText';
 import logoImg from '../../assets/logo.png';
 
 export default function AdminInviteAcceptPage({
@@ -219,7 +220,12 @@ export default function AdminInviteAcceptPage({
               <div className="invite-summary-box mb-4">
                 <div className="invite-summary-row">
                   <span className="text-xs text-muted">Activity Name</span>
-                  <strong className="text-base text-dark">{inv.activityTitle || 'Untitled Activity'}</strong>
+                  <ClickableTruncatedText
+                    text={inv.activityTitle || 'Untitled Activity'}
+                    label="Activity Name"
+                    as="strong"
+                    className="text-base text-dark invite-summary-value"
+                  />
                 </div>
                 <div className="invite-summary-row">
                   <span className="text-xs text-muted">Activity Type</span>
@@ -228,16 +234,31 @@ export default function AdminInviteAcceptPage({
                 {inv.invitedName && (
                   <div className="invite-summary-row">
                     <span className="text-xs text-muted">Admin Name</span>
-                    <strong className="text-xs text-dark">{inv.invitedName}</strong>
+                    <ClickableTruncatedText
+                      text={inv.invitedName}
+                      label="Admin Name"
+                      as="strong"
+                      className="text-xs text-dark invite-summary-value"
+                    />
                   </div>
                 )}
                 <div className="invite-summary-row">
                   <span className="text-xs text-muted">Invited By</span>
-                  <strong className="text-xs text-dark">{inv.ownerName}</strong>
+                  <ClickableTruncatedText
+                    text={inv.ownerName}
+                    label="Invited By"
+                    as="strong"
+                    className="text-xs text-dark invite-summary-value"
+                  />
                 </div>
                 <div className="invite-summary-row">
                   <span className="text-xs text-muted">Signed In As</span>
-                  <strong className="text-xs text-primary">{user?.email}</strong>
+                  <ClickableTruncatedText
+                    text={user?.email}
+                    label="Signed In As"
+                    as="strong"
+                    className="text-xs text-primary invite-summary-value"
+                  />
                 </div>
               </div>
 

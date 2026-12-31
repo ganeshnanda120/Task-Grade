@@ -346,11 +346,13 @@ service cloud.firestore {
         );
 
         allow create: if isSignedIn() &&
+          activityExists(activityId) &&
           request.auth.uid == participantUid &&
           request.resource.data.participantUid == request.auth.uid &&
           request.resource.data.activityId == activityId;
 
         allow update: if isSignedIn() &&
+          activityExists(activityId) &&
           request.auth.uid == participantUid &&
           request.resource.data.participantUid == resource.data.participantUid &&
           request.resource.data.activityId == resource.data.activityId &&
@@ -583,7 +585,8 @@ service cloud.firestore {
         canListSubmissionsViaShare(resource.data.activityId)
       );
 
-      allow create: if isSignedIn() && (
+      allow create: if isSignedIn() &&
+        activityExists(request.resource.data.activityId) && (
         hasActivityPermById(request.resource.data.activityId, 'evaluation') ||
         (
           request.resource.data.userUid == request.auth.uid &&

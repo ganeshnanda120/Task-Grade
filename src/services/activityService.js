@@ -2,6 +2,7 @@ import { doc, setDoc, getDoc, onSnapshot, runTransaction } from 'firebase/firest
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { auth, db, storage } from '../firebase.js';
 import { invalidateAdminActivitiesCache } from './adminCache.js';
+import { computeRescheduleMetadata } from '../utils/scheduleUtils.js';
 import {
   getActivityOwnerUid,
   getActivityPermissionsForUser,
@@ -713,6 +714,14 @@ export const saveBasicInfoForActivity = async (activityId, basicInfoData, user) 
       updateFields.ownerName = basicInfoData.adminName;
     }
 
+    const rescheduleMeta = computeRescheduleMetadata(existing, normalized.startTime, now);
+    updateFields.scheduleVersion = rescheduleMeta.scheduleVersion;
+    if (rescheduleMeta.isReschedule) {
+      updateFields.rescheduledAt = rescheduleMeta.rescheduledAt;
+      updateFields.previousStartTime = rescheduleMeta.previousStartTime;
+      updateFields.rescheduledFromActive = true;
+    }
+
     const cleanUpdate = sanitizeFirestorePayload({
       ...updateFields,
       updatedAt: now,
@@ -929,6 +938,7 @@ export const updateExistingActivity = async (activityId, updatedData, user) => {
         }
 
         const isOwner = authCheck.isOwner;
+        const rescheduleMeta = computeRescheduleMetadata(existing, normalizedData.startTime, now);
         let nextDoc;
 
         if (isOwner) {
@@ -936,7 +946,15 @@ export const updateExistingActivity = async (activityId, updatedData, user) => {
             ...existing,
             ...finalPayload,
             adminName: updatedData.adminName || existing.adminName,
-            ownerName: updatedData.adminName || existing.ownerName || existing.adminName
+            ownerName: updatedData.adminName || existing.ownerName || existing.adminName,
+            scheduleVersion: rescheduleMeta.scheduleVersion,
+            ...(rescheduleMeta.isReschedule
+              ? {
+                  rescheduledAt: rescheduleMeta.rescheduledAt,
+                  previousStartTime: rescheduleMeta.previousStartTime,
+                  rescheduledFromActive: true
+                }
+              : {})
           });
         } else {
           // For additional admins, merge ONLY fields they are permitted to modify onto authoritative doc
@@ -953,6 +971,12 @@ export const updateExistingActivity = async (activityId, updatedData, user) => {
                 partialUpdates[key] = finalPayload[key];
               }
             });
+            partialUpdates.scheduleVersion = rescheduleMeta.scheduleVersion;
+            if (rescheduleMeta.isReschedule) {
+              partialUpdates.rescheduledAt = rescheduleMeta.rescheduledAt;
+              partialUpdates.previousStartTime = rescheduleMeta.previousStartTime;
+              partialUpdates.rescheduledFromActive = true;
+            }
           }
 
           if (perms.questionGeneration) {
@@ -1061,7 +1085,12 @@ export const getActivityById = async (activityId) => {
       }
       return freshData;
     }
-    return localData;
+    try {
+      localStorage.removeItem(`quizora_activity_${activityId}`);
+    } catch {
+      // Ignore
+    }
+    return null;
   } catch (err) {
     console.warn("Firestore getActivityById notice:", err.message);
     return localData;
@@ -1092,6 +1121,11 @@ export const subscribeActivityById = (activityId, callback) => {
           }
           callback(freshData);
         } else {
+          try {
+            localStorage.removeItem(`quizora_activity_${activityId}`);
+          } catch {
+            // Ignore
+          }
           callback(null);
         }
       },

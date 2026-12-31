@@ -944,7 +944,8 @@ export const createEmailCommonAdminInvitation = async ({
       await setDoc(actRef, initialDraft, { merge: true });
       activityExistsInFirestore = true;
     } catch (draftErr) {
-      console.warn('Activity draft initialization notice during email-common invite:', draftErr.message);
+      console.error('Activity draft initialization failed during email-common invite:', draftErr);
+      throw new Error(draftErr?.message || 'Failed to initialize activity draft before creating invitation.', { cause: draftErr });
     }
     currentActivity = initialDraft;
   }
@@ -1744,6 +1745,7 @@ export const acceptAdminInvitation = async (activityId, rawToken, currentUser, c
   };
 
   let result;
+  let txDebug = {};
   try {
     result = await runTransaction(db, async (tx) => {
       const invSnap = await tx.get(invRef);
@@ -1754,6 +1756,12 @@ export const acceptAdminInvitation = async (activityId, rawToken, currentUser, c
       }
 
       const inv = invSnap.data();
+      txDebug = {
+        mode: inv?.invitationMode || 'standard',
+        invStatus: inv?.status || '',
+        entryStatus: inv?.emailEntries?.[currentEmailLower]?.status || 'none',
+        emailVerified: currentUser.emailVerified
+      };
       const {
         isEmailCommon,
         grantedPermissions,
@@ -1806,9 +1814,39 @@ export const acceptAdminInvitation = async (activityId, rawToken, currentUser, c
       };
     });
   } catch (txErr) {
-    const canTryActivityFallback =
-      txErr?.useActivityFallback || txErr?.code === 'permission-denied';
+    if (txErr?.code === 'not-found') {
+      throw new Error('The target activity no longer exists. Please ask the Primary Admin to save the activity or generate a new invitation link.', { cause: txErr });
+    }
+    const canTryActivityFallback = Boolean(txErr?.useActivityFallback);
     if (!canTryActivityFallback) {
+      if (txErr?.code === 'permission-denied') {
+        try {
+          const checkSnap = await getDoc(actRef);
+          if (!checkSnap.exists()) {
+            throw new Error(
+              'This activity draft was not saved to Firestore yet. Please ask the Primary Admin to save the activity or generate a new invitation link.',
+              { cause: txErr }
+            );
+          }
+        } catch (checkErr) {
+          if (checkErr?.message?.includes('not saved to Firestore')) {
+            throw checkErr;
+          }
+        }
+        throw new Error(
+          `Missing or insufficient permissions. [mode=${txDebug.mode || 'unknown'}, verified=${String(txDebug.emailVerified)}, entry=${txDebug.entryStatus || 'unknown'}]`,
+          { cause: txErr }
+        );
+      }
+      console.error('[acceptAdminInvitation] Primary transaction failed:', {
+        code: txErr?.code,
+        message: txErr?.message,
+        activityId,
+        tokenHash,
+        uid: currentUser.uid,
+        email: currentEmailLower,
+        emailVerified: currentUser.emailVerified
+      });
       throw txErr;
     }
 

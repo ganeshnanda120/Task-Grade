@@ -34,6 +34,7 @@ export default function CreateActivityWizard({
 }) {
   const isEditMode = Boolean(initialActivity);
   const wasPublishedInitially = isEditMode && initialActivity?.status !== 'draft';
+  const initialStartTime = initialActivity?.startTime || '';
 
   const [activityId] = useState(() => initialActivity?.activityId || generateActivityId());
   const [liveActivity, setLiveActivity] = useState(initialActivity);
@@ -41,6 +42,7 @@ export default function CreateActivityWizard({
   const initialStepAccess = getAuthorizedWizardSteps(initialActivity, user?.uid, isEditMode);
   const [currentStep, setCurrentStep] = useState(() => initialStepAccess.defaultStep);
   const [saving, setSaving] = useState(false);
+  const [savingChanges, setSavingChanges] = useState(false);
   const [publishingError, setPublishingError] = useState('');
   const [stepNotice, setStepNotice] = useState('');
   const [showManageAdminsModal, setShowManageAdminsModal] = useState(false);
@@ -508,6 +510,79 @@ export default function CreateActivityWizard({
     }
   };
 
+  // Save all currently modified sections and return directly to Admin Dashboard
+  const handleSaveAllChanges = async (customData) => {
+    if (saving || savingChanges) return;
+    setPublishingError('');
+    setStepNotice('');
+
+    const rawPayload = (customData && typeof customData === 'object' && !customData.nativeEvent)
+      ? { ...formDataRef.current, ...customData }
+      : formDataRef.current;
+
+    if (isOwner || permissions.questionGeneration) {
+      const combError = validateActivityCombinationsPayload(rawPayload);
+      if (combError) {
+        setPublishingError(combError);
+        return;
+      }
+    }
+
+    const validFields = getValidParticipantFields(rawPayload?.participantForm);
+    if ((isOwner || permissions.participantFormGeneration) && !isParticipantFormValid(validFields)) {
+      setPublishingError('Please ensure all Participant Form fields are valid.');
+      return;
+    }
+
+    const existingStatus = liveActivity?.status || initialActivity?.status || 'draft';
+    const payloadToSave = {
+      ...rawPayload,
+      participantForm: validFields,
+      status: existingStatus
+    };
+
+    setSavingChanges(true);
+    isSavingRef.current = true;
+    try {
+      let savedResult = liveActivity;
+      if (isOwner) {
+        if (existingStatus === 'published' || wasPublishedInitially) {
+          const targetShareUrl = publishedUrl || liveActivity?.shareUrl || `${window.location.origin}/activity/${activityId}`;
+          savedResult = await updateExistingActivity(activityId, payloadToSave, targetShareUrl, user);
+        } else {
+          savedResult = await saveActivityDraft(activityId, payloadToSave, user);
+        }
+      } else {
+        if (permissions.edit) {
+          savedResult = await saveBasicInfoForActivity(activityId, payloadToSave, user);
+        }
+        if (permissions.questionGeneration) {
+          savedResult = await saveQuestionsForActivity(activityId, {
+            parts: payloadToSave.parts,
+            sections: payloadToSave.sections,
+            partMode: payloadToSave.partMode
+          }, user);
+        }
+        if (permissions.participantFormGeneration) {
+          savedResult = await saveParticipantFormForActivity(activityId, validFields, user);
+        }
+      }
+
+      if (savedResult) {
+        setLiveActivity(savedResult);
+      }
+      if (onClose) {
+        onClose();
+      }
+    } catch (err) {
+      console.error('Save Changes error:', err);
+      setPublishingError(err.message || 'Failed to save changes. Please try again.');
+    } finally {
+      isSavingRef.current = false;
+      setSavingChanges(false);
+    }
+  };
+
   const handleResetQuestionsAndGoToStep1 = () => {
     if (isEditMode || !isOwner) {
       if (currentStep > 1 && stepAccess.step1Allowed) {
@@ -681,7 +756,11 @@ export default function CreateActivityWizard({
                 updateFormData={updateFormData}
                 onNext={handleStep1Next}
                 onBack={onClose}
+                onSaveChanges={handleSaveAllChanges}
                 saving={saving}
+                savingChanges={savingChanges}
+                isEditMode={isEditMode}
+                initialStartTime={initialStartTime}
                 isOwner={isOwner}
                 canEditBasicInfo={isOwner || permissions.edit}
                 canMoveToQuestions={stepAccess.step2Allowed}
@@ -715,8 +794,10 @@ export default function CreateActivityWizard({
                 updateFormData={updateFormData}
                 onNext={handleStep2Next}
                 onBack={() => (stepAccess.step1Allowed ? goToStep(1) : onClose())}
+                onSaveChanges={handleSaveAllChanges}
                 onResetQuestions={handleResetQuestionsAndGoToStep1}
                 saving={saving}
+                savingChanges={savingChanges}
                 isOwner={isOwner}
                 canEditExisting={isOwner || permissions.edit}
                 canAccessParticipantForm={isOwner || permissions.participantFormGeneration}
@@ -744,8 +825,10 @@ export default function CreateActivityWizard({
                 updateFormData={updateFormData}
                 onNext={handleStep3Complete}
                 onBack={() => (stepAccess.step2Allowed ? goToStep(2) : (stepAccess.step1Allowed ? goToStep(1) : onClose()))}
+                onSaveChanges={handleSaveAllChanges}
                 onResetQuestions={handleResetQuestionsAndGoToStep1}
                 saving={saving}
+                savingChanges={savingChanges}
                 publishingError={publishingError}
                 isEditMode={wasPublishedInitially}
                 isOwner={isOwner}

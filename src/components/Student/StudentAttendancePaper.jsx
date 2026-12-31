@@ -37,8 +37,10 @@ export default function StudentAttendancePaper({
   isAdminPreview = false,
   attemptState = null,
   onAttemptStateChanged = null,
-  onExitPreview = null
+  onExitPreview = null,
+  isSessionAborted = false
 }) {
+  const currentScheduleVersion = Number(activity?.scheduleVersion || 1);
   const enableNegativeMarking = !!activity?.enableNegativeMarking;
   const examMonitoring = useMemo(
     () => normalizeExamMonitoring(activity?.examMonitoring),
@@ -59,18 +61,28 @@ export default function StudentAttendancePaper({
   // Session storage key
   const cacheKey = `quizora_active_session_${activityId}`;
 
-  // Read saved session state from localStorage
+  const isRescheduledFromActive = Boolean(activity?.rescheduledFromActive);
+
+  // Read saved session state from localStorage (ignore stale scheduleVersion after reschedule)
   const savedState = useMemo(() => {
     try {
       const cached = localStorage.getItem(cacheKey);
       if (cached) {
-        return JSON.parse(cached);
+        const parsed = JSON.parse(cached);
+        if (
+          isRescheduledFromActive &&
+          Number(parsed?.scheduleVersion || 1) !== currentScheduleVersion
+        ) {
+          localStorage.removeItem(cacheKey);
+          return null;
+        }
+        return parsed;
       }
     } catch {
       // Ignore parse error
     }
     return null;
-  }, [cacheKey]);
+  }, [cacheKey, isRescheduledFromActive, currentScheduleVersion]);
 
   // Identify effective selected section
   const effectiveSectionId = selectedSectionId || savedState?.selectedSectionId || null;
@@ -238,10 +250,13 @@ export default function StudentAttendancePaper({
       }
     }
     try {
-      localStorage.setItem(cacheKey, JSON.stringify({
-        ...(savedState || {}),
-        sessionStartTime: now
-      }));
+      if (!isSessionAborted) {
+        localStorage.setItem(cacheKey, JSON.stringify({
+          ...(savedState || {}),
+          scheduleVersion: currentScheduleVersion,
+          sessionStartTime: now
+        }));
+      }
     } catch {
       // Ignore
     }
@@ -444,10 +459,11 @@ export default function StudentAttendancePaper({
 
   // Persist state to localStorage + debounced server autosave
   useEffect(() => {
-    if (isAdminPreview) return;
+    if (isAdminPreview || isSessionAborted) return;
     try {
       localStorage.setItem(cacheKey, JSON.stringify({
         activityId,
+        scheduleVersion: currentScheduleVersion,
         participantData,
         selectedSectionId: effectiveSectionId,
         selectedSectionName: selectedSectionName || activeSection?.name || null,
@@ -464,7 +480,7 @@ export default function StudentAttendancePaper({
     } catch {
       // Ignore quota
     }
-  }, [isAdminPreview, cacheKey, activityId, participantData, effectiveSectionId, selectedSectionName, activeSection?.name, answers, visitedQuestions, completedParts, submittedParts, sessionStartTime, activeSecIdx, activePartIdx, activeQIdx]);
+  }, [isAdminPreview, isSessionAborted, cacheKey, activityId, currentScheduleVersion, participantData, effectiveSectionId, selectedSectionName, activeSection?.name, answers, visitedQuestions, completedParts, submittedParts, sessionStartTime, activeSecIdx, activePartIdx, activeQIdx]);
 
   const buildAttemptSnapshot = useCallback(() => {
     const elapsedSec = Math.floor((getSynchronizedTime() - sessionStartTime) / 1000);
@@ -485,7 +501,8 @@ export default function StudentAttendancePaper({
       submittedParts,
       visitedQuestions,
       sessionStartTime,
-      remainingExamTimeSec: remainingSec
+      remainingExamTimeSec: remainingSec,
+      scheduleVersion: currentScheduleVersion
     };
   }, [
     attemptState?.attemptId,
@@ -504,14 +521,15 @@ export default function StudentAttendancePaper({
     submittedParts,
     visitedQuestions,
     sessionStartTime,
-    totalDurationSec
+    totalDurationSec,
+    currentScheduleVersion
   ]);
 
   const lastSyncedSignatureRef = useRef('');
 
   // Debounced server autosave + periodic 30s dirty-checked sync
   useEffect(() => {
-    if (isAdminPreview || !user?.uid || !activityId) return () => {};
+    if (isAdminPreview || isSessionAborted || !user?.uid || !activityId) return () => {};
     const snapshot = buildAttemptSnapshot();
     const signature = JSON.stringify({
       savedAnswers: snapshot.savedAnswers,
@@ -525,15 +543,17 @@ export default function StudentAttendancePaper({
     if (signature === lastSyncedSignatureRef.current) return () => {};
 
     const debounceId = setTimeout(() => {
+      if (isSessionAborted) return;
       lastSyncedSignatureRef.current = signature;
       saveParticipantAttemptProgress(activityId, user.uid, snapshot);
     }, 1200);
     return () => clearTimeout(debounceId);
-  }, [isAdminPreview, user?.uid, activityId, buildAttemptSnapshot]);
+  }, [isAdminPreview, isSessionAborted, user?.uid, activityId, buildAttemptSnapshot]);
 
   useEffect(() => {
-    if (isAdminPreview || !user?.uid || !activityId) return () => {};
+    if (isAdminPreview || isSessionAborted || !user?.uid || !activityId) return () => {};
     const syncId = setInterval(() => {
+      if (isSessionAborted) return;
       const snapshot = buildAttemptSnapshot();
       const signature = JSON.stringify({
         savedAnswers: snapshot.savedAnswers,
@@ -550,7 +570,7 @@ export default function StudentAttendancePaper({
       }
     }, 30000);
     return () => clearInterval(syncId);
-  }, [isAdminPreview, user?.uid, activityId, buildAttemptSnapshot]);
+  }, [isAdminPreview, isSessionAborted, user?.uid, activityId, buildAttemptSnapshot]);
 
   // Tab Change & Exit Monitoring
   const handleTabViolation = useCallback(async (focusEventType = 'TAB_SWITCHED') => {
@@ -578,9 +598,9 @@ export default function StudentAttendancePaper({
   ]);
 
   const handleBeforeUnloadSave = useCallback(() => {
-    if (isAdminPreview || !user?.uid || !activityId) return;
+    if (isAdminPreview || isSessionAborted || !user?.uid || !activityId) return;
     saveParticipantAttemptProgress(activityId, user.uid, buildAttemptSnapshot());
-  }, [isAdminPreview, user, activityId, buildAttemptSnapshot]);
+  }, [isAdminPreview, isSessionAborted, user, activityId, buildAttemptSnapshot]);
 
   useTabRestrictionMonitor({
     enabled: examMonitoring.restrictTabChange && !isAdminPreview,

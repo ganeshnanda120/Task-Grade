@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import MCQEditorPage from './MCQEditorPage';
 import WrittenEditorPage from './WrittenEditorPage';
 import UploadEditorPage from './UploadEditorPage';
+import ClickableTruncatedText from '../Common/ClickableTruncatedText';
 import { saveActivityDraft, saveQuestionsForActivity } from '../../services/activityService';
 import {
   COMBINATION_OPERATORS,
@@ -25,8 +26,10 @@ export default function Step3QuestionsSetup({
   updateFormData,
   onNext,
   onBack,
+  onSaveChanges = null,
   onResetQuestions,
   saving,
+  savingChanges = false,
   isOwner = true,
   canEditExisting = true,
   canAccessParticipantForm = true,
@@ -1013,10 +1016,18 @@ export default function Step3QuestionsSetup({
                         {/* PART HEADER ROW */}
                         <div className="part-header-card">
                           <div className="part-header-left">
-                            <h4 className="part-name-text">
-                              <span className="sec-prefix-badge mr-2">[{sec.name || `Section ${sIdx + 1}`}]</span>
-                              {part.title || `Part ${pIdx + 1}`}
-                              <span className="part-q-count"> ({getQuestionCountText(qCount)})</span>
+                            <h4 className="part-name-text" style={{ display: 'flex', alignItems: 'center', minWidth: 0, maxWidth: '100%', gap: '6px' }}>
+                              <ClickableTruncatedText
+                                text={`[${sec.name || `Section ${sIdx + 1}`}]`}
+                                label="Section Name"
+                                className="sec-prefix-badge"
+                                style={{ maxWidth: '45%' }}
+                              />
+                              <ClickableTruncatedText
+                                text={part.title || `Part ${pIdx + 1}`}
+                                label="Part Title"
+                              />
+                              <span className="part-q-count" style={{ flexShrink: 0 }}> ({getQuestionCountText(qCount)})</span>
                             </h4>
                           </div>
                           <div className="part-header-right-container">
@@ -1093,9 +1104,12 @@ export default function Step3QuestionsSetup({
                 {/* PART HEADER ROW */}
                 <div className="part-header-card">
                   <div className="part-header-left">
-                    <h3 className="part-name-text">
-                      {parts.length > 1 ? (part.title || `Part ${pIdx + 1}`) : (formData.subject?.trim() || formData.title || 'Questions')}
-                      <span className="part-q-count"> ({getQuestionCountText(qCount)})</span>
+                    <h3 className="part-name-text" style={{ display: 'flex', alignItems: 'center', minWidth: 0, maxWidth: '100%', gap: '6px' }}>
+                      <ClickableTruncatedText
+                        text={parts.length > 1 ? (part.title || `Part ${pIdx + 1}`) : (formData.subject?.trim() || formData.title || 'Questions')}
+                        label={parts.length > 1 ? 'Part Title' : (formData.subject?.trim() ? 'Subject' : 'Activity Title')}
+                      />
+                      <span className="part-q-count" style={{ flexShrink: 0 }}> ({getQuestionCountText(qCount)})</span>
                     </h3>
                   </div>
                   <div className="part-header-right-container">
@@ -1200,24 +1214,43 @@ export default function Step3QuestionsSetup({
           type="button"
           className="btn btn-secondary"
           onClick={() => (isOwner ? setShowCancelModal(true) : (onBack && onBack()))}
-          disabled={saving}
+          disabled={saving || savingChanges}
         >
           {isOwner ? 'Cancel' : 'Back'}
         </button>
-        <button
-          type="button"
-          className="btn btn-primary btn-lg"
-          onClick={handleCompleteAllQuestions}
-          disabled={saving}
-        >
-          <span>
-            {saving
-              ? 'Saving...'
-              : (isOwner || canAccessParticipantForm)
-              ? 'NEXT: PARTICIPANT FORM \u2192'
-              : 'Save Questions'}
-          </span>
-        </button>
+        <div className="wizard-actions-right">
+          {onSaveChanges && (
+            <button
+              type="button"
+              className="btn btn-save-changes"
+              onClick={() => onSaveChanges(formData)}
+              disabled={saving || savingChanges}
+            >
+              {savingChanges ? (
+                <div className="spinner-container">
+                  <div className="spinner"></div>
+                  <span>Saving Changes...</span>
+                </div>
+              ) : (
+                <span>Save Changes</span>
+              )}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-primary btn-lg"
+            onClick={handleCompleteAllQuestions}
+            disabled={saving || savingChanges}
+          >
+            <span>
+              {saving
+                ? 'Saving...'
+                : (isOwner || canAccessParticipantForm)
+                ? 'NEXT: PARTICIPANT FORM \u2192'
+                : 'Save Questions'}
+            </span>
+          </button>
+        </div>
       </div>
 
       {/* MODAL 1B: AND-THEN-OR SCOPE SELECTION (POPUP) */}
@@ -1365,14 +1398,24 @@ export default function Step3QuestionsSetup({
         <div className="modal-backdrop preview-modal-backdrop" onClick={() => setShowPreviewModal(false)}>
           <div className="modal-card wide-modal admin-preview-modal-card" onClick={(e) => e.stopPropagation()}>
             <div className="preview-modal-header flex-between align-center">
-              <div className="preview-header-info">
+              <div className="preview-header-info" style={{ minWidth: 0, flex: 1 }}>
                 <span className="preview-mode-tag">👁️ ADMIN PREVIEW MODE</span>
-                <h3 className="preview-activity-title font-bold text-lg text-dark mt-1">
-                  {formData.title || 'Untitled Activity'}
+                <h3 className="preview-activity-title font-bold text-lg text-dark mt-1" style={{ display: 'flex', minWidth: 0 }}>
+                  <ClickableTruncatedText
+                    text={formData.title || 'Untitled Activity'}
+                    label="Activity Title"
+                  />
                 </h3>
                 <div className="preview-meta-chips flex-align-center gap-2 mt-1">
                   <span className="badge badge-primary text-xs">{formData.purpose || 'Exam'}</span>
-                  {formData.subject && <span className="badge badge-secondary text-xs">{formData.subject}</span>}
+                  {formData.subject && (
+                    <ClickableTruncatedText
+                      text={formData.subject}
+                      label="Subject"
+                      className="badge badge-secondary text-xs"
+                      style={{ maxWidth: '220px' }}
+                    />
+                  )}
                   {formData.totalMarks && <span className="badge badge-outline text-xs">Total Marks: {formData.totalMarks}</span>}
                 </div>
               </div>
@@ -1443,10 +1486,19 @@ export default function Step3QuestionsSetup({
                       {/* PART BANNER */}
                       <div className="preview-part-banner mb-4">
                         <div className="flex-between align-center flex-wrap gap-2">
-                          <h4 className="font-bold text-dark text-base m-0">
-                            {currentPartsList.length > 1 || partMode === 'sections'
-                              ? (activePart?.title || `Part ${previewActivePartIdx + 1}`)
-                              : (formData.subject?.trim() || formData.title || 'Questions')}
+                          <h4 className="font-bold text-dark text-base m-0" style={{ display: 'flex', minWidth: 0, maxWidth: '100%' }}>
+                            <ClickableTruncatedText
+                              text={
+                                currentPartsList.length > 1 || partMode === 'sections'
+                                  ? (activePart?.title || `Part ${previewActivePartIdx + 1}`)
+                                  : (formData.subject?.trim() || formData.title || 'Questions')
+                              }
+                              label={
+                                currentPartsList.length > 1 || partMode === 'sections'
+                                  ? 'Part Title'
+                                  : (formData.subject?.trim() ? 'Subject' : 'Activity Title')
+                              }
+                            />
                           </h4>
                           {activePart?.partTotalMarks && (
                             <span className="badge badge-primary text-xs">

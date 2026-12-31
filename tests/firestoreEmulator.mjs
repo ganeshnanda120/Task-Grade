@@ -870,4 +870,107 @@ test('Security: acceptAdminInvitation exact payload on draft activity (email_com
       });
     })
   );
+
+  // Also test when draft activity has minimal fields (no adminPermissions/adminUids/admins yet)
+  const minimalActId = 'qzk_minimal_draft_1';
+  const minimalHash = 'email_common_minimal_hash';
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'activities', minimalActId), {
+      activityId: minimalActId,
+      ownerUid: 'owner_1',
+      adminUid: 'owner_1',
+      status: 'draft'
+    });
+    await setDoc(doc(db, 'activityInvitations', minimalHash), {
+      invitationId: minimalHash,
+      tokenHash: minimalHash,
+      activityId: minimalActId,
+      ownerUid: 'owner_1',
+      invitationMode: 'email_common',
+      singleUse: false,
+      status: 'pending',
+      expiresAtMs: null,
+      emailEntries: {
+        'ganeshnanda463@gmail.com': {
+          id: 'e_m',
+          name: 'Agag',
+          email: 'ganeshnanda463@gmail.com',
+          emailLower: 'ganeshnanda463@gmail.com',
+          permissions: permsA,
+          status: 'pending',
+          acceptedAt: null,
+          acceptedByUid: null
+        }
+      },
+      acceptedByUids: []
+    });
+  });
+
+  await assertSucceeds(
+    runTransaction(personADb, async (tx) => {
+      const invRef = doc(personADb, 'activityInvitations', minimalHash);
+      const actRef = doc(personADb, 'activities', minimalActId);
+      const invSnap = await tx.get(invRef);
+      const inv = invSnap.data();
+      const acceptNow = new Date().toISOString();
+      const emailKey = 'ganeshnanda463@gmail.com';
+      const { arrayUnion } = await import('firebase/firestore');
+
+      tx.update(invRef, {
+        emailEntries: {
+          ...(inv.emailEntries || {}),
+          [emailKey]: {
+            ...inv.emailEntries[emailKey],
+            status: 'accepted',
+            acceptedAt: acceptNow,
+            acceptedByUid: 'person_a_uid'
+          }
+        },
+        acceptedByUids: ['person_a_uid'],
+        acceptedAt: acceptNow,
+        acceptedByUid: 'person_a_uid',
+        acceptedByEmail: 'ganeshnanda463@gmail.com',
+        updatedAt: acceptNow
+      });
+
+      tx.update(actRef, {
+        adminUids: arrayUnion('person_a_uid'),
+        admins: arrayUnion({
+          uid: 'person_a_uid',
+          name: 'Agag',
+          email: 'ganeshnanda463@gmail.com',
+          permissions: permsA,
+          addedAt: acceptNow,
+          addedByUid: 'owner_1',
+          invitationId: minimalHash
+        }),
+        'adminPermissions.person_a_uid': permsA,
+        lastAcceptedInvitationId: minimalHash,
+        updatedAt: acceptNow
+      });
+    })
+  );
+});
+
+test('Security: pending autosaves and submissions cannot write to a deleted activity', async () => {
+  const studentDb = testEnv.authenticatedContext('student_deleted_test').firestore();
+  const deletedActId = 'act_does_not_exist';
+
+  await assertFails(
+    setDoc(doc(studentDb, 'activities', deletedActId, 'attempts', 'student_deleted_test'), {
+      activityId: deletedActId,
+      participantUid: 'student_deleted_test',
+      savedAnswers: { q1: 'ans' },
+      attemptStatus: 'IN_PROGRESS'
+    })
+  );
+
+  await assertFails(
+    setDoc(doc(studentDb, 'submissions', 'sub_deleted_test'), {
+      activityId: deletedActId,
+      userUid: 'student_deleted_test',
+      answers: { q1: 'ans' }
+    })
+  );
 });

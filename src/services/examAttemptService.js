@@ -163,6 +163,7 @@ export const saveParticipantAttemptProgress = async (
     visitedQuestions: snapshot.visitedQuestions || existingLocal?.visitedQuestions || {},
     sessionStartTime: snapshot.sessionStartTime ?? existingLocal?.sessionStartTime ?? nowMs,
     remainingExamTimeSec: snapshot.remainingExamTimeSec ?? existingLocal?.remainingExamTimeSec ?? null,
+    scheduleVersion: Number(snapshot.scheduleVersion ?? existingLocal?.scheduleVersion ?? 1),
     lastSavedAt: nowIso,
     lastSavedAtMs: nowMs
   };
@@ -185,8 +186,11 @@ export const saveParticipantAttemptProgress = async (
         ) {
           return;
         }
-        // Do not overwrite newer server state
+        // Do not overwrite newer server state or a rescheduled newer scheduleVersion
         if (Number(cur.lastSavedAtMs || 0) > nowMs + 5000) {
+          return;
+        }
+        if (Number(cur.scheduleVersion || 1) > Number(nextPayload.scheduleVersion || 1)) {
           return;
         }
       }
@@ -203,6 +207,51 @@ export const saveParticipantAttemptProgress = async (
   } catch (err) {
     console.warn('saveParticipantAttemptProgress offline/notice:', err.message);
     return { synced: false, attempt: nextPayload };
+  }
+};
+
+/**
+ * Resets a participant's attempt state (written, MCQ, file-upload answers, timers,
+ * navigation, and local caches) when an already-started activity is rescheduled.
+ */
+export const resetParticipantAttemptForReschedule = async (
+  activityId,
+  participantUid,
+  scheduleVersion = 1
+) => {
+  if (!activityId) return { reset: false };
+  clearLocalAttemptAndSession(activityId, participantUid);
+  if (!participantUid) return { reset: true };
+
+  const nowMs = getSynchronizedTime();
+  const nowIso = new Date(nowMs).toISOString();
+  const ref = doc(db, 'activities', activityId, 'attempts', participantUid);
+  const resetPayload = {
+    activityId,
+    participantUid,
+    scheduleVersion: Number(scheduleVersion || 1),
+    savedAnswers: {},
+    completedParts: {},
+    submittedParts: {},
+    visitedQuestions: {},
+    currentQuestionIndex: 0,
+    activeSecIdx: 0,
+    activePartIdx: 0,
+    sessionStartTime: null,
+    remainingExamTimeSec: null,
+    attemptStatus: ATTEMPT_STATUSES.ACTIVE,
+    rescheduledResetAt: nowIso,
+    lastSavedAt: nowIso,
+    lastSavedAtMs: nowMs,
+    updatedAt: nowIso
+  };
+
+  try {
+    await setDoc(ref, resetPayload, { merge: true });
+    return { reset: true, attempt: resetPayload };
+  } catch (err) {
+    console.warn('resetParticipantAttemptForReschedule notice:', err.message);
+    return { reset: false, error: err.message };
   }
 };
 
