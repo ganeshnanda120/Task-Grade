@@ -141,6 +141,33 @@ export const buildInvitationAdminEntries = (invitation, inviteUrl = '') => {
   const invId = invitation.invitationId || invitation.tokenHash || '';
   const defaultPerms = normalizeAdminPermissions(invitation.permissions || {});
   const resolvedUrl = inviteUrl || invitation.inviteUrl || '';
+  const groupStatus = invitation.effectiveStatus || invitation.status || 'pending';
+
+  if (invitation.invitationMode === 'email_common' && invitation.emailEntries && typeof invitation.emailEntries === 'object') {
+    return Object.values(invitation.emailEntries)
+      .map((entry, idx) => {
+        const name = String(entry?.name || '').trim();
+        const emailLower = String(entry?.emailLower || entry?.email || '').trim().toLowerCase();
+        if (!name && !emailLower) return null;
+        let entryStatus = entry?.status || 'pending';
+        if (groupStatus === 'revoked') entryStatus = 'revoked';
+        else if (groupStatus === 'expired' && entryStatus === 'pending') entryStatus = 'expired';
+        return {
+          id: entry.id || `${invId}_email_${idx}`,
+          name: name || emailLower,
+          email: entry.email || emailLower,
+          emailLower,
+          entryStatus,
+          acceptedAt: entry.acceptedAt || null,
+          acceptedByUid: entry.acceptedByUid || null,
+          permissions: normalizeAdminPermissions(entry.permissions || defaultPerms),
+          invitationId: invId,
+          invitationMode: 'email_common',
+          inviteUrl: resolvedUrl
+        };
+      })
+      .filter(Boolean);
+  }
 
   if (Array.isArray(invitation.invitedAdmins) && invitation.invitedAdmins.length > 0) {
     const seen = new Set();
@@ -148,14 +175,19 @@ export const buildInvitationAdminEntries = (invitation, inviteUrl = '') => {
       .map((entry, idx) => {
         const name = String(entry?.name || '').trim();
         if (!name) return null;
-        const lower = name.toLowerCase();
-        if (seen.has(lower)) return null;
-        seen.add(lower);
+        const emailLower = String(entry?.emailLower || entry?.email || '').trim().toLowerCase();
+        const dedupeKey = emailLower || name.toLowerCase();
+        if (seen.has(dedupeKey)) return null;
+        seen.add(dedupeKey);
         return {
           id: entry.id || `${invId}_adm_${idx}`,
           name,
+          email: entry.email || '',
+          emailLower,
+          entryStatus: entry.status || groupStatus,
           permissions: normalizeAdminPermissions(entry.permissions || defaultPerms),
           invitationId: entry.invitationId || invId,
+          invitationMode: invitation.invitationMode || 'standard',
           inviteUrl: resolvedUrl
         };
       })
@@ -505,9 +537,10 @@ export const createAdminInvitation = async ({
     }
   }
 
-  if (!currentActivity || !firestoreReadDenied) {
-    if (!currentActivity) {
-      // Initialize activity draft owned by current user if Owner is inviting right from Step 1
+  if ((!currentActivity || !actSnap?.exists()) && !firestoreReadDenied) {
+    if (!currentActivity || !actSnap?.exists()) {
+      // Initialize activity draft owned by current user if Owner is inviting before saving Step 2
+      const baseActivity = currentActivity || activityData || {};
       const now = new Date().toISOString();
       const ownerDisplayName =
         activityData?.adminName ||
@@ -517,18 +550,18 @@ export const createAdminInvitation = async ({
         'Primary Admin';
 
       const initialDraft = sanitizeFirestorePayload({
-        ...(activityData || {}),
+        ...baseActivity,
         activityId,
         ownerUid: ownerUser.uid,
         ownerEmail: ownerUser.email || ownerProfile?.email || '',
         ownerName: ownerDisplayName,
         adminUid: ownerUser.uid,
         adminName: ownerDisplayName,
-        adminUids: [],
-        admins: [],
-        adminPermissions: {},
-        status: activityData?.status || 'draft',
-        createdAt: activityData?.createdAt || now,
+        adminUids: Array.isArray(baseActivity.adminUids) ? baseActivity.adminUids : [],
+        admins: Array.isArray(baseActivity.admins) ? baseActivity.admins : [],
+        adminPermissions: baseActivity.adminPermissions || {},
+        status: baseActivity.status || 'draft',
+        createdAt: baseActivity.createdAt || now,
         updatedAt: now
       });
 
@@ -564,6 +597,7 @@ export const createAdminInvitation = async ({
   const candidateMap = new Map();
   const collectCandidate = (inv) => {
     if (!inv || !inv.tokenHash) return;
+    if (inv.invitationMode === 'email_common') return;
     const status = inv.status || 'pending';
     const expiresMs = Number(inv.expiresAtMs || 0);
     if (status === 'revoked' || status !== 'pending' || (expiresMs > 0 && expiresMs <= Date.now())) return;
@@ -785,6 +819,346 @@ export const createAdminInvitation = async ({
   return {
     invitation: invitationPayload,
     inviteUrl
+  };
+};
+
+/**
+ * Validates a list of email-based admin invitation entries (names, required valid emails,
+ * lowercase uniqueness, at least 1 permission per admin, and not already active).
+ */
+export const validateEmailCommonInviteEntries = (entries = [], existingAdmins = []) => {
+  if (!Array.isArray(entries) || entries.length === 0) {
+    throw new Error('Please add at least one admin with name, email, and permissions.');
+  }
+
+  const activeEmails = new Set(
+    (Array.isArray(existingAdmins) ? existingAdmins : [])
+      .filter((a) => a && a.status !== 'revoked' && a.email)
+      .map((a) => String(a.email).trim().toLowerCase())
+  );
+
+  const seenEmails = new Set();
+  const normalizedEntries = [];
+
+  for (let i = 0; i < entries.length; i += 1) {
+    const raw = entries[i] || {};
+    const name = String(raw.name || '').trim();
+    const email = String(raw.email || '').trim();
+    const emailLower = email.toLowerCase();
+
+    if (!name) {
+      throw new Error(`Admin ${i + 1}: Please enter the admin name.`);
+    }
+    if (!email) {
+      throw new Error(`Admin ${i + 1} (${name}): Email address is required.`);
+    }
+    if (!EMAIL_REGEX.test(emailLower)) {
+      throw new Error(`Admin ${i + 1} (${name}): "${email}" is not a valid email address.`);
+    }
+    if (seenEmails.has(emailLower)) {
+      throw new Error(`Duplicate email address "${emailLower}" is not allowed in the same invitation group.`);
+    }
+    if (activeEmails.has(emailLower)) {
+      throw new Error(`"${emailLower}" is already an active admin for this activity.`);
+    }
+
+    const perms = normalizeAdminPermissions(raw.permissions || {});
+    if (!hasAnyPermissionEnabled(perms)) {
+      throw new Error(`Admin ${i + 1} (${name}): Please turn ON at least one permission.`);
+    }
+
+    seenEmails.add(emailLower);
+    normalizedEntries.push({
+      name,
+      email,
+      emailLower,
+      permissions: perms
+    });
+  }
+
+  return normalizedEntries;
+};
+
+/**
+ * Creates ONE common invitation link for a group of email-registered secondary admins,
+ * or updates the existing active email-common invitation group for this activity while
+ * preserving the same link and any already-accepted entries.
+ */
+export const createEmailCommonAdminInvitation = async ({
+  activityId,
+  activityData,
+  ownerUser,
+  ownerProfile,
+  invitedEntries = [],
+  expiresInHours = 0
+}) => {
+  if (!activityId) throw new Error('Activity ID is required before generating an invitation link.');
+  if (!ownerUser?.uid) throw new Error('You must be signed in as Primary Admin.');
+
+  const actRef = doc(db, 'activities', activityId);
+  let currentActivity = activityData ? { ...activityData, activityId } : null;
+  let activityExistsInFirestore = false;
+  try {
+    const actSnap = await getDoc(actRef);
+    if (actSnap.exists()) {
+      activityExistsInFirestore = true;
+      currentActivity = { ...actSnap.data(), activityId };
+    }
+  } catch {
+    // Fallback to local state
+  }
+
+  if (currentActivity && (currentActivity.ownerUid || currentActivity.adminUid)) {
+    if (!isActivityOwner(currentActivity, ownerUser.uid)) {
+      throw new Error('Only the Primary Admin / Owner of this activity can invite admins.');
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const ownerDisplayName =
+    currentActivity?.ownerName ||
+    currentActivity?.adminName ||
+    ownerProfile?.fullName ||
+    ownerUser.displayName ||
+    ownerUser.email ||
+    'Owner';
+
+  if (!activityExistsInFirestore) {
+    const baseAct = currentActivity || activityData || {};
+    const initialDraft = sanitizeFirestorePayload({
+      ...baseAct,
+      activityId,
+      ownerUid: ownerUser.uid,
+      ownerEmail: ownerUser.email || ownerProfile?.email || '',
+      ownerName: ownerDisplayName,
+      adminUid: ownerUser.uid,
+      adminName: ownerDisplayName,
+      adminUids: Array.isArray(baseAct.adminUids) ? baseAct.adminUids : [],
+      admins: Array.isArray(baseAct.admins) ? baseAct.admins : [],
+      adminPermissions: baseAct.adminPermissions || {},
+      status: baseAct.status || 'draft',
+      createdAt: baseAct.createdAt || nowIso,
+      updatedAt: nowIso
+    });
+    try {
+      await setDoc(actRef, initialDraft, { merge: true });
+      activityExistsInFirestore = true;
+    } catch (draftErr) {
+      console.warn('Activity draft initialization notice during email-common invite:', draftErr.message);
+    }
+    currentActivity = initialDraft;
+  }
+
+  const normalizedEntries = validateEmailCommonInviteEntries(invitedEntries, currentActivity.admins);
+
+  // Check if an active email-common group already exists for this activity (to keep ONE common link)
+  const candidateMap = new Map();
+  const collectEmailGroup = (inv) => {
+    if (!inv || !inv.tokenHash || inv.invitationMode !== 'email_common') return;
+    const status = inv.status || 'pending';
+    const expiresMs = Number(inv.expiresAtMs || 0);
+    if (status !== 'pending' || (expiresMs > 0 && expiresMs <= Date.now())) return;
+    const url = inv.inviteUrl || getCachedOwnerSessionInviteUrl(inv.tokenHash);
+    if (!url) return;
+    candidateMap.set(inv.tokenHash, { ...inv, inviteUrl: url });
+  };
+
+  if (currentActivity.invitationsByHash && typeof currentActivity.invitationsByHash === 'object') {
+    Object.values(currentActivity.invitationsByHash).forEach(collectEmailGroup);
+  }
+  getLocalActivityInvitations(activityId).forEach(collectEmailGroup);
+  try {
+    const existingSnap = await getDocs(
+      query(
+        collection(db, 'activityInvitations'),
+        where('activityId', '==', activityId),
+        where('ownerUid', '==', ownerUser.uid)
+      )
+    );
+    existingSnap.forEach((docSnap) => collectEmailGroup(docSnap.data()));
+  } catch {
+    // Ignore query errors if offline
+  }
+
+  const existingGroup = Array.from(candidateMap.values())
+    .sort((a, b) => Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0))[0];
+
+  if (existingGroup) {
+    const prevMap = { ...(existingGroup.emailEntries || {}) };
+    normalizedEntries.forEach((entry, idx) => {
+      const existing = prevMap[entry.emailLower];
+      if (existing && existing.status === 'accepted') {
+        throw new Error(`"${entry.emailLower}" has already accepted this invitation.`);
+      }
+      if (existing) {
+        throw new Error(`"${entry.emailLower}" is already in this email invitation group.`);
+      }
+      prevMap[entry.emailLower] = {
+        id: `${existingGroup.tokenHash}_email_${Object.keys(prevMap).length + idx}`,
+        name: entry.name,
+        email: entry.email,
+        emailLower: entry.emailLower,
+        permissions: entry.permissions,
+        status: 'pending',
+        acceptedAt: null,
+        acceptedByUid: null
+      };
+    });
+
+    const allEntriesList = Object.values(prevMap);
+    const updatedFields = sanitizeFirestorePayload({
+      emailEntries: prevMap,
+      invitedEmails: allEntriesList.map((e) => e.emailLower),
+      invitedNames: allEntriesList.map((e) => e.name),
+      invitedName: allEntriesList.map((e) => e.name).join(', '),
+      invitedAdmins: allEntriesList.map((e) => ({
+        id: e.id,
+        name: e.name,
+        email: e.email,
+        emailLower: e.emailLower,
+        status: e.status,
+        permissions: e.permissions,
+        invitationId: existingGroup.tokenHash
+      })),
+      updatedAt: nowIso
+    });
+
+    const updatedInvitation = {
+      ...existingGroup,
+      ...updatedFields
+    };
+    delete updatedInvitation.inviteUrl;
+
+    updateLocalInvitationRecord(existingGroup.tokenHash, updatedFields);
+    let updatedPrimary = false;
+    try {
+      await setDoc(doc(db, 'activityInvitations', existingGroup.tokenHash), updatedFields, { merge: true });
+      updatedPrimary = true;
+    } catch {
+      // Fallback below
+    }
+    if (!updatedPrimary || currentActivity.invitationsByHash?.[existingGroup.tokenHash]) {
+      try {
+        await setDoc(actRef, {
+          invitationsByHash: { [existingGroup.tokenHash]: updatedInvitation },
+          updatedAt: nowIso
+        }, { merge: true });
+      } catch {
+        // Ignore fallback error
+      }
+    }
+
+    notifyInvitationListeners(activityId);
+    await recordActivityAuditLog(activityId, {
+      action: 'email_common_invitation_updated',
+      actorUid: ownerUser.uid,
+      actorName: ownerDisplayName,
+      actorEmail: ownerUser.email || '',
+      details: `Added ${normalizedEntries.length} email-bound admin(s) to common invitation group`
+    });
+
+    return {
+      invitation: updatedInvitation,
+      inviteUrl: existingGroup.inviteUrl,
+      reused: true
+    };
+  }
+
+  // Create new email-common invitation group with ONE shared token
+  const rawToken = generateSecureInvitationToken();
+  const tokenHash = await hashInvitationToken(rawToken);
+  const hasExplicitExpiry = Number(expiresInHours) > 0;
+  const ttlHours = hasExplicitExpiry ? Math.max(1, Math.min(720, Number(expiresInHours))) : null;
+  const createdMs = Date.now();
+  const expiresAtMs = ttlHours ? createdMs + ttlHours * 60 * 60 * 1000 : null;
+
+  const emailEntries = {};
+  normalizedEntries.forEach((entry, idx) => {
+    emailEntries[entry.emailLower] = {
+      id: `${tokenHash}_email_${idx}`,
+      name: entry.name,
+      email: entry.email,
+      emailLower: entry.emailLower,
+      permissions: entry.permissions,
+      status: 'pending',
+      acceptedAt: null,
+      acceptedByUid: null
+    };
+  });
+
+  const invitationPayload = sanitizeFirestorePayload({
+    invitationId: tokenHash,
+    tokenHash,
+    activityId,
+    activityTitle: currentActivity.title || activityData?.title || 'Untitled Activity',
+    activityPurpose: currentActivity.purpose || activityData?.purpose || 'Exam',
+    ownerUid: ownerUser.uid,
+    ownerName: ownerDisplayName,
+    ownerEmail: ownerUser.email || ownerProfile?.email || '',
+    invitationMode: 'email_common',
+    singleUse: false,
+    emailEntries,
+    invitedEmails: normalizedEntries.map((e) => e.emailLower),
+    invitedNames: normalizedEntries.map((e) => e.name),
+    invitedName: normalizedEntries.map((e) => e.name).join(', '),
+    invitedAdmins: Object.values(emailEntries).map((e) => ({
+      id: e.id,
+      name: e.name,
+      email: e.email,
+      emailLower: e.emailLower,
+      status: e.status,
+      permissions: e.permissions,
+      invitationId: tokenHash
+    })),
+    permissions: normalizedEntries[0].permissions,
+    status: 'pending',
+    acceptedByUids: [],
+    createdAt: new Date(createdMs).toISOString(),
+    createdAtMs: createdMs,
+    expiresAt: expiresAtMs ? new Date(expiresAtMs).toISOString() : null,
+    expiresAtMs,
+    revokedAt: null,
+    revokedByUid: null,
+    updatedAt: nowIso
+  });
+
+  const inviteUrl = buildAdminInvitationUrl(activityId, rawToken);
+  cacheOwnerSessionInviteUrl(tokenHash, inviteUrl);
+  saveLocalInvitationRecord(invitationPayload);
+
+  let savedPrimary = false;
+  try {
+    await setDoc(doc(db, 'activityInvitations', tokenHash), invitationPayload);
+    savedPrimary = true;
+  } catch (err) {
+    console.warn('Primary email-common invitation write notice:', err.message);
+  }
+  if (!savedPrimary) {
+    try {
+      await setDoc(actRef, {
+        ownerUid: currentActivity.ownerUid || ownerUser.uid,
+        adminUid: currentActivity.adminUid || ownerUser.uid,
+        invitationsByHash: { [tokenHash]: invitationPayload },
+        updatedAt: nowIso
+      }, { merge: true });
+    } catch {
+      // Ignore fallback error
+    }
+  }
+
+  notifyInvitationListeners(activityId);
+  await recordActivityAuditLog(activityId, {
+    action: 'email_common_invitation_created',
+    actorUid: ownerUser.uid,
+    actorName: ownerDisplayName,
+    actorEmail: ownerUser.email || '',
+    details: `Created email-based common invitation link for ${normalizedEntries.length} admin(s)`
+  });
+
+  return {
+    invitation: invitationPayload,
+    inviteUrl,
+    reused: false
   };
 };
 
@@ -1071,7 +1445,7 @@ export const validateAdminInvitation = async (activityId, rawToken, currentUser)
       return {
         valid: false,
         code: 'wrong_account',
-        message: `Access denied. This invitation was issued to a different Task Grade account than "${currentUser.email}".`
+        message: 'This invitation was created for a different email address. Please sign in using the email address registered by the Primary Admin.'
       };
     }
     if (primaryErr && primaryErr.code !== 'not-found') {
@@ -1093,21 +1467,80 @@ export const validateAdminInvitation = async (activityId, rawToken, currentUser)
     };
   }
 
-  const currentEmailLower = String(currentUser.email || '').trim().toLowerCase();
-  if (inv.invitedEmailLower && currentEmailLower !== inv.invitedEmailLower) {
-    return {
-      valid: false,
-      code: 'wrong_account',
-      message: `This invitation was issued for "${inv.invitedEmail}", not "${currentUser.email || 'your current account'}". Please sign in with the invited account.`
-    };
-  }
-
   if (inv.status === 'revoked') {
     return {
       valid: false,
       code: 'revoked',
       invitation: inv,
       message: 'This invitation was revoked by the activity owner before acceptance.'
+    };
+  }
+
+  if (Number(inv.expiresAtMs || 0) > 0 && Number(inv.expiresAtMs) <= Date.now()) {
+    return {
+      valid: false,
+      code: 'expired',
+      invitation: inv,
+      message: 'This invitation link has expired. Ask the activity owner for a new invitation.'
+    };
+  }
+
+  const currentEmailLower = String(currentUser.email || '').trim().toLowerCase();
+
+  // Email-based common invitation group resolution
+  if (inv.invitationMode === 'email_common') {
+    if (currentUser.emailVerified === false) {
+      return {
+        valid: false,
+        code: 'email_not_verified',
+        message: 'Please verify your email address before accepting this email-based admin invitation.'
+      };
+    }
+    const matchedEntry = currentEmailLower ? inv.emailEntries?.[currentEmailLower] : null;
+    if (!matchedEntry) {
+      return {
+        valid: false,
+        code: 'wrong_account',
+        message: 'This invitation was created for a different email address. Please sign in using the email address registered by the Primary Admin.'
+      };
+    }
+    if (matchedEntry.status === 'accepted') {
+      if (matchedEntry.acceptedByUid === currentUser.uid) {
+        return {
+          valid: 'already_accepted_by_self' === 'valid',
+          code: 'already_accepted_by_self',
+          invitation: {
+            ...inv,
+            invitedName: matchedEntry.name,
+            invitedEmail: matchedEntry.email,
+            permissions: normalizeAdminPermissions(matchedEntry.permissions)
+          },
+          message: 'You have already joined this activity using this invitation.'
+        };
+      }
+      return {
+        valid: false,
+        code: 'already_accepted',
+        message: 'This email invitation entry has already been accepted.'
+      };
+    }
+    return {
+      valid: true,
+      code: 'valid',
+      invitation: {
+        ...inv,
+        invitedName: matchedEntry.name,
+        invitedEmail: matchedEntry.email,
+        permissions: normalizeAdminPermissions(matchedEntry.permissions)
+      }
+    };
+  }
+
+  if (inv.invitedEmailLower && currentEmailLower !== inv.invitedEmailLower) {
+    return {
+      valid: false,
+      code: 'wrong_account',
+      message: `This invitation was issued for "${inv.invitedEmail}", not "${currentUser.email || 'your current account'}". Please sign in with the invited account.`
     };
   }
 
@@ -1129,15 +1562,6 @@ export const validateAdminInvitation = async (activityId, rawToken, currentUser)
       code: 'already_accepted',
       invitation: inv,
       message: 'This invitation has already been accepted.'
-    };
-  }
-
-  if (Number(inv.expiresAtMs || 0) > 0 && Number(inv.expiresAtMs) <= Date.now()) {
-    return {
-      valid: false,
-      code: 'expired',
-      invitation: inv,
-      message: 'This invitation link has expired. Ask the activity owner for a new invitation.'
     };
   }
 
@@ -1192,6 +1616,74 @@ export const acceptAdminInvitation = async (activityId, rawToken, currentUser, c
     if (Number(inv.expiresAtMs || 0) > 0 && Number(inv.expiresAtMs) <= Date.now()) {
       throw new Error('This invitation link has expired.');
     }
+
+    const ownerUid = getActivityOwnerUid(activity);
+    if (ownerUid === currentUser.uid) {
+      throw new Error('You are already the Primary Admin and Owner of this activity.');
+    }
+
+    if (inv.invitationMode === 'email_common') {
+      if (currentUser.emailVerified === false) {
+        throw new Error('Please verify your email address before accepting this invitation.');
+      }
+      const matchedEntry = currentEmailLower ? inv.emailEntries?.[currentEmailLower] : null;
+      if (!matchedEntry) {
+        throw new Error('This invitation was created for a different email address. Please sign in using the email address registered by the Primary Admin.');
+      }
+      if (matchedEntry.status === 'accepted') {
+        throw new Error('You have already accepted this invitation.');
+      }
+      const grantedPermissions = normalizeAdminPermissions(matchedEntry.permissions);
+      const prevAccepted = Array.isArray(inv.acceptedByUids) ? inv.acceptedByUids : [];
+      const nextAcceptedByUids = prevAccepted.includes(currentUser.uid)
+        ? prevAccepted
+        : [...prevAccepted, currentUser.uid];
+      const nextEmailEntries = {
+        ...(inv.emailEntries || {}),
+        [currentEmailLower]: {
+          ...matchedEntry,
+          status: 'accepted',
+          acceptedAt: nowIso,
+          acceptedByUid: currentUser.uid
+        }
+      };
+
+      const nextAdminEntry = {
+        uid: currentUser.uid,
+        name: matchedEntry.name || displayName,
+        email: currentEmail,
+        permissions: grantedPermissions,
+        addedAt: nowIso,
+        addedByUid: ownerUid,
+        invitationId: tokenHash
+      };
+
+      const existingAdminUids = Array.isArray(activity?.adminUids) ? activity.adminUids : [];
+      const nextAdminUids = existingAdminUids.includes(currentUser.uid)
+        ? existingAdminUids
+        : [...existingAdminUids, currentUser.uid];
+
+      const existingAdmins = Array.isArray(activity?.admins) ? activity.admins : [];
+      const filteredAdmins = existingAdmins.filter((a) => a && a.uid !== currentUser.uid);
+      const nextAdmins = [...filteredAdmins, nextAdminEntry];
+      const nextAdminPermissions = {
+        ...(activity?.adminPermissions || {}),
+        [currentUser.uid]: grantedPermissions
+      };
+
+      return {
+        isEmailCommon: true,
+        grantedPermissions,
+        nextAdminEntry,
+        nextAdminUids,
+        nextAdmins,
+        nextAdminPermissions,
+        nextAcceptedByUids,
+        nextEmailEntries,
+        nextStatus: 'pending' // Keep group link active for other invited emails
+      };
+    }
+
     if (inv.invitedEmailLower && currentEmailLower !== inv.invitedEmailLower) {
       throw new Error(`Only the invited account (${inv.invitedEmail}) can accept this invitation.`);
     }
@@ -1203,11 +1695,6 @@ export const acceptAdminInvitation = async (activityId, rawToken, currentUser, c
       throw new Error('You have already accepted this invitation.');
     }
 
-    const ownerUid = getActivityOwnerUid(activity);
-    if (ownerUid === currentUser.uid) {
-      throw new Error('You are already the Primary Admin and Owner of this activity.');
-    }
-
     const grantedPermissions = normalizeAdminPermissions(inv.permissions);
     const nextAcceptedByUids = [...prevAccepted, currentUser.uid];
     const targetUses =
@@ -1216,12 +1703,12 @@ export const acceptAdminInvitation = async (activityId, rawToken, currentUser, c
         : 1;
     const nextStatus = nextAcceptedByUids.length >= targetUses ? 'accepted' : 'pending';
 
-    const existingAdminUids = Array.isArray(activity.adminUids) ? activity.adminUids : [];
+    const existingAdminUids = Array.isArray(activity?.adminUids) ? activity.adminUids : [];
     const nextAdminUids = existingAdminUids.includes(currentUser.uid)
       ? existingAdminUids
       : [...existingAdminUids, currentUser.uid];
 
-    const existingAdmins = Array.isArray(activity.admins) ? activity.admins : [];
+    const existingAdmins = Array.isArray(activity?.admins) ? activity.admins : [];
     const filteredAdmins = existingAdmins.filter((a) => a && a.uid !== currentUser.uid);
     const resolvedAdminName =
       Array.isArray(inv.invitedNames) && inv.invitedNames.length === 1
@@ -1239,16 +1726,19 @@ export const acceptAdminInvitation = async (activityId, rawToken, currentUser, c
     const nextAdmins = [...filteredAdmins, nextAdminEntry];
 
     const nextAdminPermissions = {
-      ...(activity.adminPermissions || {}),
+      ...(activity?.adminPermissions || {}),
       [currentUser.uid]: grantedPermissions
     };
 
     return {
+      isEmailCommon: false,
       grantedPermissions,
+      nextAdminEntry,
       nextAdminUids,
       nextAdmins,
       nextAdminPermissions,
       nextAcceptedByUids,
+      nextEmailEntries: null,
       nextStatus
     };
   };
@@ -1263,45 +1753,51 @@ export const acceptAdminInvitation = async (activityId, rawToken, currentUser, c
         throw fallbackErr;
       }
 
-      const actSnap = await tx.get(actRef);
-      if (!actSnap.exists()) {
-        throw new Error('The target activity no longer exists.');
+      const inv = invSnap.data();
+      const {
+        isEmailCommon,
+        grantedPermissions,
+        nextAdminEntry,
+        nextAcceptedByUids,
+        nextEmailEntries,
+        nextStatus
+      } = applyAcceptanceToActivity(inv, { ownerUid: inv.ownerUid, adminUid: inv.ownerUid }, now);
+
+      if (isEmailCommon) {
+        tx.update(invRef, {
+          emailEntries: nextEmailEntries,
+          acceptedByUids: nextAcceptedByUids,
+          acceptedAt: now,
+          acceptedByUid: currentUser.uid,
+          acceptedByEmail: currentEmail,
+          updatedAt: now
+        });
+      } else {
+        tx.update(invRef, {
+          status: nextStatus,
+          acceptedByUids: nextAcceptedByUids,
+          acceptedAt: now,
+          acceptedByUid: currentUser.uid,
+          acceptedByEmail: currentEmail
+        });
       }
 
-      const inv = invSnap.data();
-      const activity = actSnap.data();
-      const {
-        grantedPermissions,
-        nextAdminUids,
-        nextAdmins,
-        nextAdminPermissions,
-        nextAcceptedByUids,
-        nextStatus
-      } = applyAcceptanceToActivity(inv, activity, now);
-
-      tx.update(invRef, {
-        status: nextStatus,
-        acceptedByUids: nextAcceptedByUids,
-        acceptedAt: now,
-        acceptedByUid: currentUser.uid,
-        acceptedByEmail: currentEmail
-      });
-
+      // Update the activity without tx.get(actRef) so draft activities (not yet readable by the
+      // invitee before acceptance) can still be atomically updated via isAcceptingValidInvitation.
       tx.update(actRef, {
-        adminUids: nextAdminUids,
-        admins: nextAdmins,
-        adminPermissions: nextAdminPermissions,
+        adminUids: arrayUnion(currentUser.uid),
+        admins: arrayUnion(nextAdminEntry),
+        [`adminPermissions.${currentUser.uid}`]: grantedPermissions,
         lastAcceptedInvitationId: tokenHash,
         updatedAt: now
       });
 
       return {
         activity: {
-          ...activity,
           activityId,
-          adminUids: nextAdminUids,
-          admins: nextAdmins,
-          adminPermissions: nextAdminPermissions,
+          title: inv.activityTitle || 'Untitled Activity',
+          purpose: inv.activityPurpose || 'exam',
+          ownerUid: inv.ownerUid,
           updatedAt: now
         },
         grantedPermissions,
@@ -1332,17 +1828,20 @@ export const acceptAdminInvitation = async (activityId, rawToken, currentUser, c
       }
 
       const {
+        isEmailCommon,
         grantedPermissions,
         nextAdminUids,
         nextAdmins,
         nextAdminPermissions,
         nextAcceptedByUids,
+        nextEmailEntries,
         nextStatus
       } = applyAcceptanceToActivity(inv, activity, now);
 
       const updatedInv = {
         ...inv,
         status: nextStatus,
+        ...(isEmailCommon && nextEmailEntries ? { emailEntries: nextEmailEntries, updatedAt: now } : {}),
         acceptedByUids: nextAcceptedByUids,
         acceptedAt: now,
         acceptedByUid: currentUser.uid,

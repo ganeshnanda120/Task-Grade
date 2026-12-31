@@ -32,6 +32,7 @@ export default function AdminNamesSection({
 
   const [showInviteModal, setShowInviteModal] = useState(false);
   const [inviteInitialPerms, setInviteInitialPerms] = useState(null);
+  const [inviteInitialEmailMode, setInviteInitialEmailMode] = useState(false);
   const [openMenuId, setOpenMenuId] = useState('');
   const isInviteModalOpen = showInviteModal || externalShowInviteModal;
 
@@ -322,6 +323,9 @@ export default function AdminNamesSection({
                       ✓
                     </span>
                   </div>
+                  {adm.email && (
+                    <span className="text-xs text-muted block mt-0.5 email-wrap-text">{adm.email}</span>
+                  )}
                 </div>
 
                 {isOwner && (
@@ -406,15 +410,26 @@ export default function AdminNamesSection({
                   <div className="admin-identity-meta">
                     <div className="flex-align-center gap-2 flex-wrap">
                       <strong className="text-sm text-dark">{admEntry.name}</strong>
-                      <span className="badge-pending-invite sub-desktop-only-flex">Pending Acceptance</span>
+                      {admEntry.invitationMode === 'email_common' ? (
+                        <span className={`badge ${admEntry.entryStatus === 'accepted' ? 'badge-success' : 'badge-pending-invite'} sub-desktop-only-flex`}>
+                          {admEntry.entryStatus === 'accepted' ? 'Accepted' : 'Pending'}
+                        </span>
+                      ) : (
+                        <span className="badge-pending-invite sub-desktop-only-flex">Pending Acceptance</span>
+                      )}
                       <span
-                        className="sub-mobile-only-indicator indicator-dot-orange"
-                        title="Pending Acceptance"
-                        aria-label="Pending Acceptance"
+                        className={`sub-mobile-only-indicator ${admEntry.entryStatus === 'accepted' ? 'indicator-tick-green' : 'indicator-dot-orange'}`}
+                        title={admEntry.entryStatus === 'accepted' ? 'Accepted' : 'Pending Acceptance'}
+                        aria-label={admEntry.entryStatus === 'accepted' ? 'Accepted' : 'Pending Acceptance'}
                       >
-                        ●
+                        {admEntry.entryStatus === 'accepted' ? '✓' : '●'}
                       </span>
                     </div>
+                    {admEntry.email && (
+                      <span className="text-xs text-muted block mt-0.5 email-wrap-text">
+                        {admEntry.email}
+                      </span>
+                    )}
                   </div>
 
                   <div className="admin-card-actions">
@@ -497,6 +512,7 @@ export default function AdminNamesSection({
                             onClick={() => {
                               setOpenMenuId('');
                               setInviteInitialPerms({ ...(admEntry.permissions || {}) });
+                              setInviteInitialEmailMode(admEntry.invitationMode === 'email_common');
                               setShowInviteModal(true);
                             }}
                           >
@@ -665,9 +681,11 @@ export default function AdminNamesSection({
           user={user}
           profileData={profileData}
           initialPermissions={inviteInitialPerms}
+          initialEmailMode={inviteInitialEmailMode}
           onClose={() => {
             setShowInviteModal(false);
             setInviteInitialPerms(null);
+            setInviteInitialEmailMode(false);
             if (onCloseExternalInviteModal) onCloseExternalInviteModal();
           }}
           onInviteCreated={(result) => {

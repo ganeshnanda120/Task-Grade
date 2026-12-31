@@ -144,7 +144,9 @@ export default function AdminInviteAcceptPage({
                 </span>
                 <h1 className="auth-title mt-2">
                   {validationResult?.code === 'wrong_account'
-                    ? 'Wrong Account Signed In'
+                    ? 'This invitation was created for a different email address.'
+                    : validationResult?.code === 'email_not_verified'
+                    ? 'Email Verification Required'
                     : validationResult?.code === 'expired'
                     ? 'Invitation Expired'
                     : validationResult?.code === 'revoked'

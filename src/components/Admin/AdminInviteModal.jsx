@@ -7,8 +7,11 @@ import {
 import {
   buildInvitationAdminEntries,
   copyTextToClipboard,
-  createAdminInvitation
+  createAdminInvitation,
+  createEmailCommonAdminInvitation,
+  validateEmailCommonInviteEntries
 } from '../../services/invitationService';
+import ClickableTruncatedText from '../Common/ClickableTruncatedText';
 
 export default function AdminInviteModal({
   activityId,
@@ -17,13 +20,30 @@ export default function AdminInviteModal({
   profileData,
   onClose,
   onInviteCreated,
-  initialPermissions = null
+  initialPermissions = null,
+  initialEmailMode = false
 }) {
   const [invitedName, setInvitedName] = useState('');
   const [permissions, setPermissions] = useState(() => ({
     ...DEFAULT_ADMIN_PERMISSIONS,
     ...(initialPermissions || {})
   }));
+
+  // Optional Email-Based Common Invitation Mode
+  const [emailModeEnabled, setEmailModeEnabled] = useState(Boolean(initialEmailMode));
+  const [showOptionalEmailInStandard, setShowOptionalEmailInStandard] = useState(false);
+  const [optionalEmail, setOptionalEmail] = useState('');
+  const [showEmailModePrompt, setShowEmailModePrompt] = useState(false);
+  const [emailEntries, setEmailEntries] = useState(() => [
+    {
+      name: '',
+      email: '',
+      permissions: {
+        ...DEFAULT_ADMIN_PERMISSIONS,
+        ...(initialPermissions || {})
+      }
+    }
+  ]);
 
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState('');
@@ -58,6 +78,12 @@ export default function AdminInviteModal({
       return;
     }
 
+    const trimmedOptionalEmail = optionalEmail.trim();
+    if (showOptionalEmailInStandard && trimmedOptionalEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedOptionalEmail)) {
+      setError('Please enter a valid email address or leave the email field blank.');
+      return;
+    }
+
     setGenerating(true);
     try {
       const result = await createAdminInvitation({
@@ -66,6 +92,7 @@ export default function AdminInviteModal({
         ownerUser: user,
         ownerProfile: profileData,
         invitedName: invitedName.trim(),
+        invitedEmail: showOptionalEmailInStandard ? trimmedOptionalEmail : '',
         permissions
       });
 
@@ -96,9 +123,95 @@ export default function AdminInviteModal({
     }
   };
 
+  const handleAddEmailEntryRow = () => {
+    setError('');
+    setEmailEntries((prev) => [
+      ...prev,
+      {
+        name: '',
+        email: '',
+        permissions: { ...DEFAULT_ADMIN_PERMISSIONS }
+      }
+    ]);
+  };
+
+  const handleRemoveEmailEntryRow = (rowIdx) => {
+    setError('');
+    setEmailEntries((prev) => (prev.length <= 1 ? prev : prev.filter((_, idx) => idx !== rowIdx)));
+  };
+
+  const handleUpdateEmailEntry = (rowIdx, field, value) => {
+    setError('');
+    setEmailEntries((prev) =>
+      prev.map((row, idx) => (idx === rowIdx ? { ...row, [field]: value } : row))
+    );
+  };
+
+  const handleToggleEmailEntryPerm = (rowIdx, permKey) => {
+    setError('');
+    setEmailEntries((prev) =>
+      prev.map((row, idx) =>
+        idx === rowIdx
+          ? {
+              ...row,
+              permissions: {
+                ...row.permissions,
+                [permKey]: !row.permissions?.[permKey]
+              }
+            }
+          : row
+      )
+    );
+  };
+
+  const handleGenerateEmailCommon = async (e) => {
+    if (e && typeof e.preventDefault === 'function') {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    if (generating) return;
+    setError('');
+
+    try {
+      validateEmailCommonInviteEntries(emailEntries, activityData?.admins);
+    } catch (valErr) {
+      setError(valErr.message || 'Please check the admin names, emails, and permissions.');
+      return;
+    }
+
+    setGenerating(true);
+    try {
+      const result = await createEmailCommonAdminInvitation({
+        activityId,
+        activityData,
+        ownerUser: user,
+        ownerProfile: profileData,
+        invitedEntries: emailEntries
+      });
+
+      setGeneratedResult(result);
+      setSessionInvites([result]);
+      if (onInviteCreated) {
+        onInviteCreated(result);
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to generate common invitation link. Please try again.');
+    } finally {
+      setGenerating(false);
+    }
+  };
+
   const handleResetForAnother = () => {
     setInvitedName('');
+    setOptionalEmail('');
     setPermissions({ ...DEFAULT_ADMIN_PERMISSIONS });
+    setEmailEntries([
+      {
+        name: '',
+        email: '',
+        permissions: { ...DEFAULT_ADMIN_PERMISSIONS }
+      }
+    ]);
     setGeneratedResult(null);
     setCopiedId('');
     setError('');
@@ -108,12 +221,22 @@ export default function AdminInviteModal({
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card admin-invite-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header-bar flex-between">
-          <div>
+          <div style={{ minWidth: 0, flex: 1 }}>
             <h3 className="modal-title-text m-0">
-              {generatedResult ? 'Invitation Link Generated' : 'Add Admin'}
+              {generatedResult
+                ? (generatedResult?.invitation?.invitationMode === 'email_common'
+                    ? 'Admin Invitation Link Generated Successfully'
+                    : 'Invitation Link Generated')
+                : 'Add Admin'}
             </h3>
-            <p className="modal-subtext">
-              Activity: <strong>{activityData?.title || 'Untitled Activity'}</strong> (<code>{activityId}</code>)
+            <p className="modal-subtext admin-invite-activity-subtext">
+              <span>Activity:</span>{' '}
+              <ClickableTruncatedText
+                as="strong"
+                className="admin-invite-activity-title"
+                label="Title"
+                text={activityData?.title || 'Untitled Activity'}
+              />
             </p>
           </div>
           <button type="button" className="modal-close-btn" onClick={onClose} aria-label="Close">
@@ -211,14 +334,32 @@ export default function AdminInviteModal({
                             className="p-2.5 bg-light border rounded-lg"
                           >
                             <div className="flex-between align-center flex-wrap gap-2 mb-2">
-                              <strong className="text-xs font-bold text-dark">
-                                Admin {idx + 1} – {admEntry.name}
-                              </strong>
-                              {groups.length > 1 && (
-                                <span className="text-xxs text-muted">
-                                  Link {groups.findIndex((g) => (g?.invitation?.invitationId || g?.invitation?.tokenHash) === admEntry.invitationId) + 1}
-                                </span>
-                              )}
+                              <div className="min-w-0" style={{ flex: 1 }}>
+                                <ClickableTruncatedText
+                                  as="strong"
+                                  className="text-xs font-bold text-dark block"
+                                  label="Admin Name"
+                                  prefix={`Admin ${idx + 1} – `}
+                                  text={admEntry.name}
+                                />
+                                {admEntry.email && (
+                                  <span className="text-xs text-muted block email-wrap-text">
+                                    Email: {admEntry.email}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex-align-center gap-2">
+                                {admEntry.invitationMode === 'email_common' && (
+                                  <span className={`badge ${admEntry.entryStatus === 'accepted' ? 'badge-success' : 'badge-warning'} text-xxs`}>
+                                    {admEntry.entryStatus === 'accepted' ? 'Accepted' : 'Pending'}
+                                  </span>
+                                )}
+                                {groups.length > 1 && (
+                                  <span className="text-xxs text-muted">
+                                    Link {groups.findIndex((g) => (g?.invitation?.invitationId || g?.invitation?.tokenHash) === admEntry.invitationId) + 1}
+                                  </span>
+                                )}
+                              </div>
                             </div>
                             <div className="perm-pills-wrap">
                               {ACTIVITY_PERMISSION_LIST.map((p) => {
@@ -258,9 +399,151 @@ export default function AdminInviteModal({
                 </button>
               </div>
             </div>
+          ) : emailModeEnabled ? (
+            <div className="admin-invite-form email-common-invite-form">
+              <div className="email-admin-entries-stack">
+                {emailEntries.map((row, rowIdx) => (
+                  <div key={rowIdx} className="email-admin-entry-card">
+                    {emailEntries.length > 1 && (
+                      <div className="flex-end mb-2">
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-xs text-danger"
+                          onClick={() => handleRemoveEmailEntryRow(rowIdx)}
+                          disabled={generating}
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="email-entry-inputs-grid">
+                      <div className="form-group m-0">
+                        <label className="form-label text-xs" htmlFor={`email-admin-name-${rowIdx}`}>
+                          Admin Name <span className="req-star">*</span>
+                        </label>
+                        <input
+                          type="text"
+                          id={`email-admin-name-${rowIdx}`}
+                          className="form-input"
+                          placeholder="e.g. Person A"
+                          value={row.name}
+                          onChange={(e) => handleUpdateEmailEntry(rowIdx, 'name', e.target.value)}
+                          disabled={generating}
+                          required
+                        />
+                      </div>
+
+                      <div className="form-group m-0">
+                        <label className="form-label text-xs" htmlFor={`email-admin-addr-${rowIdx}`}>
+                          Admin Email Address <span className="req-star">*</span>
+                        </label>
+                        <div className="email-input-with-close-row">
+                          <input
+                            type="email"
+                            id={`email-admin-addr-${rowIdx}`}
+                            className="form-input"
+                            placeholder="e.g. admin@gmail.com"
+                            value={row.email}
+                            onChange={(e) => handleUpdateEmailEntry(rowIdx, 'email', e.target.value)}
+                            disabled={generating}
+                            required
+                          />
+                          {rowIdx === 0 && emailEntries.length === 1 && (
+                            <button
+                              type="button"
+                              className="btn-remove-email-x"
+                              title="Remove email field"
+                              aria-label="Remove email field"
+                              disabled={generating}
+                              onClick={() => {
+                                setInvitedName(row.name || '');
+                                setPermissions({ ...(row.permissions || DEFAULT_ADMIN_PERMISSIONS) });
+                                setOptionalEmail('');
+                                setShowOptionalEmailInStandard(false);
+                                setEmailModeEnabled(false);
+                                setError('');
+                              }}
+                            >
+                              ×
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="invite-permissions-box invite-permissions-spaced">
+                      <div className="mb-2">
+                        <h4 className="text-xs font-bold text-dark m-0">
+                          Permissions for {row.name.trim() || `Admin ${rowIdx + 1}`}
+                        </h4>
+                      </div>
+                      <div className="permissions-toggle-list">
+                        {ACTIVITY_PERMISSION_LIST.map((perm) => {
+                          const isOn = row.permissions?.[perm.key] === true;
+                          return (
+                            <div key={perm.key} className={`permission-toggle-card ${isOn ? 'is-on' : ''}`}>
+                              <span className="permission-toggle-title">{perm.label}</span>
+                              <button
+                                type="button"
+                                className={`btn-onoff-toggle ${isOn ? 'on' : 'off'}`}
+                                onClick={() => handleToggleEmailEntryPerm(rowIdx, perm.key)}
+                                disabled={generating}
+                                aria-pressed={isOn}
+                                aria-label={`${perm.label}: ${isOn ? 'ON' : 'OFF'}`}
+                              >
+                                <span className="onoff-text">{isOn ? 'ON' : 'OFF'}</span>
+                                <span className="onoff-slider"></span>
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="mt-3">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={handleAddEmailEntryRow}
+                  disabled={generating}
+                >
+                  + Add Another Admin
+                </button>
+              </div>
+
+              <div className="modal-footer-bar invite-modal-footer-spaced flex-end gap-2">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={onClose}
+                  disabled={generating}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={handleGenerateEmailCommon}
+                  disabled={generating}
+                >
+                  {generating ? (
+                    <span className="spinner-container">
+                      <span className="spinner"></span>
+                      <span>Generating Link...</span>
+                    </span>
+                  ) : (
+                    <span>Generate Invitation Link</span>
+                  )}
+                </button>
+              </div>
+            </div>
           ) : (
             <div className="admin-invite-form">
-              <div className="form-group mb-4">
+              <div className="form-group mb-2">
                 <label className="form-label" htmlFor="invite-admin-name">
                   Admin Name <span className="req-star">*</span>
                 </label>
@@ -285,10 +568,59 @@ export default function AdminInviteModal({
                   required
                   autoFocus
                 />
+                {!showOptionalEmailInStandard && (
+                  <div className="plus-email-below-row">
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-plus-email-blue"
+                      onClick={() => setShowEmailModePrompt(true)}
+                      disabled={generating}
+                      title="Enable optional email-based common invitation link"
+                    >
+                      + Email
+                    </button>
+                  </div>
+                )}
               </div>
 
+              {showOptionalEmailInStandard && (
+                <div className="form-group mb-2">
+                  <label className="form-label" htmlFor="invite-optional-email">
+                    Admin Email Address
+                  </label>
+                  <div className="email-input-with-close-row">
+                    <input
+                      type="email"
+                      id="invite-optional-email"
+                      className="form-input"
+                      placeholder="e.g. admin@gmail.com"
+                      value={optionalEmail}
+                      onChange={(e) => {
+                        setError('');
+                        setOptionalEmail(e.target.value);
+                      }}
+                      disabled={generating}
+                    />
+                    <button
+                      type="button"
+                      className="btn-remove-email-x"
+                      title="Remove email field"
+                      aria-label="Remove email field"
+                      disabled={generating}
+                      onClick={() => {
+                        setOptionalEmail('');
+                        setShowOptionalEmailInStandard(false);
+                        setError('');
+                      }}
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Independent Permissions */}
-              <div className="invite-permissions-box">
+              <div className="invite-permissions-box invite-permissions-spaced">
                 <div className="mb-3">
                   <h4 className="text-sm font-bold text-dark m-0">
                     Permissions
@@ -318,7 +650,7 @@ export default function AdminInviteModal({
                 </div>
               </div>
 
-              <div className="modal-footer-bar flex-end gap-2 pt-4 mt-4 border-top">
+              <div className="modal-footer-bar invite-modal-footer-spaced flex-end gap-2">
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
@@ -347,6 +679,71 @@ export default function AdminInviteModal({
           )}
         </div>
       </div>
+
+      {/* Optional + Email Mode Confirmation Popup */}
+      {showEmailModePrompt && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => {
+            e.stopPropagation();
+            setShowEmailModePrompt(false);
+          }}
+        >
+          <div className="modal-card small-modal email-mode-confirm-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header-bar flex-between align-center">
+              <h3 className="modal-title-text m-0">Enable Email-Based Admin Invitations?</h3>
+              <button
+                type="button"
+                className="modal-close-btn"
+                onClick={() => setShowEmailModePrompt(false)}
+                aria-label="Close"
+              >
+                ×
+              </button>
+            </div>
+            <div className="modal-body-content py-4">
+              <p className="text-sm text-dark m-0 leading-relaxed">
+                Would you like to restrict admin invitations to specific registered email addresses and generate one common invitation link for all invited admins?
+              </p>
+            </div>
+            <div className="modal-footer-bar flex-end gap-2 pt-3 border-top">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  setShowEmailModePrompt(false);
+                  setEmailModeEnabled(false);
+                  setShowOptionalEmailInStandard(true);
+                }}
+              >
+                No, Thanks
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  setShowEmailModePrompt(false);
+                  setError('');
+                  setEmailEntries((prev) => {
+                    const first = prev[0] || { name: '', email: '', permissions: { ...DEFAULT_ADMIN_PERMISSIONS } };
+                    return [
+                      {
+                        name: invitedName || first.name || '',
+                        email: optionalEmail || first.email || '',
+                        permissions: { ...permissions }
+                      },
+                      ...prev.slice(1)
+                    ];
+                  });
+                  setEmailModeEnabled(true);
+                }}
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

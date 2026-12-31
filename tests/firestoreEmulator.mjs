@@ -589,3 +589,285 @@ test('Large Evaluation & Security: Owner and Eval Admin save/publish large chunk
     })
   );
 });
+
+test('Email-Based Common Admin Invitation: verified email matching, independent acceptance, and mismatch/escalation blocking', async () => {
+  const ownerDb = testEnv.authenticatedContext('owner_1', {
+    email: 'owner@gmail.com',
+    email_verified: true
+  }).firestore();
+
+  const personADb = testEnv.authenticatedContext('person_a_uid', {
+    email: 'a@gmail.com',
+    email_verified: true
+  }).firestore();
+
+  const personBDb = testEnv.authenticatedContext('person_b_uid', {
+    email: 'b@gmail.com',
+    email_verified: true
+  }).firestore();
+
+  const uninvitedDb = testEnv.authenticatedContext('uninvited_uid', {
+    email: 'intruder@gmail.com',
+    email_verified: true
+  }).firestore();
+
+  const unverifiedADb = testEnv.authenticatedContext('unverified_a_uid', {
+    email: 'a@gmail.com',
+    email_verified: false
+  }).firestore();
+
+  const permsA = { questionGeneration: true, participantFormGeneration: false, evaluation: true, edit: false, preview: false };
+  const permsB = { questionGeneration: false, participantFormGeneration: true, evaluation: false, edit: false, preview: false };
+  const tokenHash = 'email_common_token_hash_1';
+  const expiresAtMs = null;
+
+  // Owner creates ONE common email-bound invitation group for Person A and Person B
+  await assertSucceeds(
+    setDoc(doc(ownerDb, 'activityInvitations', tokenHash), {
+      invitationId: tokenHash,
+      tokenHash,
+      activityId: 'act_1',
+      ownerUid: 'owner_1',
+      invitationMode: 'email_common',
+      singleUse: false,
+      status: 'pending',
+      expiresAtMs,
+      emailEntries: {
+        'a@gmail.com': {
+          id: 'e_a',
+          name: 'Person A',
+          email: 'a@gmail.com',
+          emailLower: 'a@gmail.com',
+          permissions: permsA,
+          status: 'pending',
+          acceptedByUid: null
+        },
+        'b@gmail.com': {
+          id: 'e_b',
+          name: 'Person B',
+          email: 'b@gmail.com',
+          emailLower: 'b@gmail.com',
+          permissions: permsB,
+          status: 'pending',
+          acceptedByUid: null
+        }
+      }
+    })
+  );
+
+  // Uninvited user cannot even read the email_common invitation document
+  await assertFails(getDoc(doc(uninvitedDb, 'activityInvitations', tokenHash)));
+
+  // Unverified email cannot accept
+  await assertFails(
+    runTransaction(unverifiedADb, async (tx) => {
+      const invRef = doc(unverifiedADb, 'activityInvitations', tokenHash);
+      const actRef = doc(unverifiedADb, 'activities', 'act_1');
+      const [invSnap, actSnap] = await Promise.all([tx.get(invRef), tx.get(actRef)]);
+      const inv = invSnap.data();
+      const act = actSnap.data();
+      tx.update(invRef, {
+        emailEntries: {
+          ...inv.emailEntries,
+          'a@gmail.com': { ...inv.emailEntries['a@gmail.com'], status: 'accepted', acceptedByUid: 'unverified_a_uid' }
+        },
+        acceptedByUids: ['unverified_a_uid']
+      });
+      tx.update(actRef, {
+        adminUids: [...(act.adminUids || []), 'unverified_a_uid'],
+        admins: [...(act.admins || []), { uid: 'unverified_a_uid', name: 'Person A', permissions: permsA }],
+        adminPermissions: { ...(act.adminPermissions || {}), unverified_a_uid: permsA },
+        lastAcceptedInvitationId: tokenHash
+      });
+    })
+  );
+
+  // Person A cannot escalate permissions to include edit: true
+  await assertFails(
+    runTransaction(personADb, async (tx) => {
+      const invRef = doc(personADb, 'activityInvitations', tokenHash);
+      const actRef = doc(personADb, 'activities', 'act_1');
+      const [invSnap, actSnap] = await Promise.all([tx.get(invRef), tx.get(actRef)]);
+      const inv = invSnap.data();
+      const act = actSnap.data();
+      tx.update(invRef, {
+        emailEntries: {
+          ...inv.emailEntries,
+          'a@gmail.com': { ...inv.emailEntries['a@gmail.com'], status: 'accepted', acceptedByUid: 'person_a_uid' }
+        },
+        acceptedByUids: ['person_a_uid']
+      });
+      tx.update(actRef, {
+        adminUids: [...(act.adminUids || []), 'person_a_uid'],
+        admins: [...(act.admins || []), { uid: 'person_a_uid', name: 'Person A', permissions: { ...permsA, edit: true } }],
+        adminPermissions: { ...(act.adminPermissions || {}), person_a_uid: { ...permsA, edit: true } },
+        lastAcceptedInvitationId: tokenHash
+      });
+    })
+  );
+
+  // Person A accepts with verified email and receives ONLY permsA
+  await assertSucceeds(
+    runTransaction(personADb, async (tx) => {
+      const invRef = doc(personADb, 'activityInvitations', tokenHash);
+      const actRef = doc(personADb, 'activities', 'act_1');
+      const [invSnap, actSnap] = await Promise.all([tx.get(invRef), tx.get(actRef)]);
+      const inv = invSnap.data();
+      const act = actSnap.data();
+      tx.update(invRef, {
+        emailEntries: {
+          ...inv.emailEntries,
+          'a@gmail.com': { ...inv.emailEntries['a@gmail.com'], status: 'accepted', acceptedByUid: 'person_a_uid' }
+        },
+        acceptedByUids: ['person_a_uid']
+      });
+      tx.update(actRef, {
+        adminUids: [...(act.adminUids || []), 'person_a_uid'],
+        admins: [...(act.admins || []), { uid: 'person_a_uid', name: 'Person A', permissions: permsA }],
+        adminPermissions: { ...(act.adminPermissions || {}), person_a_uid: permsA },
+        lastAcceptedInvitationId: tokenHash
+      });
+    })
+  );
+
+  // Person B independently accepts the SAME common link and receives ONLY permsB
+  await assertSucceeds(
+    runTransaction(personBDb, async (tx) => {
+      const invRef = doc(personBDb, 'activityInvitations', tokenHash);
+      const actRef = doc(personBDb, 'activities', 'act_1');
+      const [invSnap, actSnap] = await Promise.all([tx.get(invRef), tx.get(actRef)]);
+      const inv = invSnap.data();
+      const act = actSnap.data();
+      tx.update(invRef, {
+        emailEntries: {
+          ...inv.emailEntries,
+          'b@gmail.com': { ...inv.emailEntries['b@gmail.com'], status: 'accepted', acceptedByUid: 'person_b_uid' }
+        },
+        acceptedByUids: ['person_a_uid', 'person_b_uid']
+      });
+      tx.update(actRef, {
+        adminUids: [...(act.adminUids || []), 'person_b_uid'],
+        admins: [...(act.admins || []), { uid: 'person_b_uid', name: 'Person B', permissions: permsB }],
+        adminPermissions: { ...(act.adminPermissions || {}), person_b_uid: permsB },
+        lastAcceptedInvitationId: tokenHash
+      });
+    })
+  );
+});
+
+test('Security: acceptAdminInvitation exact payload on draft activity (email_common)', async () => {
+  const ownerDb = testEnv.authenticatedContext('owner_1', {
+    email: 'ganeshnanda32@gmail.com',
+    email_verified: true
+  }).firestore();
+  const personADb = testEnv.authenticatedContext('person_a_uid', {
+    email: 'ganeshnanda463@gmail.com',
+    email_verified: true
+  }).firestore();
+
+  const activityId = 'qzk_draft_test_1';
+  const tokenHash = 'email_common_exact_payload_hash';
+  const now = new Date().toISOString();
+  const permsA = {
+    questionGeneration: true,
+    participantFormGeneration: true,
+    evaluation: true,
+    edit: true,
+    preview: false
+  };
+
+  // Draft activity created by owner when generating invitation
+  await assertSucceeds(
+    setDoc(doc(ownerDb, 'activities', activityId), {
+      activityId,
+      ownerUid: 'owner_1',
+      adminUid: 'owner_1',
+      adminUids: [],
+      admins: [],
+      adminPermissions: {},
+      title: 'Untitled Activity',
+      purpose: 'exam',
+      status: 'draft',
+      createdAt: now,
+      updatedAt: now
+    })
+  );
+
+  // Email-common invitation created by owner
+  await assertSucceeds(
+    setDoc(doc(ownerDb, 'activityInvitations', tokenHash), {
+      invitationId: tokenHash,
+      tokenHash,
+      activityId,
+      ownerUid: 'owner_1',
+      invitationMode: 'email_common',
+      singleUse: false,
+      status: 'pending',
+      expiresAtMs: null,
+      emailEntries: {
+        'ganeshnanda463@gmail.com': {
+          id: 'e_a',
+          name: 'Agag',
+          email: 'ganeshnanda463@gmail.com',
+          emailLower: 'ganeshnanda463@gmail.com',
+          permissions: permsA,
+          status: 'pending',
+          acceptedAt: null,
+          acceptedByUid: null
+        }
+      },
+      acceptedByUids: [],
+      createdAt: now,
+      updatedAt: now
+    })
+  );
+
+  // Exact acceptAdminInvitation transaction payload (no tx.get(actRef) needed on draft activities)
+  await assertSucceeds(
+    runTransaction(personADb, async (tx) => {
+      const invRef = doc(personADb, 'activityInvitations', tokenHash);
+      const actRef = doc(personADb, 'activities', activityId);
+      const invSnap = await tx.get(invRef);
+      const inv = invSnap.data();
+      const acceptNow = new Date().toISOString();
+      const emailKey = 'ganeshnanda463@gmail.com';
+      const nextEmailEntries = {
+        ...(inv.emailEntries || {}),
+        [emailKey]: {
+          ...inv.emailEntries[emailKey],
+          status: 'accepted',
+          acceptedAt: acceptNow,
+          acceptedByUid: 'person_a_uid'
+        }
+      };
+
+      tx.update(invRef, {
+        emailEntries: nextEmailEntries,
+        acceptedByUids: ['person_a_uid'],
+        acceptedAt: acceptNow,
+        acceptedByUid: 'person_a_uid',
+        acceptedByEmail: 'ganeshnanda463@gmail.com',
+        updatedAt: acceptNow
+      });
+
+      const adminEntry = {
+        uid: 'person_a_uid',
+        name: 'Agag',
+        email: 'ganeshnanda463@gmail.com',
+        permissions: permsA,
+        addedAt: acceptNow,
+        addedByUid: 'owner_1',
+        invitationId: tokenHash
+      };
+
+      const { arrayUnion } = await import('firebase/firestore');
+      tx.update(actRef, {
+        adminUids: arrayUnion('person_a_uid'),
+        admins: arrayUnion(adminEntry),
+        'adminPermissions.person_a_uid': permsA,
+        lastAcceptedInvitationId: tokenHash,
+        updatedAt: acceptNow
+      });
+    })
+  );
+});
