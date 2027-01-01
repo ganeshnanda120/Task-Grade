@@ -13,6 +13,14 @@ import {
 import { getActivityById } from '../../services/activityService';
 import { copyTextToClipboard } from '../../services/invitationService';
 import { sortNewestFirst } from '../../utils/timeUtils';
+import { syncServerTime, getSynchronizedTime } from '../../services/timeSyncService';
+import { computeSubAdminActivityState } from '../../utils/subAdminWorkflowUtils';
+import {
+  subscribeSubAdminStates,
+  withdrawSubAdminPermission,
+  dismissCompletedSubAdminAssignment
+} from '../../services/subAdminService';
+import { SubAdminFormPreviewModal, SubAdminViewEditsModal } from './SubAdminReadOnlyModals';
 import SubmissionsList from './SubmissionsList';
 import ManageAdminsModal from './ManageAdminsModal';
 import ActivityAccessDenied from './ActivityAccessDenied';
@@ -54,6 +62,52 @@ export default function AdminHome({
   const [openActiveMenuId, setOpenActiveMenuId] = useState(null);
   const [openActiveMenuUp, setOpenActiveMenuUp] = useState(false);
   const [activeDetailsModalAct, setActiveDetailsModalAct] = useState(null);
+  const [subAdminStates, setSubAdminStates] = useState({});
+  const [syncedNowMs, setSyncedNowMs] = useState(() => getSynchronizedTime());
+  const [exitTarget, setExitTarget] = useState(null); // { activity, activePermissions, selectedPerm }
+  const [exitingAssignment, setExitingAssignment] = useState(false);
+  const [dismissTargetActivity, setDismissTargetActivity] = useState(null);
+  const [dismissingAssignment, setDismissingAssignment] = useState(false);
+  const [formPreviewActivity, setFormPreviewActivity] = useState(null);
+  const [viewEditsTarget, setViewEditsTarget] = useState(null); // { activity, editedSections }
+
+  useEffect(() => {
+    let active = true;
+    const refreshTime = () => {
+      syncServerTime().then(() => {
+        if (active) setSyncedNowMs(getSynchronizedTime());
+      });
+    };
+    refreshTime();
+    const timer = setInterval(() => {
+      if (active) setSyncedNowMs(getSynchronizedTime());
+    }, 30000);
+    window.addEventListener('online', refreshTime);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      window.removeEventListener('online', refreshTime);
+    };
+  }, []);
+
+  const subAdminActivityIdsKey = useMemo(() => {
+    const uid = user?.uid;
+    if (!uid) return '';
+    return activities
+      .filter((a) => a?.activityId && !isActivityOwner(a, uid) && isAuthorizedActivityAdmin(a, uid))
+      .map((a) => a.activityId)
+      .sort()
+      .join(',');
+  }, [activities, user]);
+
+  useEffect(() => {
+    const uid = user?.uid;
+    if (!uid || !subAdminActivityIdsKey) {
+      return () => {};
+    }
+    const ids = subAdminActivityIdsKey.split(',').filter(Boolean);
+    return subscribeSubAdminStates(uid, ids, setSubAdminStates);
+  }, [user, subAdminActivityIdsKey]);
 
   useEffect(() => {
     if (!openCompletedMenuId && !openActiveMenuId) return () => {};
@@ -225,6 +279,52 @@ export default function AdminHome({
     }
   };
 
+  const handleConfirmExitAssignment = async () => {
+    if (!exitTarget?.activity?.activityId || !exitTarget?.selectedPerm || !user?.uid) return;
+    setExitingAssignment(true);
+    try {
+      await withdrawSubAdminPermission(exitTarget.activity.activityId, user, exitTarget.selectedPerm);
+      setActionNotice({
+        type: 'success',
+        message: `You exited the "${exitTarget.selectedPerm}" responsibility for "${exitTarget.activity.title || 'Activity'}".`
+      });
+      setTimeout(() => setActionNotice(null), 4000);
+      setExitTarget(null);
+    } catch (err) {
+      console.error('Exit assignment error:', err);
+      setActionNotice({
+        type: 'error',
+        message: err.message || 'Failed to exit assignment. Please try again.'
+      });
+      setTimeout(() => setActionNotice(null), 4000);
+    } finally {
+      setExitingAssignment(false);
+    }
+  };
+
+  const handleConfirmDismissCompleted = async () => {
+    if (!dismissTargetActivity?.activityId || !user?.uid) return;
+    setDismissingAssignment(true);
+    try {
+      await dismissCompletedSubAdminAssignment(dismissTargetActivity.activityId, user.uid);
+      setActionNotice({
+        type: 'success',
+        message: `Removed "${dismissTargetActivity.title || 'Activity'}" from your personal completed list.`
+      });
+      setTimeout(() => setActionNotice(null), 4000);
+      setDismissTargetActivity(null);
+    } catch (err) {
+      console.error('Dismiss completed error:', err);
+      setActionNotice({
+        type: 'error',
+        message: err.message || 'Failed to remove completed assignment.'
+      });
+      setTimeout(() => setActionNotice(null), 4000);
+    } finally {
+      setDismissingAssignment(false);
+    }
+  };
+
   const isActivityDraft = (act) => act?.status === 'draft';
 
   const isActivityActive = (act) => {
@@ -289,9 +389,32 @@ export default function AdminHome({
     return sortNewestFirst(activities);
   }, [activities]);
 
-  const draftActivities = sortedActivities.filter((act) => isActivityDraft(act) && isAuthorizedActivityAdmin(act, user?.uid));
-  const activeActivities = sortedActivities.filter((act) => isActivityActive(act) && isAuthorizedActivityAdmin(act, user?.uid));
-  const completedActivities = sortedActivities.filter((act) => !isActivityActive(act) && isActivityCompleted(act) && filterActivityItem(act));
+  const draftActivities = sortedActivities.filter((act) => {
+    if (!isActivityDraft(act)) return false;
+    if (isActivityOwner(act, user?.uid)) return true;
+    if (!isAuthorizedActivityAdmin(act, user?.uid)) return false;
+    const permsInfo = getActivityPermissionsForUser(act, user?.uid);
+    const subState = computeSubAdminActivityState(act, permsInfo, subAdminStates[act.activityId], syncedNowMs);
+    return subState.showInDraft;
+  });
+  const activeActivities = sortedActivities.filter((act) => {
+    if (!isAuthorizedActivityAdmin(act, user?.uid)) return false;
+    if (isActivityOwner(act, user?.uid)) {
+      return isActivityActive(act);
+    }
+    const permsInfo = getActivityPermissionsForUser(act, user?.uid);
+    const subState = computeSubAdminActivityState(act, permsInfo, subAdminStates[act.activityId], syncedNowMs);
+    return subState.showInActive;
+  });
+  const completedActivities = sortedActivities.filter((act) => {
+    if (!filterActivityItem(act)) return false;
+    if (isActivityOwner(act, user?.uid)) {
+      return !isActivityActive(act) && isActivityCompleted(act);
+    }
+    const permsInfo = getActivityPermissionsForUser(act, user?.uid);
+    const subState = computeSubAdminActivityState(act, permsInfo, subAdminStates[act.activityId], syncedNowMs);
+    return subState.showInComplete;
+  });
 
   const submissionsByActivity = useMemo(() => {
     const map = new Map();
@@ -446,6 +569,9 @@ export default function AdminHome({
             {draftActivities.map((act) => {
               const permsInfo = getActivityPermissionsForUser(act, user?.uid);
               const showWorkspaceBtn = canOpenWorkspace(permsInfo);
+              const subState = !permsInfo.isOwner
+                ? computeSubAdminActivityState(act, permsInfo, subAdminStates[act.activityId], syncedNowMs)
+                : null;
 
               return (
                 <div key={act.activityId} className="activity-card draft-card-theme">
@@ -495,19 +621,50 @@ export default function AdminHome({
                   </div>
 
                   <div className="card-buttons-row">
-                    {showWorkspaceBtn && (
-                      <button
-                        type="button"
-                        className="btn btn-card-action btn-edit"
-                        onClick={() => onEditActivity && onEditActivity(act)}
-                      >
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                          <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
-                          <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
-                        </svg>
-                        <span>{getWorkspaceButtonLabel(permsInfo, true)}</span>
-                      </button>
-                    )}
+                    {!permsInfo.isOwner && subState ? (
+                      <>
+                        {subState.draftActions.map((actionItem) => (
+                          <button
+                            key={actionItem.permissionKey}
+                            type="button"
+                            className="btn btn-card-action btn-edit"
+                            onClick={() => {
+                              const stepNum = actionItem.permissionKey === 'questionGeneration' ? 2 : 3;
+                              if (onEditActivity) onEditActivity({ ...act, initialStep: stepNum });
+                            }}
+                          >
+                            <span>{actionItem.label}</span>
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          className="btn btn-card-action btn-delete-activity"
+                          onClick={() =>
+                            setExitTarget({
+                              activity: act,
+                              activePermissions: subState.draftActions.map((d) => d.permissionKey),
+                              selectedPerm: subState.draftActions[0]?.permissionKey || ''
+                            })
+                          }
+                        >
+                          <span>Exit</span>
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        {showWorkspaceBtn && (
+                          <button
+                            type="button"
+                            className="btn btn-card-action btn-edit"
+                            onClick={() => onEditActivity && onEditActivity(act)}
+                          >
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                              <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+                              <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+                            </svg>
+                            <span>{getWorkspaceButtonLabel(permsInfo, true)}</span>
+                          </button>
+                        )}
 
                     {permsInfo.isOwner && (
                       <button
@@ -541,6 +698,8 @@ export default function AdminHome({
                         </svg>
                         <span>Delete</span>
                       </button>
+                    )}
+                      </>
                     )}
                   </div>
                 </div>
@@ -586,12 +745,35 @@ export default function AdminHome({
               const permsInfo = getActivityPermissionsForUser(act, user?.uid);
               const canEval = permsInfo.isOwner || permsInfo.permissions.evaluation;
               const showWorkspaceBtn = canOpenWorkspace(permsInfo);
+              const subState = !permsInfo.isOwner
+                ? computeSubAdminActivityState(act, permsInfo, subAdminStates[act.activityId], syncedNowMs)
+                : null;
+              const showShareControls =
+                permsInfo.isOwner ||
+                permsInfo.permissions.edit ||
+                permsInfo.permissions.questionGeneration ||
+                permsInfo.permissions.participantFormGeneration;
 
               const actSubmissions = canEval ? getSubmissionsForActivity(act.activityId) : [];
               const participantCount = actSubmissions.length;
               const link = act.shareUrl || `${window.location.origin}/activity/${act.activityId}`;
               const isCopied = copiedId === act.activityId;
               const isMobileMenuOpen = openActiveMenuId === act.activityId;
+
+              const handleSubAdminAction = (permissionKey) => {
+                if (permissionKey === 'questionGeneration') {
+                  if (onEditActivity) onEditActivity({ ...act, participantSubmissionsCount: participantCount, initialStep: 2 });
+                } else if (permissionKey === 'participantFormGeneration') {
+                  if (onEditActivity) onEditActivity({ ...act, participantSubmissionsCount: participantCount, initialStep: 3 });
+                } else if (permissionKey === 'evaluation') {
+                  if (onOpenSubmissions) onOpenSubmissions(act);
+                  else setManualSubmissionsActivity(act);
+                } else if (permissionKey === 'edit') {
+                  if (onEditActivity) onEditActivity({ ...act, participantSubmissionsCount: participantCount, initialStep: 1 });
+                } else if (permissionKey === 'preview') {
+                  navigate(`/activity/${act.activityId}?preview=1`);
+                }
+              };
 
               return (
                 <div key={act.activityId} className="admin-active-item-shell">
@@ -643,90 +825,136 @@ export default function AdminHome({
                             >
                               Details
                             </button>
-                            {(permsInfo.isOwner || permsInfo.permissions?.preview === true) && (
-                              <button
-                                type="button"
-                                className="three-dots-item"
-                                onClick={() => {
-                                  setOpenActiveMenuId(null);
-                                  navigate(`/activity/${act.activityId}?preview=1`);
-                                }}
-                              >
-                                Preview
-                              </button>
-                            )}
-                            {showWorkspaceBtn && (
-                              <button
-                                type="button"
-                                className="three-dots-item"
-                                onClick={() => {
-                                  setOpenActiveMenuId(null);
-                                  const subsCount = getSubmissionsForActivity(act.activityId).length;
-                                  if (onEditActivity) {
-                                    onEditActivity({ ...act, participantSubmissionsCount: subsCount });
-                                  }
-                                }}
-                              >
-                                {getWorkspaceButtonLabel(permsInfo)}
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className="three-dots-item"
-                              onClick={() => {
-                                setOpenActiveMenuId(null);
-                                handleCopyLink(act);
-                              }}
-                            >
-                              {isCopied ? '✓ Copied!' : 'Copy Link'}
-                            </button>
-                            <button
-                              type="button"
-                              className="three-dots-item"
-                              onClick={() => {
-                                setOpenActiveMenuId(null);
-                                if (onOpenShareLink) onOpenShareLink(act);
-                              }}
-                            >
-                              Share Link
-                            </button>
-                            {canEval && (
-                              <button
-                                type="button"
-                                className="three-dots-item"
-                                onClick={() => {
-                                  setOpenActiveMenuId(null);
-                                  if (onOpenSubmissions) onOpenSubmissions(act);
-                                  else setManualSubmissionsActivity(act);
-                                }}
-                              >
-                                View Submissions
-                              </button>
-                            )}
-                            {permsInfo.isOwner && (
-                              <button
-                                type="button"
-                                className="three-dots-item"
-                                onClick={() => {
-                                  setOpenActiveMenuId(null);
-                                  if (onOpenManageAdmins) onOpenManageAdmins(act);
-                                  else setManualManageAdminsActivity(act);
-                                }}
-                              >
-                                Manage Admins
-                              </button>
-                            )}
-                            {permsInfo.isOwner && (
-                              <button
-                                type="button"
-                                className="three-dots-item danger"
-                                onClick={() => {
-                                  setOpenActiveMenuId(null);
-                                  setDeleteTargetActivity(act);
-                                }}
-                              >
-                                Delete
-                              </button>
+                            {!permsInfo.isOwner && subState ? (
+                              <>
+                                {subState.activeActions.map((actionItem) => (
+                                  <button
+                                    key={actionItem.permissionKey}
+                                    type="button"
+                                    className="three-dots-item"
+                                    onClick={() => {
+                                      setOpenActiveMenuId(null);
+                                      handleSubAdminAction(actionItem.permissionKey);
+                                    }}
+                                  >
+                                    {actionItem.label}
+                                  </button>
+                                ))}
+                                {showShareControls && (
+                                  <button
+                                    type="button"
+                                    className="three-dots-item"
+                                    onClick={() => {
+                                      setOpenActiveMenuId(null);
+                                      handleCopyLink(act);
+                                    }}
+                                  >
+                                    {isCopied ? '✓ Copied!' : 'Copy Link'}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="three-dots-item danger"
+                                  onClick={() => {
+                                    setOpenActiveMenuId(null);
+                                    setExitTarget({
+                                      activity: act,
+                                      activePermissions: subState.activePermissions,
+                                      selectedPerm: subState.activePermissions[0] || ''
+                                    });
+                                  }}
+                                >
+                                  Exit
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                {(permsInfo.isOwner || permsInfo.permissions?.preview === true) && (
+                                  <button
+                                    type="button"
+                                    className="three-dots-item"
+                                    onClick={() => {
+                                      setOpenActiveMenuId(null);
+                                      navigate(`/activity/${act.activityId}?preview=1`);
+                                    }}
+                                  >
+                                    Preview
+                                  </button>
+                                )}
+                                {showWorkspaceBtn && (
+                                  <button
+                                    type="button"
+                                    className="three-dots-item"
+                                    onClick={() => {
+                                      setOpenActiveMenuId(null);
+                                      const subsCount = getSubmissionsForActivity(act.activityId).length;
+                                      if (onEditActivity) {
+                                        onEditActivity({ ...act, participantSubmissionsCount: subsCount });
+                                      }
+                                    }}
+                                  >
+                                    {getWorkspaceButtonLabel(permsInfo)}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="three-dots-item"
+                                  onClick={() => {
+                                    setOpenActiveMenuId(null);
+                                    handleCopyLink(act);
+                                  }}
+                                >
+                                  {isCopied ? '✓ Copied!' : 'Copy Link'}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="three-dots-item"
+                                  onClick={() => {
+                                    setOpenActiveMenuId(null);
+                                    if (onOpenShareLink) onOpenShareLink(act);
+                                  }}
+                                >
+                                  Share Link
+                                </button>
+                                {canEval && (
+                                  <button
+                                    type="button"
+                                    className="three-dots-item"
+                                    onClick={() => {
+                                      setOpenActiveMenuId(null);
+                                      if (onOpenSubmissions) onOpenSubmissions(act);
+                                      else setManualSubmissionsActivity(act);
+                                    }}
+                                  >
+                                    View Submissions
+                                  </button>
+                                )}
+                                {permsInfo.isOwner && (
+                                  <button
+                                    type="button"
+                                    className="three-dots-item"
+                                    onClick={() => {
+                                      setOpenActiveMenuId(null);
+                                      if (onOpenManageAdmins) onOpenManageAdmins(act);
+                                      else setManualManageAdminsActivity(act);
+                                    }}
+                                  >
+                                    Manage Admins
+                                  </button>
+                                )}
+                                {permsInfo.isOwner && (
+                                  <button
+                                    type="button"
+                                    className="three-dots-item danger"
+                                    onClick={() => {
+                                      setOpenActiveMenuId(null);
+                                      setDeleteTargetActivity(act);
+                                    }}
+                                  >
+                                    Delete
+                                  </button>
+                                )}
+                              </>
                             )}
                           </div>
                         )}
@@ -793,148 +1021,195 @@ export default function AdminHome({
                       </div>
                     )}
 
-                    <div className="info-item link-item">
-                      <span className="info-label">Activity Link:</span>
-                      <a
-                        href={link}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="activity-url-link"
-                        title={link}
-                      >
-                        {link}
-                      </a>
-                    </div>
+                    {showShareControls && (
+                      <div className="info-item link-item">
+                        <span className="info-label">Activity Link:</span>
+                        <a
+                          href={link}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="activity-url-link"
+                          title={link}
+                        >
+                          {link}
+                        </a>
+                      </div>
+                    )}
                   </div>
 
                   {/* ACTIVE CARD BUTTONS */}
                   <div className="card-buttons-row">
-                    {(permsInfo.isOwner || permsInfo.permissions?.preview === true) && (
-                      <button
-                        type="button"
-                        className="btn btn-card-action btn-open"
-                        onClick={() => navigate(`/activity/${act.activityId}?preview=1`)}
-                        title="Preview activity questions directly"
-                      >
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                          <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
-                          <circle cx="12" cy="12" r="3" />
-                        </svg>
-                        <span>Preview</span>
-                      </button>
-                    )}
-
-                    {showWorkspaceBtn && (
-                      <button
-                        type="button"
-                        className="btn btn-card-action btn-edit"
-                        onClick={() => {
-                          const subsCount = getSubmissionsForActivity(act.activityId).length;
-                          if (onEditActivity) {
-                            onEditActivity({ ...act, participantSubmissionsCount: subsCount });
-                          }
-                        }}
-                        title={getWorkspaceButtonLabel(permsInfo)}
-                      >
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                          <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
-                          <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
-                        </svg>
-                        <span>{getWorkspaceButtonLabel(permsInfo)}</span>
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      className={`btn btn-card-action btn-copy ${isCopied ? 'copied' : ''}`}
-                      onClick={() => handleCopyLink(act)}
-                    >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                        {isCopied ? (
-                          <polyline points="20 6 9 17 4 12" />
-                        ) : (
-                          <>
-                            <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-                            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                          </>
+                    {!permsInfo.isOwner && subState ? (
+                      <>
+                        {subState.activeActions.map((actionItem) => (
+                          <button
+                            key={actionItem.permissionKey}
+                            type="button"
+                            className={`btn btn-card-action ${
+                              actionItem.permissionKey === 'evaluation'
+                                ? 'btn-submissions'
+                                : actionItem.permissionKey === 'preview'
+                                ? 'btn-open'
+                                : 'btn-edit'
+                            }`}
+                            onClick={() => handleSubAdminAction(actionItem.permissionKey)}
+                          >
+                            <span>{actionItem.label}</span>
+                          </button>
+                        ))}
+                        {showShareControls && (
+                          <button
+                            type="button"
+                            className={`btn btn-card-action btn-copy ${isCopied ? 'copied' : ''}`}
+                            onClick={() => handleCopyLink(act)}
+                          >
+                            <span>{isCopied ? 'Copied!' : 'Copy Link'}</span>
+                          </button>
                         )}
-                      </svg>
-                      <span>{isCopied ? 'Copied!' : 'Copy Link'}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      className="btn btn-card-action btn-share"
-                      onClick={() => onOpenShareLink && onOpenShareLink(act)}
-                    >
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                        <circle cx="18" cy="5" r="3" />
-                        <circle cx="6" cy="12" r="3" />
-                        <circle cx="18" cy="19" r="3" />
-                        <line x1="8.59" y1="13.51" x2="15.42" y2="17.49" />
-                        <line x1="15.41" y1="6.51" x2="8.59" y2="10.49" />
-                      </svg>
-                      <span>Share Link</span>
-                    </button>
-
-                    {canEval && (
-                      <button
-                        type="button"
-                        className="btn btn-card-action btn-submissions"
-                        onClick={() => {
-                          if (onOpenSubmissions) {
-                            onOpenSubmissions(act);
-                          } else {
-                            setManualSubmissionsActivity(act);
+                        <button
+                          type="button"
+                          className="btn btn-card-action btn-delete-activity"
+                          onClick={() =>
+                            setExitTarget({
+                              activity: act,
+                              activePermissions: subState.activePermissions,
+                              selectedPerm: subState.activePermissions[0] || ''
+                            })
                           }
-                        }}
-                        title="View student submissions & grade answers"
-                      >
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                          <polyline points="14 2 14 8 20 8" />
-                          <line x1="16" y1="13" x2="8" y2="13" />
-                          <line x1="16" y1="17" x2="8" y2="17" />
-                        </svg>
-                        <span>View Submissions</span>
-                      </button>
-                    )}
+                        >
+                          <span>Exit</span>
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        {(permsInfo.isOwner || permsInfo.permissions?.preview === true) && (
+                          <button
+                            type="button"
+                            className="btn btn-card-action btn-open"
+                            onClick={() => navigate(`/activity/${act.activityId}?preview=1`)}
+                            title="Preview activity questions directly"
+                          >
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                              <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                              <circle cx="12" cy="12" r="3" />
+                            </svg>
+                            <span>Preview</span>
+                          </button>
+                        )}
 
-                    {permsInfo.isOwner && (
-                      <button
-                        type="button"
-                        className="btn btn-card-action btn-manage-admins"
-                        onClick={() => {
-                          if (onOpenManageAdmins) onOpenManageAdmins(act);
-                          else setManualManageAdminsActivity(act);
-                        }}
-                        title="Manage Admins & Permissions"
-                      >
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                          <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
-                          <circle cx="9" cy="7" r="4" />
-                          <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
-                          <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-                        </svg>
-                        <span>Manage Admins</span>
-                      </button>
-                    )}
+                        {showWorkspaceBtn && (
+                          <button
+                            type="button"
+                            className="btn btn-card-action btn-edit"
+                            onClick={() => {
+                              const subsCount = getSubmissionsForActivity(act.activityId).length;
+                              if (onEditActivity) {
+                                onEditActivity({ ...act, participantSubmissionsCount: subsCount });
+                              }
+                            }}
+                            title={getWorkspaceButtonLabel(permsInfo)}
+                          >
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                              <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+                              <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z" />
+                            </svg>
+                            <span>{getWorkspaceButtonLabel(permsInfo)}</span>
+                          </button>
+                        )}
 
-                    {permsInfo.isOwner && (
-                      <button
-                        type="button"
-                        className="btn btn-card-action btn-delete-activity"
-                        onClick={() => setDeleteTargetActivity(act)}
-                        title="Delete Activity"
-                      >
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                          <polyline points="3 6 5 6 21 6" />
-                          <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                          <line x1="10" y1="11" x2="10" y2="17" />
-                          <line x1="14" y1="11" x2="14" y2="17" />
-                        </svg>
-                        <span>Delete</span>
-                      </button>
+                        <button
+                          type="button"
+                          className={`btn btn-card-action btn-copy ${isCopied ? 'copied' : ''}`}
+                          onClick={() => handleCopyLink(act)}
+                        >
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                            {isCopied ? (
+                              <polyline points="20 6 9 17 4 12" />
+                            ) : (
+                              <>
+                                <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                              </>
+                            )}
+                          </svg>
+                          <span>{isCopied ? 'Copied!' : 'Copy Link'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          className="btn btn-card-action btn-share"
+                          onClick={() => onOpenShareLink && onOpenShareLink(act)}
+                        >
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                            <circle cx="18" cy="5" r="3" />
+                            <circle cx="6" cy="12" r="3" />
+                            <circle cx="18" cy="19" r="3" />
+                            <line x1="8.59" y1="13.51" x2="15.42" y2="17.49" />
+                            <line x1="15.41" y1="6.51" x2="8.59" y2="10.49" />
+                          </svg>
+                          <span>Share Link</span>
+                        </button>
+
+                        {canEval && (
+                          <button
+                            type="button"
+                            className="btn btn-card-action btn-submissions"
+                            onClick={() => {
+                              if (onOpenSubmissions) {
+                                onOpenSubmissions(act);
+                              } else {
+                                setManualSubmissionsActivity(act);
+                              }
+                            }}
+                            title="View student submissions & grade answers"
+                          >
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                              <polyline points="14 2 14 8 20 8" />
+                              <line x1="16" y1="13" x2="8" y2="13" />
+                              <line x1="16" y1="17" x2="8" y2="17" />
+                            </svg>
+                            <span>View Submissions</span>
+                          </button>
+                        )}
+
+                        {permsInfo.isOwner && (
+                          <button
+                            type="button"
+                            className="btn btn-card-action btn-manage-admins"
+                            onClick={() => {
+                              if (onOpenManageAdmins) onOpenManageAdmins(act);
+                              else setManualManageAdminsActivity(act);
+                            }}
+                            title="Manage Admins & Permissions"
+                          >
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                              <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+                              <circle cx="9" cy="7" r="4" />
+                              <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+                              <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                            </svg>
+                            <span>Manage Admins</span>
+                          </button>
+                        )}
+
+                        {permsInfo.isOwner && (
+                          <button
+                            type="button"
+                            className="btn btn-card-action btn-delete-activity"
+                            onClick={() => setDeleteTargetActivity(act)}
+                            title="Delete Activity"
+                          >
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                              <polyline points="3 6 5 6 21 6" />
+                              <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                              <line x1="10" y1="11" x2="10" y2="17" />
+                              <line x1="14" y1="11" x2="14" y2="17" />
+                            </svg>
+                            <span>Delete</span>
+                          </button>
+                        )}
+                      </>
                     )}
                   </div>
                   </div>
@@ -1018,6 +1293,9 @@ export default function AdminHome({
               const permsInfo = getActivityPermissionsForUser(act, user?.uid);
               const canEval = permsInfo.isOwner || permsInfo.permissions.evaluation;
               const showWorkspaceBtn = canOpenWorkspace(permsInfo);
+              const subState = !permsInfo.isOwner
+                ? computeSubAdminActivityState(act, permsInfo, subAdminStates[act.activityId], syncedNowMs)
+                : null;
 
               const actSubmissions = canEval ? getSubmissionsForActivity(act.activityId) : [];
               const totalParticipants = actSubmissions.length;
@@ -1029,7 +1307,27 @@ export default function AdminHome({
                 ? new Date(act.updatedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
                 : 'Finished';
 
+              const handleCompletedSubAction = (actionType) => {
+                if (actionType === 'preview_questions') {
+                  navigate(`/activity/${act.activityId}?preview=1`);
+                } else if (actionType === 'preview_form') {
+                  setFormPreviewActivity(act);
+                } else if (actionType === 'view_submissions') {
+                  if (onOpenSubmissions) onOpenSubmissions(act);
+                  else setManualSubmissionsActivity(act);
+                } else if (actionType === 'view_edits') {
+                  setViewEditsTarget({
+                    activity: act,
+                    editedSections: subState?.editedSections || []
+                  });
+                }
+              };
+
               const handleCompletedBoxClick = () => {
+                if (!permsInfo.isOwner && subState?.completeActions?.length) {
+                  handleCompletedSubAction(subState.completeActions[0].actionType);
+                  return;
+                }
                 if (canEval) {
                   if (onOpenSubmissions) onOpenSubmissions(act);
                   else setManualSubmissionsActivity(act);
@@ -1102,80 +1400,110 @@ export default function AdminHome({
 
                     {openCompletedMenuId === act.activityId && (
                       <div className={`three-dots-dropdown ${openCompletedMenuUp ? 'open-up' : ''}`}>
-                        {canEval && (
-                          <button
-                            type="button"
-                            className="three-dots-item"
-                            onClick={() => {
-                              setOpenCompletedMenuId(null);
-                              if (onOpenResults) onOpenResults(act);
-                              else setManualResultsActivity(act);
-                            }}
-                          >
-                            Open Results
-                          </button>
-                        )}
-                        {canEval && (
-                          <button
-                            type="button"
-                            className="three-dots-item"
-                            onClick={() => {
-                              setOpenCompletedMenuId(null);
-                              if (onOpenSubmissions) onOpenSubmissions(act);
-                              else setManualSubmissionsActivity(act);
-                            }}
-                          >
-                            View Submissions
-                          </button>
-                        )}
-                        {(permsInfo.isOwner || permsInfo.permissions?.preview === true) && (
-                          <button
-                            type="button"
-                            className="three-dots-item"
-                            onClick={() => {
-                              setOpenCompletedMenuId(null);
-                              navigate(`/activity/${act.activityId}?preview=1`);
-                            }}
-                          >
-                            Preview Questions
-                          </button>
-                        )}
-                        {permsInfo.isOwner && (
-                          <button
-                            type="button"
-                            className="three-dots-item"
-                            onClick={() => {
-                              setOpenCompletedMenuId(null);
-                              if (onOpenManageAdmins) onOpenManageAdmins(act);
-                              else setManualManageAdminsActivity(act);
-                            }}
-                          >
-                            Manage Admins
-                          </button>
-                        )}
-                        {permsInfo.isOwner && (
-                          <button
-                            type="button"
-                            className="three-dots-item"
-                            onClick={() => {
-                              setOpenCompletedMenuId(null);
-                              handleDuplicate(act);
-                            }}
-                          >
-                            Duplicate Activity
-                          </button>
-                        )}
-                        {permsInfo.isOwner && (
-                          <button
-                            type="button"
-                            className="three-dots-item danger"
-                            onClick={() => {
-                              setOpenCompletedMenuId(null);
-                              setDeleteTargetActivity(act);
-                            }}
-                          >
-                            Delete
-                          </button>
+                        {!permsInfo.isOwner && subState ? (
+                          <>
+                            {subState.completeActions.map((actionItem) => (
+                              <button
+                                key={actionItem.actionType}
+                                type="button"
+                                className="three-dots-item"
+                                onClick={() => {
+                                  setOpenCompletedMenuId(null);
+                                  handleCompletedSubAction(actionItem.actionType);
+                                }}
+                              >
+                                {actionItem.label}
+                              </button>
+                            ))}
+                            <button
+                              type="button"
+                              className="three-dots-item danger"
+                              onClick={() => {
+                                setOpenCompletedMenuId(null);
+                                setDismissTargetActivity(act);
+                              }}
+                            >
+                              Delete
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            {canEval && (
+                              <button
+                                type="button"
+                                className="three-dots-item"
+                                onClick={() => {
+                                  setOpenCompletedMenuId(null);
+                                  if (onOpenResults) onOpenResults(act);
+                                  else setManualResultsActivity(act);
+                                }}
+                              >
+                                Open Results
+                              </button>
+                            )}
+                            {canEval && (
+                              <button
+                                type="button"
+                                className="three-dots-item"
+                                onClick={() => {
+                                  setOpenCompletedMenuId(null);
+                                  if (onOpenSubmissions) onOpenSubmissions(act);
+                                  else setManualSubmissionsActivity(act);
+                                }}
+                              >
+                                View Submissions
+                              </button>
+                            )}
+                            {(permsInfo.isOwner || permsInfo.permissions?.preview === true) && (
+                              <button
+                                type="button"
+                                className="three-dots-item"
+                                onClick={() => {
+                                  setOpenCompletedMenuId(null);
+                                  navigate(`/activity/${act.activityId}?preview=1`);
+                                }}
+                              >
+                                Preview Questions
+                              </button>
+                            )}
+                            {permsInfo.isOwner && (
+                              <button
+                                type="button"
+                                className="three-dots-item"
+                                onClick={() => {
+                                  setOpenCompletedMenuId(null);
+                                  if (onOpenManageAdmins) onOpenManageAdmins(act);
+                                  else setManualManageAdminsActivity(act);
+                                }}
+                              >
+                                Manage Admins
+                              </button>
+                            )}
+                            {permsInfo.isOwner && (
+                              <button
+                                type="button"
+                                className="three-dots-item"
+                                onClick={() => {
+                                  setOpenCompletedMenuId(null);
+                                  handleDuplicate(act);
+                                }}
+                              >
+                                Duplicate Activity
+                              </button>
+                            )}
+                            {permsInfo.isOwner && (
+                              <button
+                                type="button"
+                                className="three-dots-item danger"
+                                onClick={() => {
+                                  setOpenCompletedMenuId(null);
+                                  setDeleteTargetActivity(act);
+                                }}
+                              >
+                                Delete
+                              </button>
+                            )}
+                          </>
                         )}
                       </div>
                     )}
@@ -1186,6 +1514,130 @@ export default function AdminHome({
           </div>
         )}
       </section>
+
+      {/* CONFIRM EXIT ASSIGNMENT MODAL (Sub-Admin) */}
+      {exitTarget && (
+        <div className="modal-backdrop" onClick={() => !exitingAssignment && setExitTarget(null)}>
+          <div className="modal-card small-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header-bar flex-between">
+              <h4 className="modal-title-text text-danger font-bold">Exit This Assignment?</h4>
+              <button
+                type="button"
+                className="modal-close-btn"
+                onClick={() => !exitingAssignment && setExitTarget(null)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="modal-body-content py-3">
+              <p className="text-sm font-semibold mb-2 text-dark">
+                Are you sure you do not want to continue this assigned work?
+              </p>
+              {exitTarget.activePermissions.length > 1 && (
+                <div className="mt-3">
+                  <label className="form-label text-xs font-bold mb-1 block">
+                    Select responsibility to withdraw:
+                  </label>
+                  <select
+                    className="form-input form-input-sm"
+                    value={exitTarget.selectedPerm}
+                    onChange={(e) => setExitTarget((prev) => ({ ...prev, selectedPerm: e.target.value }))}
+                  >
+                    {exitTarget.activePermissions.map((permKey) => {
+                      const meta = ACTIVITY_PERMISSION_LIST.find((p) => p.key === permKey);
+                      return (
+                        <option key={permKey} value={permKey}>
+                          {meta ? meta.label : permKey}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              )}
+              <p className="text-xs text-muted mt-2 mb-0">
+                This only withdraws your selected responsibility and does not delete the shared activity or participant records.
+              </p>
+            </div>
+            <div className="modal-footer-bar flex-end gap-2 pt-3 border-top">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setExitTarget(null)}
+                disabled={exitingAssignment}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                onClick={handleConfirmExitAssignment}
+                disabled={exitingAssignment}
+              >
+                {exitingAssignment ? 'Exiting...' : 'Confirm Exit'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CONFIRM PERSONAL COMPLETE-LIST DELETE MODAL (Sub-Admin) */}
+      {dismissTargetActivity && (
+        <div className="modal-backdrop" onClick={() => !dismissingAssignment && setDismissTargetActivity(null)}>
+          <div className="modal-card small-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header-bar flex-between">
+              <h4 className="modal-title-text text-danger font-bold">Remove Completed Assignment?</h4>
+              <button
+                type="button"
+                className="modal-close-btn"
+                onClick={() => !dismissingAssignment && setDismissTargetActivity(null)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="modal-body-content py-3">
+              <p className="text-sm font-semibold mb-2 text-dark">
+                Remove &ldquo;{dismissTargetActivity.title || 'Untitled Activity'}&rdquo; from your personal Complete list?
+              </p>
+              <p className="text-xs text-muted mb-0">
+                This only removes the entry from your personal dashboard. Shared activity questions, participation forms, and participant submissions are preserved.
+              </p>
+            </div>
+            <div className="modal-footer-bar flex-end gap-2 pt-3 border-top">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setDismissTargetActivity(null)}
+                disabled={dismissingAssignment}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger btn-sm"
+                onClick={handleConfirmDismissCompleted}
+                disabled={dismissingAssignment}
+              >
+                {dismissingAssignment ? 'Removing...' : 'Remove from My List'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* READ-ONLY FORM PREVIEW & VIEW EDITS MODALS (Sub-Admin Complete List) */}
+      {formPreviewActivity && (
+        <SubAdminFormPreviewModal
+          activity={formPreviewActivity}
+          onClose={() => setFormPreviewActivity(null)}
+        />
+      )}
+      {viewEditsTarget && (
+        <SubAdminViewEditsModal
+          activity={viewEditsTarget.activity}
+          editedSections={viewEditsTarget.editedSections}
+          onClose={() => setViewEditsTarget(null)}
+        />
+      )}
 
       {/* CONFIRM DELETE ACTIVITY MODAL */}
       {deleteTargetActivity && (

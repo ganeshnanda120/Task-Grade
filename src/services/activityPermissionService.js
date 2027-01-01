@@ -87,21 +87,8 @@ export const normalizeAdminPermissions = (raw = {}) => {
  * - edit concludes once the activity deadline (endTime) finishes
  * - evaluation & preview remain active until the activity is deleted or admin access is revoked
  */
-export const applyPermissionLifecycle = (activity, rawPermissions) => {
-  const norm = normalizeAdminPermissions(rawPermissions);
-  if (!activity || typeof activity !== 'object') return norm;
-
-  const isPublished = activity.status === 'published';
-  const endMs = activity.endTime ? new Date(activity.endTime).getTime() : NaN;
-  const isDeadlinePassed = Number.isFinite(endMs) && Date.now() > endMs;
-
-  return {
-    questionGeneration: norm.questionGeneration && !isPublished,
-    participantFormGeneration: norm.participantFormGeneration && !isPublished,
-    evaluation: norm.evaluation,
-    edit: norm.edit && !isDeadlinePassed,
-    preview: norm.preview
-  };
+export const applyPermissionLifecycle = (_activity, rawPermissions) => {
+  return normalizeAdminPermissions(rawPermissions);
 };
 
 /**

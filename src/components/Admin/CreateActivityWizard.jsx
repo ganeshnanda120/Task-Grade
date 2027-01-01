@@ -14,7 +14,8 @@ import {
   subscribeActivityById,
   saveBasicInfoForActivity,
   saveQuestionsForActivity,
-  saveParticipantFormForActivity
+  saveParticipantFormForActivity,
+  publishActivityBySubAdmin
 } from '../../services/activityService';
 import {
   ACTIVITY_PERMISSION_LIST,
@@ -22,6 +23,10 @@ import {
   getActivityPermissionsForUser,
   getAuthorizedWizardSteps
 } from '../../services/activityPermissionService';
+import {
+  recordSubAdminEditedSections,
+  updateSubAdminTaskProgress
+} from '../../services/subAdminService';
 import { getValidParticipantFields, isParticipantFormValid } from '../../utils/participantFormUtils';
 import { normalizeExamMonitoring } from '../../utils/examMonitoringUtils';
 
@@ -40,12 +45,22 @@ export default function CreateActivityWizard({
   const [liveActivity, setLiveActivity] = useState(initialActivity);
 
   const initialStepAccess = getAuthorizedWizardSteps(initialActivity, user?.uid, isEditMode);
-  const [currentStep, setCurrentStep] = useState(() => initialStepAccess.defaultStep);
+  const requestedInitialStep = Number(initialActivity?.initialStep || 0);
+  const safeInitialStep =
+    requestedInitialStep >= 1 &&
+    requestedInitialStep <= 4 &&
+    initialStepAccess[`step${requestedInitialStep}Allowed`]
+      ? requestedInitialStep
+      : initialStepAccess.defaultStep;
+  const [currentStep, setCurrentStep] = useState(() => safeInitialStep);
   const [saving, setSaving] = useState(false);
   const [savingChanges, setSavingChanges] = useState(false);
   const [publishingError, setPublishingError] = useState('');
   const [stepNotice, setStepNotice] = useState('');
   const [showManageAdminsModal, setShowManageAdminsModal] = useState(false);
+  const [subAdminSuccessModal, setSubAdminSuccessModal] = useState(null); // { type: 'questions' | 'form' }
+  const subAdminSavedFlagsRef = useRef({ questionGeneration: false, participantFormGeneration: false });
+  const savedFieldIdsRef = useRef(new Set());
 
   const [publishedUrl, setPublishedUrl] = useState(() => {
     if (initialActivity?.shareUrl) return initialActivity.shareUrl;
@@ -205,7 +220,11 @@ export default function CreateActivityWizard({
             next.sections = remoteAct.sections;
           }
           if (Array.isArray(remoteAct.participantForm) && remoteAct.participantForm.length > 0) {
-            next.participantForm = remoteAct.participantForm;
+            const remoteIds = new Set(remoteAct.participantForm.map((f) => String(f?.id || '')));
+            const localUnsaved = (prev.participantForm || []).filter(
+              (f) => f && f.id && !remoteIds.has(String(f.id)) && !savedFieldIdsRef.current?.has?.(String(f.id))
+            );
+            next.participantForm = [...remoteAct.participantForm, ...localUnsaved];
           }
           if (remoteAct.title !== undefined) next.title = remoteAct.title;
           if (remoteAct.subject !== undefined) next.subject = remoteAct.subject;
@@ -252,6 +271,30 @@ export default function CreateActivityWizard({
     [effectiveActivityForPerms, user?.uid, isEditMode]
   );
 
+  // Real-time permission revocation enforcement inside subscription callback
+  useEffect(() => {
+    if (!isEditMode || isOwner || !liveActivity) return () => {};
+    const timer = setTimeout(() => {
+      if (!userPermsInfo.isAuthorized) {
+        if (onClose) onClose();
+        return;
+      }
+      const curAllowed =
+        (currentStep === 1 && stepAccess.step1Allowed) ||
+        (currentStep === 2 && stepAccess.step2Allowed) ||
+        (currentStep === 3 && stepAccess.step3Allowed) ||
+        (currentStep === 4 && stepAccess.step4Allowed);
+
+      if (!curAllowed) {
+        if (stepAccess.step2Allowed) setCurrentStep(2);
+        else if (stepAccess.step3Allowed) setCurrentStep(3);
+        else if (stepAccess.step1Allowed) setCurrentStep(1);
+        else if (onClose) onClose();
+      }
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [isEditMode, isOwner, liveActivity, userPermsInfo.isAuthorized, currentStep, stepAccess, onClose]);
+
   // Track saved question & field IDs from authoritative Firestore snapshot for Edit=OFF protection
   const savedQuestionIds = useMemo(() => {
     const ids = new Set();
@@ -281,6 +324,10 @@ export default function CreateActivityWizard({
     });
     return ids;
   }, [liveActivity, initialActivity]);
+
+  useEffect(() => {
+    savedFieldIdsRef.current = savedFieldIds;
+  }, [savedFieldIds]);
 
   const updateFormData = (updates) => {
     setFormData((prev) => {
@@ -343,6 +390,9 @@ export default function CreateActivityWizard({
       if (isEditMode && liveActivity) {
         const saved = await saveBasicInfoForActivity(activityId, payload, user);
         setLiveActivity(saved);
+        if (!isOwner && permissions.edit) {
+          await recordSubAdminEditedSections(activityId, user.uid, ['basicInfo']);
+        }
       } else {
         const saved = await saveActivityDraft(activityId, payload, user);
         setLiveActivity(saved);
@@ -429,10 +479,19 @@ export default function CreateActivityWizard({
         setLiveActivity(saved);
       }
 
-      if (isOwner || stepAccess.step3Allowed) {
+      if (isOwner) {
         goToStep(3);
       } else {
-        setStepNotice('Questions saved to the shared activity successfully!');
+        subAdminSavedFlagsRef.current.questionGeneration = true;
+        await recordSubAdminEditedSections(activityId, user.uid, ['questions']);
+        const isAlreadyPublished =
+          wasPublishedInitially ||
+          String(liveActivity?.status || payload?.status || '').toLowerCase() === 'published';
+        await updateSubAdminTaskProgress(activityId, user.uid, {
+          savedKeys: ['questionGeneration'],
+          completedKeys: !stepAccess.step3Allowed && isAlreadyPublished ? ['questionGeneration'] : []
+        });
+        setSubAdminSuccessModal({ type: 'questions' });
       }
     } catch (err) {
       console.error("Save questions step 2 error:", err);
@@ -477,12 +536,13 @@ export default function CreateActivityWizard({
         const saved = await saveParticipantFormForActivity(activityId, validFields, user);
         setLiveActivity(saved);
         updateFormData({ participantForm: saved.participantForm || validFields });
-        if (saved.status === 'published') {
-          setPublishedUrl(saved.shareUrl || `${window.location.origin}/activity/${activityId}`);
-          goToStep(4);
-        } else {
-          setStepNotice('Participant form saved to the shared activity successfully!');
-        }
+        subAdminSavedFlagsRef.current.participantFormGeneration = true;
+        await recordSubAdminEditedSections(activityId, user.uid, ['participantForm']);
+        await updateSubAdminTaskProgress(activityId, user.uid, {
+          savedKeys: ['participantFormGeneration']
+        });
+        setPublishedUrl(saved.shareUrl || `${window.location.origin}/activity/${activityId}`);
+        setSubAdminSuccessModal({ type: 'form' });
       } else {
         let finalPermanentUrl = publishedUrl;
         const currentStatus = String(liveActivity?.status || initialActivity?.status || formData?.status || '').toLowerCase();
@@ -553,18 +613,40 @@ export default function CreateActivityWizard({
           savedResult = await saveActivityDraft(activityId, payloadToSave, user);
         }
       } else {
+        const editedSections = [];
+        const base = liveActivity || initialActivity || {};
         if (permissions.edit) {
+          const basicKeys = ['title', 'subject', 'institutionName', 'purpose', 'totalMarks', 'startTime', 'endTime', 'participantLimit', 'password'];
+          const basicChanged = basicKeys.some((k) => JSON.stringify(base[k] ?? '') !== JSON.stringify(payloadToSave[k] ?? ''));
           savedResult = await saveBasicInfoForActivity(activityId, payloadToSave, user);
+          if (basicChanged || currentStep === 1) editedSections.push('basicInfo');
         }
         if (permissions.questionGeneration) {
-          savedResult = await saveQuestionsForActivity(activityId, {
-            parts: payloadToSave.parts,
-            sections: payloadToSave.sections,
-            partMode: payloadToSave.partMode
-          }, user);
+          const questionsChanged =
+            JSON.stringify(base.parts || []) !== JSON.stringify(payloadToSave.parts || []) ||
+            JSON.stringify(base.sections || []) !== JSON.stringify(payloadToSave.sections || []);
+          if (questionsChanged) {
+            savedResult = await saveQuestionsForActivity(activityId, {
+              parts: payloadToSave.parts,
+              sections: payloadToSave.sections,
+              partMode: payloadToSave.partMode
+            }, user);
+            subAdminSavedFlagsRef.current.questionGeneration = true;
+            await updateSubAdminTaskProgress(activityId, user.uid, { savedKeys: ['questionGeneration'] });
+            editedSections.push('questions');
+          }
         }
         if (permissions.participantFormGeneration) {
-          savedResult = await saveParticipantFormForActivity(activityId, validFields, user);
+          const formChanged = JSON.stringify(base.participantForm || []) !== JSON.stringify(validFields || []);
+          if (formChanged) {
+            savedResult = await saveParticipantFormForActivity(activityId, validFields, user);
+            subAdminSavedFlagsRef.current.participantFormGeneration = true;
+            await updateSubAdminTaskProgress(activityId, user.uid, { savedKeys: ['participantFormGeneration'] });
+            editedSections.push('participantForm');
+          }
+        }
+        if (editedSections.length > 0) {
+          await recordSubAdminEditedSections(activityId, user.uid, editedSections);
         }
       }
 
@@ -687,8 +769,9 @@ export default function CreateActivityWizard({
           </div>
         )}
 
-        {/* Step Progress Bar */}
-        <div className="wizard-progress-bar">
+        {/* Step Progress Bar (Primary Admin ONLY — hidden for all sub-admins) */}
+        {isOwner && (
+          <div className="wizard-progress-bar">
           <div className="wizard-progress-track">
             {[
               { num: 1, label: 'Basic Info', mobileLabel: 'Info', allowed: stepAccess.step1Allowed },
@@ -730,7 +813,8 @@ export default function CreateActivityWizard({
               );
             })}
           </div>
-        </div>
+          </div>
+        )}
 
         {/* Wizard Content Body */}
         <div className="wizard-body-content fullscreen-wizard-body">
@@ -872,6 +956,91 @@ export default function CreateActivityWizard({
           )}
         </div>
       </div>
+
+      {subAdminSuccessModal && !isOwner && (
+        <div className="modal-backdrop" onClick={() => setSubAdminSuccessModal(null)}>
+          <div className="modal-card small-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header-bar flex-between align-center">
+              <h3 className="modal-title-text m-0 text-dark">
+                {subAdminSuccessModal.type === 'questions'
+                  ? 'Questions Saved Successfully'
+                  : 'Participation Form Saved Successfully'}
+              </h3>
+              <button
+                type="button"
+                className="modal-close-btn"
+                onClick={() => setSubAdminSuccessModal(null)}
+                aria-label="Close"
+              >
+                ×
+              </button>
+            </div>
+            <div className="modal-body-content py-3">
+              <p className="text-sm text-muted m-0">
+                {subAdminSuccessModal.type === 'questions'
+                  ? 'Your questions have been saved to the shared activity.'
+                  : 'Your participation form has been saved to the shared activity.'}
+              </p>
+            </div>
+            <div className="modal-footer-bar flex-end gap-2 flex-wrap pt-3 border-top">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  setSubAdminSuccessModal(null);
+                  if (onReturnToDashboard) onReturnToDashboard();
+                  else if (onClose) onClose();
+                }}
+              >
+                Go to Dashboard
+              </button>
+              {subAdminSuccessModal.type === 'questions' && stepAccess.step3Allowed && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => {
+                    setSubAdminSuccessModal(null);
+                    goToStep(3);
+                  }}
+                >
+                  Move to Participation Form
+                </button>
+              )}
+              {subAdminSuccessModal.type === 'form' && stepAccess.step3Allowed && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={async () => {
+                    setSubAdminSuccessModal(null);
+                    try {
+                      const published = await publishActivityBySubAdmin(activityId, user);
+                      setLiveActivity(published);
+                      setPublishedUrl(
+                        published?.shareUrl || publishedUrl || `${window.location.origin}/activity/${activityId}`
+                      );
+                    } catch (pubErr) {
+                      console.warn('Sub-admin share link publish notice:', pubErr.message);
+                    }
+                    const completedKeys = [];
+                    if (subAdminSavedFlagsRef.current.questionGeneration && permissions.questionGeneration) {
+                      completedKeys.push('questionGeneration');
+                    }
+                    if (subAdminSavedFlagsRef.current.participantFormGeneration && permissions.participantFormGeneration) {
+                      completedKeys.push('participantFormGeneration');
+                    }
+                    if (completedKeys.length > 0) {
+                      await updateSubAdminTaskProgress(activityId, user.uid, { completedKeys });
+                    }
+                    setCurrentStep(4);
+                  }}
+                >
+                  Go to Share Link
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {showManageAdminsModal && isOwner && (
         <ManageAdminsModal

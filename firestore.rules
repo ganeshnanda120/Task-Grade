@@ -192,10 +192,35 @@ service cloud.firestore {
         (!('adminUids' in resource.data) || request.resource.data.adminUids.hasAll(resource.data.adminUids));
     }
 
+    function isWithdrawingOwnPermission() {
+      let oldPerms = resource.data.adminPermissions[request.auth.uid];
+      let hasNewEntry = request.auth.uid in request.resource.data.adminPermissions;
+      let newPerms = hasNewEntry ? request.resource.data.adminPermissions[request.auth.uid] : {};
+
+      return isSignedIn() &&
+        !isOwnerOf(resource.data) &&
+        isActiveAdminOf(resource.data) &&
+        onlyKeysChanged(['adminPermissions', 'adminUids', 'admins', 'updatedAt']) &&
+        (!('ownerUid' in resource.data) || request.resource.data.ownerUid == resource.data.ownerUid) &&
+        request.resource.data.adminUid == resource.data.adminUid &&
+        request.resource.data.adminPermissions.diff(resource.data.adminPermissions).affectedKeys().hasOnly([request.auth.uid]) &&
+        (
+          !hasNewEntry ||
+          (
+            (!('questionGeneration' in newPerms) || newPerms.questionGeneration == false || (('questionGeneration' in oldPerms) && oldPerms.questionGeneration == true)) &&
+            (!('participantFormGeneration' in newPerms) || newPerms.participantFormGeneration == false || (('participantFormGeneration' in oldPerms) && oldPerms.participantFormGeneration == true)) &&
+            (!('evaluation' in newPerms) || newPerms.evaluation == false || (('evaluation' in oldPerms) && oldPerms.evaluation == true)) &&
+            (!('edit' in newPerms) || newPerms.edit == false || (('edit' in oldPerms) && oldPerms.edit == true)) &&
+            (!('preview' in newPerms) || newPerms.preview == false || (('preview' in oldPerms) && oldPerms.preview == true))
+          )
+        );
+    }
+
     function isAuthorizedAdminContentUpdate() {
       let basicKeys = [
         'purpose', 'institutionName', 'title', 'subject', 'totalMarks',
         'startTime', 'endTime', 'startTimeMs', 'endTimeMs',
+        'scheduleVersion', 'rescheduledAt', 'previousStartTime', 'rescheduledFromActive',
         'adminTimezone', 'adminTimezoneOffset', 'partMode',
         'partNavigationMode', 'isMultiPart', 'timeConfiguration',
         'duration', 'password', 'participantLimit', 'autoGradeMCQ',
@@ -215,16 +240,25 @@ service cloud.firestore {
 
       return isActiveAdminOf(resource.data) &&
         unchangedAdminFields() &&
-        request.resource.data.status == resource.data.status &&
+        (
+          request.resource.data.status == resource.data.status ||
+          (
+            resource.data.status == 'draft' &&
+            request.resource.data.status == 'published' &&
+            hasPerm(resource.data, 'participantFormGeneration')
+          )
+        ) &&
         onlyKeysChanged([
           'purpose', 'institutionName', 'title', 'subject', 'totalMarks',
           'startTime', 'endTime', 'startTimeMs', 'endTimeMs',
+          'scheduleVersion', 'rescheduledAt', 'previousStartTime', 'rescheduledFromActive',
           'adminTimezone', 'adminTimezoneOffset', 'partMode',
           'partNavigationMode', 'isMultiPart', 'timeConfiguration',
           'duration', 'password', 'participantLimit', 'autoGradeMCQ',
           'enableNegativeMarking', 'negativeMarkValue', 'showPercentageScore',
           'examMonitoring',
           'parts', 'sections', 'answerKeyCorrectionVersion', 'participantForm',
+          'status', 'shareUrl', 'publishedAt',
           'updatedAt', 'lastModifiedByUid', 'lastModifiedByName'
         ]) &&
         (!touchesBasic || hasPerm(resource.data, 'edit')) &&
@@ -275,10 +309,26 @@ service cloud.firestore {
           request.resource.data.adminUid == resource.data.adminUid
         ) ||
         isAcceptingValidInvitation(activityId) ||
+        isWithdrawingOwnPermission() ||
         isAuthorizedAdminContentUpdate()
       );
 
       allow delete: if isOwnerOf(resource.data);
+
+      // Personal Sub-Admin Assignment Completion, Withdrawal, Edit-History, and Complete-List Dismissal
+      match /subAdminStates/{subAdminUid} {
+        allow read: if isSignedIn() && (
+          request.auth.uid == subAdminUid ||
+          (activityExists(activityId) && isOwnerOf(activityData(activityId)))
+        );
+        allow create, update: if isSignedIn() &&
+          request.auth.uid == subAdminUid &&
+          activityExists(activityId) &&
+          (isActiveAdminOf(activityData(activityId)) || isOwnerOf(activityData(activityId))) &&
+          request.resource.data.subAdminUid == request.auth.uid &&
+          request.resource.data.activityId == activityId;
+        allow delete: if false;
+      }
 
       // Active Answer Sheet Share Session Grants (bound to authenticated UID + valid share tokenHash)
       match /sharedAccess/{uid} {

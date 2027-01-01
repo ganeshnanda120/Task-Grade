@@ -604,14 +604,24 @@ export const saveParticipantFormForActivity = async (activityId, participantForm
     let finalFields = incomingFields;
 
     if (!perms.isOwner && !perms.permissions.edit) {
-      const check = validateAppendOnlyParticipantFormUpdate(existing.participantForm || [], incomingFields);
-      if (!check.valid) {
-        throw new Error(`Unauthorized: ${check.error}`);
-      }
       const existingFields = Array.isArray(existing.participantForm) ? existing.participantForm : [];
+      const incomingMap = new Map(incomingFields.filter(Boolean).map((f) => [String(f.id || ''), f]));
       const existingIds = new Set(existingFields.map((f) => String(f?.id || '')));
+
+      // Preserve all existing fields in place and only validate modifications to ones present in incomingFields
+      const mergedExisting = existingFields.map((oldF) => {
+        const key = String(oldF?.id || '');
+        const match = incomingMap.get(key);
+        if (match) {
+          const check = validateAppendOnlyParticipantFormUpdate([oldF], [match]);
+          if (!check.valid) {
+            throw new Error(`Unauthorized: ${check.error}`);
+          }
+        }
+        return oldF;
+      });
       const appended = incomingFields.filter((f) => f && !existingIds.has(String(f.id || '')));
-      finalFields = [...existingFields, ...appended];
+      finalFields = [...mergedExisting, ...appended];
     }
 
     const updatePayload = sanitizeFirestorePayload({
@@ -642,6 +652,55 @@ export const saveParticipantFormForActivity = async (activityId, participantForm
     actorEmail: activeUser.email || '',
     details: 'Updated participant details form'
   });
+
+  return saved;
+};
+
+/**
+ * Allows a sub-admin with Participant Form Generation permission to move a draft
+ * activity to the Share Link stage (published) without granting unrelated edit rights.
+ */
+export const publishActivityBySubAdmin = async (activityId, user) => {
+  if (!activityId) throw new Error('Activity ID is required.');
+  const activeUser = user || auth.currentUser;
+  if (!activeUser?.uid) throw new Error('Authentication required.');
+
+  const now = new Date().toISOString();
+  const docRef = doc(db, 'activities', activityId);
+  const origin = typeof window !== 'undefined' ? window.location.origin : '';
+  const shareUrl = origin ? `${origin}/activity/${activityId}` : `/activity/${activityId}`;
+
+  const saved = await runTransaction(db, async (tx) => {
+    const snap = await tx.get(docRef);
+    if (!snap.exists()) {
+      throw new Error('Activity not found.');
+    }
+    const existing = { activityId, ...snap.data() };
+    const perms = getActivityPermissionsForUser(existing, activeUser.uid);
+    if (!perms.isOwner && !perms.permissions.participantFormGeneration) {
+      throw new Error('Unauthorized: Participation Form Generation permission is required to move to Share Link.');
+    }
+    if (String(existing.status || '').toLowerCase() === 'published') {
+      return existing;
+    }
+
+    const patch = sanitizeFirestorePayload({
+      status: 'published',
+      shareUrl: existing.shareUrl || shareUrl,
+      publishedAt: existing.publishedAt || now,
+      updatedAt: now,
+      lastModifiedByUid: activeUser.uid,
+      lastModifiedByName: activeUser.displayName || activeUser.email || 'Admin'
+    });
+    tx.update(docRef, patch);
+    return { ...existing, ...patch, activityId };
+  });
+
+  try {
+    localStorage.setItem(`quizora_activity_${activityId}`, JSON.stringify(saved));
+  } catch {
+    // Ignore
+  }
 
   return saved;
 };

@@ -1245,7 +1245,7 @@ export default function Step3QuestionsSetup({
             <span>
               {saving
                 ? 'Saving...'
-                : (isOwner || canAccessParticipantForm)
+                : isOwner
                 ? 'NEXT: PARTICIPANT FORM \u2192'
                 : 'Save Questions'}
             </span>

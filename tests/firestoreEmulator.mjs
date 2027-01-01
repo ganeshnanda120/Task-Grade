@@ -974,3 +974,55 @@ test('Security: pending autosaves and submissions cannot write to a deleted acti
     })
   );
 });
+
+test('Security: sub-admin can withdraw own permission & manage own subAdminStates, never self-escalate', async () => {
+  const evalAdminDb = testEnv.authenticatedContext('eval_admin_1').firestore();
+  const otherDb = testEnv.authenticatedContext('edit_only_admin').firestore();
+
+  // Sub-admin can write their own subAdminStates/{uid}
+  await assertSucceeds(
+    setDoc(doc(evalAdminDb, 'activities', 'act_1', 'subAdminStates', 'eval_admin_1'), {
+      activityId: 'act_1',
+      subAdminUid: 'eval_admin_1',
+      dismissedFromComplete: true
+    })
+  );
+
+  // Another sub-admin cannot overwrite eval_admin_1's subAdminStates
+  await assertFails(
+    setDoc(doc(otherDb, 'activities', 'act_1', 'subAdminStates', 'eval_admin_1'), {
+      activityId: 'act_1',
+      subAdminUid: 'eval_admin_1',
+      dismissedFromComplete: false
+    })
+  );
+
+  // Sub-admin cannot self-escalate edit: true while withdrawing
+  await assertFails(
+    updateDoc(doc(evalAdminDb, 'activities', 'act_1'), {
+      'adminPermissions.eval_admin_1': {
+        questionGeneration: false,
+        participantFormGeneration: false,
+        evaluation: false,
+        edit: true,
+        preview: false
+      },
+      updatedAt: new Date().toISOString()
+    })
+  );
+
+  // Sub-admin CAN withdraw their own evaluation permission cleanly
+  await assertSucceeds(
+    updateDoc(doc(evalAdminDb, 'activities', 'act_1'), {
+      'adminPermissions.eval_admin_1': {
+        questionGeneration: false,
+        participantFormGeneration: false,
+        evaluation: false,
+        edit: false,
+        preview: false
+      },
+      adminUids: ['edit_only_admin'],
+      updatedAt: new Date().toISOString()
+    })
+  );
+});
