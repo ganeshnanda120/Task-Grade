@@ -608,7 +608,11 @@ export default function CreateActivityWizard({
       if (isOwner) {
         if (existingStatus === 'published' || wasPublishedInitially) {
           const targetShareUrl = publishedUrl || liveActivity?.shareUrl || `${window.location.origin}/activity/${activityId}`;
-          savedResult = await updateExistingActivity(activityId, payloadToSave, targetShareUrl, user);
+          savedResult = await updateExistingActivity(
+            activityId,
+            { ...payloadToSave, shareUrl: targetShareUrl },
+            user
+          );
         } else {
           savedResult = await saveActivityDraft(activityId, payloadToSave, user);
         }
