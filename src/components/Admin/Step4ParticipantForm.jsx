@@ -694,8 +694,6 @@ export default function Step4ParticipantForm({
               <span>
                 {!isOwner
                   ? 'Save Participation Form'
-                  : isEditMode
-                  ? 'Save Changes & Update Activity'
                   : 'Continue to Share Link \u2192'}
               </span>
             )}

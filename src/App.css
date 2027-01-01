@@ -10462,12 +10462,33 @@ img, video, canvas, svg {
 
   .admin-active-mobile-row {
     display: flex !important;
-    align-items: center !important;
+    align-items: flex-start !important;
     justify-content: space-between !important;
     gap: 10px !important;
     width: 100% !important;
     min-width: 0 !important;
+    min-height: 82px !important;
+    padding: 12px 14px !important;
     box-sizing: border-box !important;
+  }
+
+  .admin-active-mobile-content {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .admin-active-mobile-times {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 0.74rem;
+    color: var(--text-muted);
+    line-height: 1.35;
+    word-break: break-word;
   }
 
   .admin-active-mobile-row .history-minimal-main {

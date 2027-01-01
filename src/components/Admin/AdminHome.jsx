@@ -777,21 +777,31 @@ export default function AdminHome({
 
               return (
                 <div key={act.activityId} className="admin-active-item-shell">
-                  {/* Mobile-only History-style compact row */}
+                  {/* Mobile-only History-style compact row with Start & End Time */}
                   <div className="history-item-card history-minimal-row admin-active-mobile-row">
-                    <div className="history-item-main history-minimal-main">
-                      <div className="history-item-top-inline">
-                        <span className={`purpose-tag tag-${(act.purpose || 'Exam').toLowerCase()}`}>
-                          {act.purpose || 'Exam'}
-                        </span>
-                        <span className="active-badge-pill">● Active</span>
+                    <div className="admin-active-mobile-content">
+                      <div className="history-item-main history-minimal-main">
+                        <div className="history-item-top-inline">
+                          <span className={`purpose-tag tag-${(act.purpose || 'Exam').toLowerCase()}`}>
+                            {act.purpose || 'Exam'}
+                          </span>
+                          <span className="active-badge-pill">● Active</span>
+                        </div>
+                        <ClickableTruncatedText
+                          as="h4"
+                          className="history-item-title history-minimal-title"
+                          label="Title"
+                          text={act.title || 'Untitled Activity'}
+                        />
                       </div>
-                      <ClickableTruncatedText
-                        as="h4"
-                        className="history-item-title history-minimal-title"
-                        label="Title"
-                        text={act.title || 'Untitled Activity'}
-                      />
+                      <div className="admin-active-mobile-times">
+                        <span>
+                          <strong>Start:</strong> {act.startTime ? new Date(act.startTime).toLocaleString() : 'Not Set'}
+                        </span>
+                        <span>
+                          <strong>End:</strong> {act.endTime ? new Date(act.endTime).toLocaleString() : 'Not Set'}
+                        </span>
+                      </div>
                     </div>
 
                     <div className="history-item-meta history-minimal-meta">
