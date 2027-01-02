@@ -673,7 +673,13 @@ export const createAdminInvitation = async ({
 
     let updatedPrimary = false;
     try {
-      await setDoc(doc(db, 'activityInvitations', existingSamePerm.tokenHash), updatedFields, { merge: true });
+      const existingInvRef = doc(db, 'activityInvitations', existingSamePerm.tokenHash);
+      const existingInvSnap = await getDoc(existingInvRef);
+      if (existingInvSnap.exists()) {
+        await setDoc(existingInvRef, updatedFields, { merge: true });
+      } else {
+        await setDoc(existingInvRef, updatedInvitation);
+      }
       updatedPrimary = true;
     } catch {
       // Fallback below

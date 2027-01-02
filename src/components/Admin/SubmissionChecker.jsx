@@ -4,12 +4,10 @@ import {
   validateQuestionMarks,
   saveEvaluation,
   unpublishSubmissionResult,
-  getSubmissionsByActivity,
-  getSubmissionEvaluationStatus,
-  getSubmissionPublicationStatus,
   isAutoGradedMcqQuestion,
   getEffectiveMcqCorrectIndices,
   applyMcqAnswerKeyCorrection,
+  checkActivityMcqEvaluationState,
   loadSubmissionEvaluationDetails
 } from '../../services/evaluationService';
 import { subscribeActivityById } from '../../services/activityService';
@@ -254,24 +252,19 @@ export default function SubmissionChecker({
     setAnswerKeyError('');
     const currentIndices = getEffectiveMcqCorrectIndices(question, activeSubmission);
 
-    // Pre-fetch activity submission stats so we only show relevant confirmation questions
-    let evaluatedCount = 0;
-    let publishedCount = 0;
-    let totalSubmissionsCount;
+    // Pre-fetch persisted activity submission stats so we only show relevant confirmation questions
+    let evaluatedCount = null;
+    let publishedCount = null;
+    let totalSubmissionsCount = null;
+    let statsError = '';
     try {
-      const allSubs = await getSubmissionsByActivity(activityId);
-      totalSubmissionsCount = allSubs.length;
-      allSubs.forEach((s) => {
-        if (getSubmissionPublicationStatus(s) === 'published') publishedCount += 1;
-        if (getSubmissionEvaluationStatus(s, activity) !== 'pending' || Boolean(s.lastEvaluatedAt)) {
-          evaluatedCount += 1;
-        }
-      });
-    } catch {
-      // Fallback to current submission flags if offline
-      if (getSubmissionPublicationStatus(activeSubmission) === 'published') publishedCount = 1;
-      if (getSubmissionEvaluationStatus(activeSubmission, activity) !== 'pending') evaluatedCount = 1;
-      totalSubmissionsCount = 1;
+      const stats = await checkActivityMcqEvaluationState(activityId, activity);
+      evaluatedCount = stats.evaluatedCount;
+      publishedCount = stats.publishedCount;
+      totalSubmissionsCount = stats.totalSubmissionsCount;
+    } catch (err) {
+      // Do not assume 0 evaluated sheets if Firestore check fails
+      statsError = err?.message || 'Unable to check saved evaluation status from Firestore.';
     }
 
     setAnswerKeyModal({
@@ -284,7 +277,8 @@ export default function SubmissionChecker({
       updatePublished: null, // true | false (never auto-selected)
       evaluatedCount,
       publishedCount,
-      totalSubmissionsCount
+      totalSubmissionsCount,
+      statsError
     });
   };
 
@@ -390,7 +384,7 @@ export default function SubmissionChecker({
     }
   };
 
-  const handleConfirmScopeStep = () => {
+  const handleConfirmScopeStep = async () => {
     if (!answerKeyModal || !answerKeyModal.scope) {
       setAnswerKeyError('Please select where to apply this corrected MCQ answer key.');
       return;
@@ -404,17 +398,62 @@ export default function SubmissionChecker({
       });
       return;
     }
-    // All Participants: check if Confirmation 2 (previously evaluated) is needed
-    if (answerKeyModal.evaluatedCount > 0) {
-      setAnswerKeyModal((prev) => ({ ...prev, step: 'confirm_evaluated', updateEvaluated: null }));
+
+    // All Participants: always recheck persisted evaluation records before proceeding
+    setAnswerKeySaving(true);
+    let freshStats;
+    try {
+      freshStats = await checkActivityMcqEvaluationState(activityId, activity);
+    } catch (err) {
+      setAnswerKeySaving(false);
+      setAnswerKeyError(
+        err?.message
+          ? `Unable to verify saved evaluation status (${err.message}). Please try again.`
+          : 'Unable to verify saved evaluation status from Firestore. Please try again.'
+      );
       return;
     }
-    // Skip Confirmation 2, check Confirmation 3 (published results)
-    if (answerKeyModal.publishedCount > 0) {
-      setAnswerKeyModal((prev) => ({ ...prev, step: 'confirm_published', updateEvaluated: true, updatePublished: null }));
+    setAnswerKeySaving(false);
+
+    const nextEvaluatedCount = freshStats.evaluatedCount;
+    const nextPublishedCount = freshStats.publishedCount;
+    const nextTotalCount = freshStats.totalSubmissionsCount;
+
+    // Check if Confirmation 2 (previously evaluated) is needed
+    if (nextEvaluatedCount > 0) {
+      setAnswerKeyModal((prev) => ({
+        ...prev,
+        evaluatedCount: nextEvaluatedCount,
+        publishedCount: nextPublishedCount,
+        totalSubmissionsCount: nextTotalCount,
+        statsError: '',
+        step: 'confirm_evaluated',
+        updateEvaluated: null
+      }));
       return;
     }
-    // Skip both confirmations if neither exists
+    // Skip Confirmation 2 when no evaluated answer sheets exist; check Confirmation 3 (published results)
+    if (nextPublishedCount > 0) {
+      setAnswerKeyModal((prev) => ({
+        ...prev,
+        evaluatedCount: 0,
+        publishedCount: nextPublishedCount,
+        totalSubmissionsCount: nextTotalCount,
+        statsError: '',
+        step: 'confirm_published',
+        updateEvaluated: true,
+        updatePublished: null
+      }));
+      return;
+    }
+    // Skip both confirmations and update directly when neither evaluated nor published sheets exist
+    setAnswerKeyModal((prev) => ({
+      ...prev,
+      evaluatedCount: 0,
+      publishedCount: 0,
+      totalSubmissionsCount: nextTotalCount,
+      statsError: ''
+    }));
     executeAnswerKeyCorrection({
       scope: 'all',
       updateEvaluated: true,
@@ -1553,7 +1592,10 @@ export default function SubmissionChecker({
                         <div>
                           <strong className="text-sm text-dark block">B. All Participants</strong>
                           <span className="text-xs text-muted">
-                            Update the shared correct answer key for this MCQ question and apply it to eligible participant submissions ({answerKeyModal.totalSubmissionsCount} total submission{answerKeyModal.totalSubmissionsCount === 1 ? '' : 's'}).
+                            Update the shared correct answer key for this MCQ question and apply it to eligible participant submissions
+                            {typeof answerKeyModal.totalSubmissionsCount === 'number'
+                              ? ` (${answerKeyModal.totalSubmissionsCount} total submission${answerKeyModal.totalSubmissionsCount === 1 ? '' : 's'})`
+                              : ''}.
                           </span>
                         </div>
                       </label>

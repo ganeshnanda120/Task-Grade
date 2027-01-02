@@ -221,6 +221,78 @@ export const getSubmissionEvaluationStatus = (submission, activity = null) => {
 };
 
 /**
+ * Determines whether a submission has an actual persisted admin evaluation
+ * (as opposed to merely being submitted or auto-graded at submission time).
+ * @param {object} submission
+ * @returns {boolean}
+ */
+export const hasSavedSubmissionEvaluation = (submission) => {
+  if (!submission) return false;
+  if (submission.evaluationStatus === 'completed' || submission.evaluationStatus === 'partially_checked') {
+    return true;
+  }
+  if (
+    submission.evaluationStatus === 'pending' &&
+    !submission.lastEvaluatedAt &&
+    !submission.evaluatedByUid
+  ) {
+    return false;
+  }
+  if (submission.lastEvaluatedAt || submission.evaluatedByUid || submission.hasExternalEvaluationChunks) {
+    return true;
+  }
+  const grades = submission.questionGrades;
+  if (grades && typeof grades === 'object') {
+    const hasSavedGradeEntry = Object.values(grades).some((g) => {
+      if (!g || typeof g !== 'object') return false;
+      const hasMarks = g.marksAwarded !== undefined && g.marksAwarded !== null && g.marksAwarded !== '';
+      const hasFeedback = typeof g.feedback === 'string' && g.feedback.trim() !== '';
+      return hasMarks || hasFeedback;
+    });
+    if (hasSavedGradeEntry) return true;
+  }
+  if (
+    submission.status === 'Partially Checked' ||
+    submission.status === 'In Review' ||
+    submission.status === 'Graded'
+  ) {
+    return true;
+  }
+  return false;
+};
+
+/**
+ * Queries Firestore for persisted submission evaluation/publication counts on an activity.
+ * Throws if the Firestore query fails so callers never silently assume zero evaluated sheets.
+ * @param {string} activityId
+ * @param {object} [activity]
+ * @returns {Promise<{ totalSubmissionsCount: number, evaluatedCount: number, publishedCount: number }>}
+ */
+export const checkActivityMcqEvaluationState = async (activityId, activity = null) => {
+  if (!activityId) {
+    throw new Error('Activity ID is required to check persisted evaluation status.');
+  }
+  const q = query(collection(db, 'submissions'), where('activityId', '==', activityId));
+  const snap = await getDocs(q);
+  let evaluatedCount = 0;
+  let publishedCount = 0;
+  snap.forEach((docSnap) => {
+    const data = docSnap.data();
+    if (getSubmissionPublicationStatus(data) === 'published') {
+      publishedCount += 1;
+    }
+    if (hasSavedSubmissionEvaluation(data, activity)) {
+      evaluatedCount += 1;
+    }
+  });
+  return {
+    totalSubmissionsCount: snap.size,
+    evaluatedCount,
+    publishedCount
+  };
+};
+
+/**
  * Normalizes the publication status of a submission
  * @param {object} submission 
  * @returns {'published'|'unpublished'}
@@ -1450,10 +1522,9 @@ export const recalculateSubmissionForMcqAnswerKey = (
     return { status: 'skipped_invalid', submission };
   }
 
-  const evalStatus = getSubmissionEvaluationStatus(submission, activity);
   const pubStatus = getSubmissionPublicationStatus(submission);
   const isPublished = pubStatus === 'published';
-  const isEvaluated = evalStatus !== 'pending' || Boolean(submission.lastEvaluatedAt);
+  const isEvaluated = hasSavedSubmissionEvaluation(submission, activity);
 
   if (scope === 'all') {
     if (isPublished && !updatePublished) {

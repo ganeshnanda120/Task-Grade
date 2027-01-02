@@ -6,7 +6,8 @@ import {
   getEffectiveMcqCorrectIndices,
   updateMcqAnswerKeyInActivityPayload,
   recalculateSubmissionForMcqAnswerKey,
-  calculateSubmissionEvaluation
+  calculateSubmissionEvaluation,
+  hasSavedSubmissionEvaluation
 } from '../src/services/evaluationService.js';
 
 const buildActivity = (overrides = {}) => ({
@@ -255,4 +256,63 @@ test('Firestore rules enforce evaluation permission and immutability of particip
   const rules = fs.readFileSync('firestore.rules', 'utf8');
   assert.match(rules, /isAnswerKeyOnlyUpdate && hasPerm\(resource\.data, 'evaluation'\)/);
   assert.match(rules, /!anyKeyChanged\(\['userUid', 'activityId', 'answers', 'participantData'\]\)/);
+});
+
+test('Conditional evaluation check: merely submitted auto-graded MCQ sheets are NOT counted as evaluated', () => {
+  // 1. Submitted all-MCQ sheet (status: Checked, autoMcqMarks only, no admin evaluation)
+  const autoSubmittedOnly = {
+    submissionId: 'sub_auto_only',
+    status: 'Checked',
+    answers: { q_mcq_1: 1 },
+    autoMcqMarks: { q_mcq_1: -1 }
+  };
+  assert.equal(hasSavedSubmissionEvaluation(autoSubmittedOnly), false);
+
+  // 2. Submitted mixed sheet (status: Submitted, no admin evaluation)
+  const mixedSubmittedOnly = {
+    submissionId: 'sub_mixed_only',
+    status: 'Submitted',
+    answers: { q_mcq_1: 1, q_written_1: 'Answer' },
+    autoMcqMarks: { q_mcq_1: -1 }
+  };
+  assert.equal(hasSavedSubmissionEvaluation(mixedSubmittedOnly), false);
+
+  // 3. Pending draft with zero evaluated questions
+  const untouchedPending = {
+    submissionId: 'sub_pending',
+    status: 'Submitted',
+    evaluationStatus: 'pending',
+    questionGrades: {}
+  };
+  assert.equal(hasSavedSubmissionEvaluation(untouchedPending), false);
+
+  // 4. Partially checked / saved draft evaluation -> IS evaluated (show popup)
+  const partialDraft = {
+    submissionId: 'sub_partial',
+    status: 'Partially Checked',
+    evaluationStatus: 'partially_checked',
+    questionGrades: { q_written_1: { marksAwarded: 7, feedback: 'Good' } }
+  };
+  assert.equal(hasSavedSubmissionEvaluation(partialDraft), true);
+
+  // 5. Completed evaluation -> IS evaluated (show popup)
+  const completedEval = {
+    submissionId: 'sub_done',
+    status: 'Checked',
+    evaluationStatus: 'completed',
+    lastEvaluatedAt: '2027-01-02T10:00:00.000Z',
+    questionGrades: { q_mcq_1: { marksAwarded: 5 }, q_written_1: { marksAwarded: 8 } }
+  };
+  assert.equal(hasSavedSubmissionEvaluation(completedEval), true);
+
+  // 6. Unevaluated submitted sheet still updates when updateEvaluated is false (no popup path or No choice)
+  const activity = buildActivity();
+  const updatedActivity = updateMcqAnswerKeyInActivityPayload(activity, 'q_mcq_1', [1]).updatedActivity;
+  const recalcUnevaluated = recalculateSubmissionForMcqAnswerKey(updatedActivity, autoSubmittedOnly, 'q_mcq_1', [1], {
+    scope: 'all',
+    updateEvaluated: false,
+    updatePublished: false
+  });
+  assert.equal(recalcUnevaluated.status, 'recalculated');
+  assert.equal(recalcUnevaluated.submission.autoMcqMarks.q_mcq_1, 5);
 });

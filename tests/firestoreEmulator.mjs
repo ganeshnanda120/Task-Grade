@@ -1026,3 +1026,135 @@ test('Security: sub-admin can withdraw own permission & manage own subAdminState
     })
   );
 });
+
+test('Security: non-email admin invitation (without email id) create and accept succeeds in transaction', async () => {
+  const ownerDb = testEnv.authenticatedContext('owner_1', {
+    email: 'owner@gmail.com',
+    email_verified: true
+  }).firestore();
+
+  const subAdminDb = testEnv.authenticatedContext('sub_no_email_1', {
+    email: 'ganeshnanda463@gmail.com',
+    email_verified: true
+  }).firestore();
+
+  const perms = {
+    questionGeneration: true,
+    participantFormGeneration: true,
+    evaluation: true,
+    edit: true,
+    preview: true
+  };
+  const tokenHash = 'std_no_email_hash_1';
+  const now = new Date().toISOString();
+
+  await assertSucceeds(
+    setDoc(doc(ownerDb, 'activityInvitations', tokenHash), {
+      invitationId: tokenHash,
+      tokenHash,
+      activityId: 'act_1',
+      ownerUid: 'owner_1',
+      invitedName: 'Ganesh Nanda',
+      invitedNames: ['Ganesh Nanda'],
+      invitedEmail: '',
+      invitedEmailLower: '',
+      permissions: perms,
+      status: 'pending',
+      singleUse: false,
+      acceptedByUids: [],
+      expiresAtMs: null
+    })
+  );
+
+  await assertSucceeds(
+    runTransaction(subAdminDb, async (tx) => {
+      tx.update(doc(subAdminDb, 'activityInvitations', tokenHash), {
+        status: 'accepted',
+        acceptedByUids: ['sub_no_email_1'],
+        acceptedAt: now,
+        acceptedByUid: 'sub_no_email_1',
+        acceptedByEmail: 'ganeshnanda463@gmail.com'
+      });
+      tx.update(doc(subAdminDb, 'activities', 'act_1'), {
+        adminUids: ['eval_admin_1', 'edit_only_admin', 'sub_no_email_1'],
+        admins: [{ uid: 'sub_no_email_1', name: 'Ganesh Nanda', permissions: perms }],
+        'adminPermissions.sub_no_email_1': perms,
+        lastAcceptedInvitationId: tokenHash,
+        updatedAt: now
+      });
+    })
+  );
+});
+
+test('Security: fallback invitationsByHash acceptance works when activityInvitations doc is absent', async () => {
+  const ownerDb = testEnv.authenticatedContext('owner_1', {
+    email: 'owner@gmail.com',
+    email_verified: true
+  }).firestore();
+
+  const subAdminDb = testEnv.authenticatedContext('sub_fallback_1', {
+    email: 'ganeshnanda463@gmail.com',
+    email_verified: true
+  }).firestore();
+
+  const perms = {
+    questionGeneration: true,
+    participantFormGeneration: true,
+    evaluation: true,
+    edit: true,
+    preview: true
+  };
+  const fallbackHash = 'legacy_fallback_hash_1';
+  const now = new Date().toISOString();
+
+  await assertSucceeds(
+    updateDoc(doc(ownerDb, 'activities', 'act_1'), {
+      [`invitationsByHash.${fallbackHash}`]: {
+        invitationId: fallbackHash,
+        tokenHash: fallbackHash,
+        activityId: 'act_1',
+        ownerUid: 'owner_1',
+        invitedName: 'Ganesh Nanda',
+        invitedNames: ['Ganesh Nanda'],
+        invitedEmail: '',
+        invitedEmailLower: '',
+        permissions: perms,
+        status: 'pending',
+        singleUse: false,
+        acceptedByUids: [],
+        expiresAtMs: null
+      },
+      updatedAt: now
+    })
+  );
+
+  await assertSucceeds(
+    runTransaction(subAdminDb, async (tx) => {
+      tx.update(doc(subAdminDb, 'activities', 'act_1'), {
+        adminUids: ['eval_admin_1', 'edit_only_admin', 'sub_no_email_1', 'sub_fallback_1'],
+        admins: [{ uid: 'sub_fallback_1', name: 'Ganesh Nanda', permissions: perms }],
+        'adminPermissions.sub_fallback_1': perms,
+        [`invitationsByHash.${fallbackHash}`]: {
+          invitationId: fallbackHash,
+          tokenHash: fallbackHash,
+          activityId: 'act_1',
+          ownerUid: 'owner_1',
+          invitedName: 'Ganesh Nanda',
+          invitedNames: ['Ganesh Nanda'],
+          invitedEmail: '',
+          invitedEmailLower: '',
+          permissions: perms,
+          status: 'accepted',
+          singleUse: false,
+          acceptedByUids: ['sub_fallback_1'],
+          acceptedAt: now,
+          acceptedByUid: 'sub_fallback_1',
+          acceptedByEmail: 'ganeshnanda463@gmail.com',
+          expiresAtMs: null
+        },
+        lastAcceptedInvitationId: fallbackHash,
+        updatedAt: now
+      });
+    })
+  );
+});
