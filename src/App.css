@@ -11027,6 +11027,44 @@ img, video, canvas, svg {
 }
 
 @media (max-width: 640px) {
+  .question-eval-card {
+    padding: 14px !important;
+    overflow-x: hidden;
+  }
+
+  .q-prompt-text {
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+
+  .student-submitted-box {
+    padding: 12px !important;
+  }
+
+  .correct-choice-reference {
+    justify-content: space-between !important;
+    align-items: flex-start !important;
+    flex-wrap: nowrap !important;
+    gap: 10px !important;
+    padding: 10px 12px !important;
+  }
+
+  .evaluation-controls-grid {
+    padding: 12px !important;
+  }
+
+  .eval-status-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .btn-eval-status {
+    width: 100%;
+    padding: 8px 10px;
+    text-align: center;
+  }
+
   .btn-edit-mcq-key {
     padding: 5px 7px;
     min-width: 28px;
