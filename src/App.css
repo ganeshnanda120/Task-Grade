@@ -11015,7 +11015,32 @@ img, video, canvas, svg {
   background: #f8fafc;
 }
 
+.btn-edit-mcq-key {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.btn-edit-mcq-key .edit-mcq-key-icon {
+  display: none;
+}
+
 @media (max-width: 640px) {
+  .btn-edit-mcq-key {
+    padding: 5px 7px;
+    min-width: 28px;
+    min-height: 28px;
+  }
+
+  .btn-edit-mcq-key .edit-mcq-key-icon {
+    display: block;
+  }
+
+  .btn-edit-mcq-key .edit-mcq-key-label {
+    display: none;
+  }
+
   .answer-key-edit-modal {
     width: calc(100vw - 16px);
     max-height: 92vh;

@@ -1077,40 +1077,45 @@ export default function SubmissionChecker({
                                 <div className="submitted-content-frame">
                                   {/* 1. MCQ Display */}
                                   {q.type === 'mcq' && (() => {
-                                    const formatMcqOption = (idx) => {
+                                    const getOptionLetterAndText = (idx) => {
                                       const numIdx = Number(idx);
+                                      const letter = String.fromCharCode(65 + numIdx);
                                       const opt = q.options?.[numIdx];
                                       const text =
                                         opt && typeof opt === 'object'
-                                          ? (opt.text ?? opt.label ?? `Option ${numIdx + 1}`)
-                                          : (opt !== undefined && opt !== null && opt !== '' ? opt : `Option ${numIdx + 1}`);
-                                      return `${numIdx + 1}. ${text}`;
+                                          ? (opt.text ?? opt.label ?? `Option ${letter}`)
+                                          : (opt !== undefined && opt !== null && opt !== '' ? opt : `Option ${letter}`);
+                                      return { numIdx, letter, text };
                                     };
+                                    const renderMcqChoices = (indicesList) =>
+                                      indicesList.map((idx, pos) => {
+                                        const { numIdx, letter, text } = getOptionLetterAndText(idx);
+                                        return (
+                                          <span key={`${numIdx}-${pos}`}>
+                                            {pos > 0 ? ', ' : null}
+                                            <strong className="font-bold">{letter}.</strong> {text}
+                                          </span>
+                                        );
+                                      });
                                     const hasMcqAns =
                                       studentAnswer !== undefined &&
                                       studentAnswer !== null &&
                                       studentAnswer !== '' &&
                                       (!Array.isArray(studentAnswer) || studentAnswer.length > 0);
-                                    const selectedText = hasMcqAns
-                                      ? (Array.isArray(studentAnswer)
-                                          ? studentAnswer.map(formatMcqOption).join(', ')
-                                          : formatMcqOption(studentAnswer))
+                                    const selectedIndicesList = hasMcqAns
+                                      ? (Array.isArray(studentAnswer) ? studentAnswer : [studentAnswer])
                                       : null;
                                     const validCorrectIndices = getEffectiveMcqCorrectIndices(q, activeSubmission);
                                     const hasParticipantOverride = Boolean(activeSubmission?.mcqAnswerKeyOverrides?.[q.id]);
                                     const canEditThisMcqKey = !isSharedSession && canEvaluate && isAutoGradedMcqQuestion(q, activity);
-                                    const correctKeyText =
-                                      validCorrectIndices.length > 0
-                                        ? validCorrectIndices.map(formatMcqOption).join(', ')
-                                        : 'Not specified';
 
                                     return (
                                       <div className="mcq-review-display">
                                         <div className="selected-choice-line">
                                           <span className="choice-lbl">Selected Choice:</span>{' '}
                                           <span className="choice-val">
-                                            {selectedText !== null
-                                              ? selectedText
+                                            {selectedIndicesList !== null
+                                              ? renderMcqChoices(selectedIndicesList)
                                               : <span className="text-danger italic">Unanswered</span>}
                                           </span>
                                         </div>
@@ -1120,7 +1125,11 @@ export default function SubmissionChecker({
                                           <div className="correct-choice-reference mt-2 p-2 bg-emerald-50 border border-emerald-200 rounded text-xs text-emerald-800 flex-between align-center flex-wrap gap-2">
                                             <div className="correct-key-text-wrap">
                                               <strong>Correct Key:</strong>{' '}
-                                              <span>{correctKeyText}</span>
+                                              <span>
+                                                {validCorrectIndices.length > 0
+                                                  ? renderMcqChoices(validCorrectIndices)
+                                                  : 'Not specified'}
+                                              </span>
                                               {hasParticipantOverride && (
                                                 <span className="badge badge-info text-xxs ml-2">Participant Override</span>
                                               )}
@@ -1129,9 +1138,26 @@ export default function SubmissionChecker({
                                               <button
                                                 type="button"
                                                 className="btn btn-secondary btn-xs btn-edit-mcq-key"
+                                                aria-label="Edit Answer"
+                                                title="Edit Answer"
                                                 onClick={() => handleOpenEditAnswerModal(q)}
                                               >
-                                                Edit Answer
+                                                <svg
+                                                  className="edit-mcq-key-icon"
+                                                  width="14"
+                                                  height="14"
+                                                  viewBox="0 0 24 24"
+                                                  fill="none"
+                                                  stroke="currentColor"
+                                                  strokeWidth="2"
+                                                  strokeLinecap="round"
+                                                  strokeLinejoin="round"
+                                                  aria-hidden="true"
+                                                >
+                                                  <path d="M12 20h9" />
+                                                  <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z" />
+                                                </svg>
+                                                <span className="edit-mcq-key-label">Edit Answer</span>
                                               </button>
                                             )}
                                           </div>
@@ -1510,21 +1536,33 @@ export default function SubmissionChecker({
                         <span className="text-xxs font-bold uppercase tracking-wider text-muted block mb-1">
                           Previous Correct Answer
                         </span>
-                        <strong className="text-xs text-slate-800 break-words">
+                        <span className="text-xs text-slate-800 break-words">
                           {answerKeyModal.oldIndices.length > 0
-                            ? answerKeyModal.oldIndices.map((idx) => formatOptionLabel(answerKeyModal.question, idx)).join(', ')
+                            ? answerKeyModal.oldIndices.map((idx, pos) => (
+                                <span key={`${idx}-${pos}`}>
+                                  {pos > 0 ? ', ' : null}
+                                  <strong className="font-bold">{String.fromCharCode(65 + Number(idx))}.</strong>{' '}
+                                  {formatOptionLabel(answerKeyModal.question, idx)}
+                                </span>
+                              ))
                             : 'Not specified'}
-                        </strong>
+                        </span>
                       </div>
                       <div className="p-3 rounded-xl border bg-emerald-50 border-emerald-200">
                         <span className="text-xxs font-bold uppercase tracking-wider text-emerald-700 block mb-1">
                           New Correct Answer
                         </span>
-                        <strong className="text-xs text-emerald-900 break-words">
+                        <span className="text-xs text-emerald-900 break-words">
                           {answerKeyModal.selectedIndices.length > 0
-                            ? answerKeyModal.selectedIndices.map((idx) => formatOptionLabel(answerKeyModal.question, idx)).join(', ')
+                            ? answerKeyModal.selectedIndices.map((idx, pos) => (
+                                <span key={`${idx}-${pos}`}>
+                                  {pos > 0 ? ', ' : null}
+                                  <strong className="font-bold">{String.fromCharCode(65 + Number(idx))}.</strong>{' '}
+                                  {formatOptionLabel(answerKeyModal.question, idx)}
+                                </span>
+                              ))
                             : 'Select an option below'}
-                        </strong>
+                        </span>
                       </div>
                     </div>
 
@@ -1572,10 +1610,7 @@ export default function SubmissionChecker({
                           }}
                         />
                         <div>
-                          <strong className="text-sm text-dark block">A. Only This Participant</strong>
-                          <span className="text-xs text-muted">
-                            Recalculate only this participant&apos;s auto-graded MCQ marks for this question. The shared activity answer key and other participants will not be modified.
-                          </span>
+                          <strong className="text-sm text-dark block">Only This Participant</strong>
                         </div>
                       </label>
 
@@ -1590,13 +1625,7 @@ export default function SubmissionChecker({
                           }}
                         />
                         <div>
-                          <strong className="text-sm text-dark block">B. All Participants</strong>
-                          <span className="text-xs text-muted">
-                            Update the shared correct answer key for this MCQ question and apply it to eligible participant submissions
-                            {typeof answerKeyModal.totalSubmissionsCount === 'number'
-                              ? ` (${answerKeyModal.totalSubmissionsCount} total submission${answerKeyModal.totalSubmissionsCount === 1 ? '' : 's'})`
-                              : ''}.
-                          </span>
+                          <strong className="text-sm text-dark block">All Participants</strong>
                         </div>
                       </label>
                     </div>
@@ -1620,10 +1649,7 @@ export default function SubmissionChecker({
                           }}
                         />
                         <div>
-                          <strong className="text-sm text-dark block">A. Yes, Update Previously Evaluated Answer Sheets</strong>
-                          <span className="text-xs text-muted">
-                            Recalculate this auto-graded MCQ question and update totals while preserving original answers, Written/Upload marks, and evaluator remarks.
-                          </span>
+                          <strong className="text-sm text-dark block">Yes, Update Previously Evaluated Answer Sheets</strong>
                         </div>
                       </label>
 
@@ -1638,10 +1664,7 @@ export default function SubmissionChecker({
                           }}
                         />
                         <div>
-                          <strong className="text-sm text-dark block">B. No, Keep Previously Evaluated Answer Sheets Unchanged</strong>
-                          <span className="text-xs text-muted">
-                            Preserve existing marks and totals for previously evaluated submissions and apply the new key only to unevaluated submissions.
-                          </span>
+                          <strong className="text-sm text-dark block">No, Keep Previously Evaluated Answer Sheets Unchanged</strong>
                         </div>
                       </label>
                     </div>
