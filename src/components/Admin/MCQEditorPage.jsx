@@ -1,5 +1,7 @@
 import { useState, useRef } from 'react';
 import { uploadActivityFile } from '../../services/activityService';
+import QuestionNegativeMarkingField from './QuestionNegativeMarkingField';
+import { validateQuestionNegativeMarkInput } from '../../utils/negativeMarkingUtils';
 
 export default function MCQEditorPage({
   activityId,
@@ -32,7 +34,13 @@ export default function MCQEditorPage({
   const [negativeMark, setNegativeMark] = useState(
     questionToEdit?.negativeMark !== undefined && questionToEdit?.negativeMark !== null
       ? String(questionToEdit.negativeMark)
-      : (autoGradeMCQ ? (formData.negativeMarkValue || '0.25') : '')
+      : ''
+  );
+  const [negInputActive, setNegInputActive] = useState(() =>
+    Boolean(
+      questionToEdit?.hasExplicitNegativeMark ||
+      (questionToEdit?.negativeMark !== undefined && questionToEdit?.negativeMark !== null && questionToEdit?.negativeMark !== '')
+    )
   );
 
   // Allow selecting multiple correct options toggle state
@@ -85,7 +93,8 @@ export default function MCQEditorPage({
   const resetFormState = () => {
     setQuestionText('');
     setMarks('');
-    setNegativeMark(autoGradeMCQ ? (formData.negativeMarkValue || '0.25') : '');
+    setNegativeMark('');
+    setNegInputActive(false);
     setOptions(['', '']);
     setCorrectOptionIndices([0]);
     setAllowMultipleChoices(!!formData.allowMultipleChoices);
@@ -258,12 +267,14 @@ export default function MCQEditorPage({
       return null;
     }
 
-    if (enableNegativeMarking) {
-      if (negativeMark === '' || isNaN(parseFloat(negativeMark)) || parseFloat(negativeMark) < 0) {
-        setError('Negative Marking must be a valid non-negative number.');
-        return null;
-      }
+    const negValidation = validateQuestionNegativeMarkInput(negativeMark, marks);
+    if (!negValidation.valid) {
+      setError(negValidation.error);
+      return null;
     }
+    const hasExplicitNeg =
+      (enableNegativeMarking && negValidation.numericValue !== null) ||
+      (!enableNegativeMarking && negInputActive && negValidation.numericValue !== null);
 
     if (autoGradeMCQ) {
       if (!correctOptionIndices || correctOptionIndices.length === 0) {
@@ -307,7 +318,8 @@ export default function MCQEditorPage({
         type: 'mcq',
         questionText: questionText.trim(),
         marks: marks ? parseFloat(marks) : null,
-        negativeMark: enableNegativeMarking ? parseFloat(negativeMark) : null,
+        negativeMark: hasExplicitNeg ? negValidation.numericValue : null,
+        hasExplicitNegativeMark: hasExplicitNeg,
         options: options.map((opt) => opt.trim()),
         correctIndices: autoGradeMCQ ? correctOptionIndices : [],
         allowMultipleChoices: allowMultipleChoices,
@@ -609,29 +621,22 @@ export default function MCQEditorPage({
                   )}
                 </div>
 
-                {/* Negative Marking Field (ONLY IF ENABLED IN BASIC INFO) */}
-                {enableNegativeMarking && (
-                  <div className="form-group mb-0">
-                    <label className="form-label font-semibold text-sm" htmlFor="mcq-negative-mark">
-                      Negative Marking <span className="req-star">*</span>
-                    </label>
-                    <input
-                      type="text"
-                      id="mcq-negative-mark"
-                      className="form-input mcq-marks-input"
-                      inputMode="decimal"
-                      placeholder="e.g. 0.25"
-                      value={negativeMark}
-                      onChange={(e) => {
-                        setError('');
-                        const val = e.target.value;
-                        if (val === '' || /^\d*\.?\d*$/.test(val)) {
-                          setNegativeMark(val);
-                        }
-                      }}
-                    />
-                  </div>
-                )}
+                {/* Individual Question-Level Negative Marking */}
+                <QuestionNegativeMarkingField
+                  formData={formData}
+                  questionType="mcq"
+                  value={negativeMark}
+                  isActive={negInputActive}
+                  onToggleActive={(active) => {
+                    setError('');
+                    setNegInputActive(active);
+                  }}
+                  onChange={(val) => {
+                    setError('');
+                    setNegativeMark(val);
+                  }}
+                  inputId="mcq-negative-mark"
+                />
               </div>
             </div>
           </div>

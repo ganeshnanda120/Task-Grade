@@ -12,6 +12,7 @@ import {
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { db, storage } from '../firebase.js';
 import { normalizeActivityQuestions, isQuestionAnswered } from '../utils/questionUtils.js';
+import { resolveQuestionNegativeMark } from '../utils/negativeMarkingUtils.js';
 import { ACTIVITY_PERMISSIONS, hasActivityPermission } from './activityPermissionService.js';
 
 export const resolveEffectiveParticipantLimit = (activity) => {
@@ -404,8 +405,6 @@ export const uploadStudentAnswerFile = async (activityId, file) => {
  */
 export const calculateMcqAutoGrades = (activity, answersMap = {}, targetQuestions = null) => {
   const isAutoGrade = activity?.autoGradeMCQ === true;
-  const isNegativeMarking = !!activity?.enableNegativeMarking;
-  const defaultNeg = parseFloat(activity?.negativeMarkValue || '0.25') || 0;
 
   const autoMcqMarks = {};
   const questionGrades = {};
@@ -460,9 +459,8 @@ export const calculateMcqAutoGrades = (activity, answersMap = {}, targetQuestion
       };
     } else {
       incorrectCount++;
-      const negValue = q.negativeMark !== undefined && q.negativeMark !== null ? parseFloat(q.negativeMark) : defaultNeg;
-      const penalty = isNegativeMarking ? negValue : 0;
-      const finalMarks = -penalty;
+      const penalty = resolveQuestionNegativeMark(activity, q);
+      const finalMarks = penalty > 0 ? -penalty : 0;
 
       totalMcqObtained += finalMarks;
       autoMcqMarks[q.id] = finalMarks;
@@ -567,10 +565,12 @@ export const submitStudentActivity = async (activityId, submissionPayload) => {
         activityId: submissionPayload.activity.activityId || activityId,
         title: submissionPayload.activity.title || '',
         purpose: submissionPayload.activity.purpose || 'Exam',
+        customPurposeName: submissionPayload.activity.customPurposeName || '',
         adminUid: submissionPayload.activity.adminUid || '',
         autoGradeMCQ: submissionPayload.activity.autoGradeMCQ === true,
         enableNegativeMarking: Boolean(submissionPayload.activity.enableNegativeMarking),
-        negativeMarkValue: submissionPayload.activity.negativeMarkValue || '0.25'
+        negativeMarkValue: submissionPayload.activity.negativeMarkValue ?? '',
+        allQuestionsNegativeMarkValue: submissionPayload.activity.allQuestionsNegativeMarkValue ?? ''
       }
     : null;
 

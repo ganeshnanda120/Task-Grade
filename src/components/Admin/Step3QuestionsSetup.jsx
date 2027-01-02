@@ -3,6 +3,7 @@ import MCQEditorPage from './MCQEditorPage';
 import WrittenEditorPage from './WrittenEditorPage';
 import UploadEditorPage from './UploadEditorPage';
 import ClickableTruncatedText from '../Common/ClickableTruncatedText';
+import { getActivityTypeDisplayLabel } from '../../utils/activityTypeUtils';
 import { saveActivityDraft, saveQuestionsForActivity } from '../../services/activityService';
 import {
   COMBINATION_OPERATORS,
@@ -529,6 +530,7 @@ export default function Step3QuestionsSetup({
       }
     } else {
       let totalQuestions = 0;
+      let totalCalculatedMarks = 0;
       for (let i = 0; i < parts.length; i++) {
         const p = parts[i];
         const qList = p.questions || [];
@@ -557,15 +559,22 @@ export default function Step3QuestionsSetup({
           return;
         }
         const partQuestionSum = validation.calculatedMarks;
+        totalCalculatedMarks += partQuestionSum;
 
         if (targetPartTotal > 0 && partQuestionSum !== targetPartTotal) {
-          if (partQuestionSum < targetPartTotal) {
-            setError(`Part ${i + 1} ("${p.title || `Part ${i + 1}`}") total question marks (${partQuestionSum} pts) is less than configured total marks (${targetPartTotal} pts).`);
-          } else {
-            setError(`Part ${i + 1} ("${p.title || `Part ${i + 1}`}") total question marks (${partQuestionSum} pts) exceeds configured total marks (${targetPartTotal} pts).`);
-          }
+          setError(
+            `Total marks mismatch in Part ${i + 1} ("${p.title || `Part ${i + 1}`}")! Expected Total Marks: ${targetPartTotal}, Calculated Question Marks: ${partQuestionSum}.`
+          );
           return;
         }
+      }
+
+      const configuredActivityTotal = Number(formData.totalMarks) || 0;
+      if (configuredActivityTotal > 0 && totalCalculatedMarks !== configuredActivityTotal) {
+        setError(
+          `Total marks mismatch! Expected Total Marks: ${configuredActivityTotal}, Calculated Question Marks: ${totalCalculatedMarks}.`
+        );
+        return;
       }
 
       if (totalQuestions === 0) {
@@ -1407,7 +1416,7 @@ export default function Step3QuestionsSetup({
                   />
                 </h3>
                 <div className="preview-meta-chips flex-align-center gap-2 mt-1">
-                  <span className="badge badge-primary text-xs">{formData.purpose || 'Exam'}</span>
+                  <span className="badge badge-primary text-xs">{getActivityTypeDisplayLabel(formData)}</span>
                   {formData.subject && (
                     <ClickableTruncatedText
                       text={formData.subject}

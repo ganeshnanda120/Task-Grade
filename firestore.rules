@@ -218,13 +218,13 @@ service cloud.firestore {
 
     function isAuthorizedAdminContentUpdate() {
       let basicKeys = [
-        'purpose', 'institutionName', 'title', 'subject', 'totalMarks',
+        'purpose', 'customPurposeName', 'institutionName', 'title', 'subject', 'totalMarks',
         'startTime', 'endTime', 'startTimeMs', 'endTimeMs',
         'scheduleVersion', 'rescheduledAt', 'previousStartTime', 'rescheduledFromActive',
         'adminTimezone', 'adminTimezoneOffset', 'partMode',
         'partNavigationMode', 'isMultiPart', 'timeConfiguration',
         'duration', 'password', 'participantLimit', 'autoGradeMCQ',
-        'enableNegativeMarking', 'negativeMarkValue', 'showPercentageScore',
+        'enableNegativeMarking', 'negativeMarkValue', 'allQuestionsNegativeMarkValue', 'showPercentageScore',
         'examMonitoring'
       ];
       let questionKeys = ['parts', 'sections'];
@@ -249,13 +249,13 @@ service cloud.firestore {
           )
         ) &&
         onlyKeysChanged([
-          'purpose', 'institutionName', 'title', 'subject', 'totalMarks',
+          'purpose', 'customPurposeName', 'institutionName', 'title', 'subject', 'totalMarks',
           'startTime', 'endTime', 'startTimeMs', 'endTimeMs',
           'scheduleVersion', 'rescheduledAt', 'previousStartTime', 'rescheduledFromActive',
           'adminTimezone', 'adminTimezoneOffset', 'partMode',
           'partNavigationMode', 'isMultiPart', 'timeConfiguration',
           'duration', 'password', 'participantLimit', 'autoGradeMCQ',
-          'enableNegativeMarking', 'negativeMarkValue', 'showPercentageScore',
+          'enableNegativeMarking', 'negativeMarkValue', 'allQuestionsNegativeMarkValue', 'showPercentageScore',
           'examMonitoring',
           'parts', 'sections', 'answerKeyCorrectionVersion', 'participantForm',
           'status', 'shareUrl', 'publishedAt',

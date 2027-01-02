@@ -77,7 +77,11 @@ export default function CreateActivityWizard({
   const [formData, setFormData] = useState(() => {
     if (initialActivity) {
       return {
-        purpose: initialActivity.purpose || 'Exam',
+        purpose:
+          initialActivity.purpose === 'Other' || initialActivity.purpose === 'Others'
+            ? 'Homework'
+            : (initialActivity.purpose || 'Exam'),
+        customPurposeName: initialActivity.customPurposeName || '',
         institutionName: initialActivity.institutionName || initialActivity.organization || '',
         ownerUid: initialActivity.ownerUid || initialActivity.adminUid || user.uid,
         ownerEmail: initialActivity.ownerEmail || '',
@@ -118,7 +122,8 @@ export default function CreateActivityWizard({
         participantLimit: initialActivity.participantLimit ?? '',
         autoGradeMCQ: initialActivity.autoGradeMCQ ?? false,
         enableNegativeMarking: initialActivity.enableNegativeMarking ?? false,
-        negativeMarkValue: initialActivity.negativeMarkValue ?? '0.25',
+        negativeMarkValue: initialActivity.negativeMarkValue ?? '',
+        allQuestionsNegativeMarkValue: initialActivity.allQuestionsNegativeMarkValue ?? '',
         showPercentageScore: initialActivity.showPercentageScore ?? false,
         examMonitoring: normalizeExamMonitoring(initialActivity.examMonitoring),
         participantForm: (Array.isArray(initialActivity.participantForm) && initialActivity.participantForm.length > 0)
@@ -171,7 +176,8 @@ export default function CreateActivityWizard({
       participantLimit: '',
       autoGradeMCQ: false,
       enableNegativeMarking: false,
-      negativeMarkValue: '0.25',
+      negativeMarkValue: '',
+      allQuestionsNegativeMarkValue: '',
       showPercentageScore: false,
       examMonitoring: normalizeExamMonitoring(null),
       participantForm: [
@@ -416,6 +422,9 @@ export default function CreateActivityWizard({
 
   const validateActivityCombinationsPayload = (payload) => {
     if (!payload) return null;
+    if (payload.purpose === 'Custom' && !String(payload.customPurposeName || '').trim()) {
+      return 'Please enter a custom activity name in Basic Information.';
+    }
     const isExam = payload.purpose === 'Exam';
     if (payload.partMode === 'sections' && Array.isArray(payload.sections)) {
       for (let s = 0; s < payload.sections.length; s += 1) {
@@ -432,9 +441,12 @@ export default function CreateActivityWizard({
         }
       }
     } else if (Array.isArray(payload.parts)) {
+      let totalCalculatedPartsMarks = 0;
+      let hasAnyQuestions = false;
       for (let i = 0; i < payload.parts.length; i += 1) {
         const p = payload.parts[i];
         if ((p.questions || []).length === 0) continue;
+        hasAnyQuestions = true;
         const targetTotal = payload.parts.length === 1
           ? (Number(payload.totalMarks) || Number(p.partTotalMarks) || 0)
           : (Number(p.partTotalMarks) || 0);
@@ -442,6 +454,11 @@ export default function CreateActivityWizard({
         if (!val.valid) {
           return `Part ${i + 1}: ${val.errors[0]}`;
         }
+        totalCalculatedPartsMarks += val.calculatedMarks;
+      }
+      const expectedTotal = Number(payload.totalMarks) || 0;
+      if (hasAnyQuestions && expectedTotal > 0 && totalCalculatedPartsMarks !== expectedTotal) {
+        return `Total marks mismatch! Expected Total Marks: ${expectedTotal}, Calculated Question Marks: ${totalCalculatedPartsMarks}.`;
       }
     }
     return null;

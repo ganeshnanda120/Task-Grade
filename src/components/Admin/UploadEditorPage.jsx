@@ -1,5 +1,7 @@
 import { useState, useRef } from 'react';
 import { uploadActivityFile } from '../../services/activityService';
+import QuestionNegativeMarkingField from './QuestionNegativeMarkingField';
+import { validateQuestionNegativeMarkInput } from '../../utils/negativeMarkingUtils';
 
 export default function UploadEditorPage({
   activityId,
@@ -28,6 +30,17 @@ export default function UploadEditorPage({
       : hasLockedMarks
       ? String(combinationContext.lockedMarks)
       : ''
+  );
+  const [negativeMark, setNegativeMark] = useState(
+    questionToEdit?.negativeMark !== undefined && questionToEdit?.negativeMark !== null
+      ? String(questionToEdit.negativeMark)
+      : ''
+  );
+  const [negInputActive, setNegInputActive] = useState(() =>
+    Boolean(
+      questionToEdit?.hasExplicitNegativeMark ||
+      (questionToEdit?.negativeMark !== undefined && questionToEdit?.negativeMark !== null && questionToEdit?.negativeMark !== '')
+    )
   );
 
   // Answer Guidelines state
@@ -105,6 +118,8 @@ export default function UploadEditorPage({
   const resetFormState = () => {
     setQuestionText('');
     setMarks('');
+    setNegativeMark('');
+    setNegInputActive(false);
     setAnswerGuidelines('');
     setAttachedFiles([]);
     setError('');
@@ -315,6 +330,15 @@ export default function UploadEditorPage({
         })
       );
 
+      const negValidation = validateQuestionNegativeMarkInput(negativeMark, marks);
+      if (!negValidation.valid) {
+        setError(negValidation.error);
+        return null;
+      }
+      const hasExplicitNeg =
+        (Boolean(formData?.enableNegativeMarking) && negValidation.numericValue !== null) ||
+        (!formData?.enableNegativeMarking && negInputActive && negValidation.numericValue !== null);
+
       const firstFile = uploadedAttachedFiles[0];
       const isDataUrl = firstFile?.url?.startsWith('data:');
 
@@ -323,6 +347,8 @@ export default function UploadEditorPage({
         type: 'upload',
         questionText: questionText ? questionText.trim() : (firstFile?.name ? `Question Document: ${firstFile.name}` : 'Uploaded Question File'),
         marks: marks ? parseFloat(marks) : null,
+        negativeMark: hasExplicitNeg ? negValidation.numericValue : null,
+        hasExplicitNegativeMark: hasExplicitNeg,
         answerRequired: questionToEdit?.answerRequired !== undefined ? questionToEdit.answerRequired : false,
         answerGuidelines: answerGuidelines.trim(),
         description: answerGuidelines.trim(),
@@ -445,32 +471,51 @@ export default function UploadEditorPage({
               />
             </div>
 
-            <div className="form-group mb-0" style={{ maxWidth: '240px' }}>
-              <label className="form-label font-semibold text-sm" htmlFor="upload-marks">
-                Marks {isExam ? <span className="req-star">*</span> : <span className="optional-tag">(Optional)</span>}
-              </label>
-              <input
-                type="text"
-                id="upload-marks"
-                className="form-input mcq-marks-input"
-                inputMode="decimal"
-                placeholder="e.g. 1"
-                value={marks}
-                disabled={hasLockedMarks}
-                onChange={(e) => {
-                  if (hasLockedMarks) return;
+            {/* MARKS & NEGATIVE MARKING CONFIGURATION */}
+            <div className="form-grid-2">
+              <div className="form-group mb-0" style={{ maxWidth: '240px' }}>
+                <label className="form-label font-semibold text-sm" htmlFor="upload-marks">
+                  Marks {isExam ? <span className="req-star">*</span> : <span className="optional-tag">(Optional)</span>}
+                </label>
+                <input
+                  type="text"
+                  id="upload-marks"
+                  className="form-input mcq-marks-input"
+                  inputMode="decimal"
+                  placeholder="e.g. 1"
+                  value={marks}
+                  disabled={hasLockedMarks}
+                  onChange={(e) => {
+                    if (hasLockedMarks) return;
+                    setError('');
+                    const val = e.target.value;
+                    if (val === '' || /^\d*\.?\d*$/.test(val)) {
+                      setMarks(val);
+                    }
+                  }}
+                />
+                {hasLockedMarks && (
+                  <span className="text-xs text-primary block mt-1">
+                    OR alternative marks locked to {combinationContext.lockedMarks} to match the existing branch.
+                  </span>
+                )}
+              </div>
+
+              <QuestionNegativeMarkingField
+                formData={formData}
+                questionType="upload"
+                value={negativeMark}
+                isActive={negInputActive}
+                onToggleActive={(active) => {
                   setError('');
-                  const val = e.target.value;
-                  if (val === '' || /^\d*\.?\d*$/.test(val)) {
-                    setMarks(val);
-                  }
+                  setNegInputActive(active);
                 }}
+                onChange={(val) => {
+                  setError('');
+                  setNegativeMark(val);
+                }}
+                inputId="upload-negative-mark"
               />
-              {hasLockedMarks && (
-                <span className="text-xs text-primary block mt-1">
-                  OR alternative marks locked to {combinationContext.lockedMarks} to match the existing branch.
-                </span>
-              )}
             </div>
           </div>
 

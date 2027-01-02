@@ -27,6 +27,7 @@ import {
   getQuestionUploadedFiles,
   getQuestionDescriptionText
 } from '../../utils/questionUtils';
+import { resolveQuestionNegativeMark } from '../../utils/negativeMarkingUtils';
 import ActivityAccessDenied from './ActivityAccessDenied';
 import ClickableTruncatedText from '../Common/ClickableTruncatedText';
 
@@ -163,6 +164,7 @@ export default function SubmissionChecker({
       initMap[q.id] = {
         marksAwarded: initialMarks,
         feedback: isLegacyAutoFeedback ? '' : rawFeedback,
+        evaluationStatus: prev.evaluationStatus || null,
         isManuallyOverridden: prev.isManuallyOverridden || false
       };
     });
@@ -185,6 +187,7 @@ export default function SubmissionChecker({
               next[qId] = {
                 marksAwarded: qData.marksAwarded ?? '',
                 feedback: qData.feedback || '',
+                evaluationStatus: qData.evaluationStatus || null,
                 isManuallyOverridden: qData.isManuallyOverridden || false
               };
             }
@@ -472,6 +475,41 @@ export default function SubmissionChecker({
       [question.id]: {
         ...(prev[question.id] || {}),
         marksAwarded: val,
+        isManuallyOverridden: question.type === 'mcq' && activity?.autoGradeMCQ !== false
+      }
+    }));
+  };
+
+  // Handle quick Correct / Wrong selection for manual questions
+  const handleSelectEvalStatus = (question, status) => {
+    if (isReadOnlyShare) return;
+    setIsDirty(true);
+    setSaveSuccessMsg('');
+
+    const maxM = question.marks !== undefined && question.marks !== '' ? parseFloat(question.marks) : 0;
+    const negPenalty = resolveQuestionNegativeMark(activity, question);
+    const nextMarks =
+      status === 'correct'
+        ? String(Number.isFinite(maxM) ? maxM : 0)
+        : String(negPenalty > 0 ? -negPenalty : 0);
+
+    const validation = validateQuestionMarks(nextMarks, question, activity);
+    if (!validation.valid) {
+      setValidationErrors((prev) => ({ ...prev, [question.id]: validation.error }));
+    } else {
+      setValidationErrors((prev) => {
+        const next = { ...prev };
+        delete next[question.id];
+        return next;
+      });
+    }
+
+    setGrades((prev) => ({
+      ...prev,
+      [question.id]: {
+        ...(prev[question.id] || {}),
+        marksAwarded: nextMarks,
+        evaluationStatus: status,
         isManuallyOverridden: question.type === 'mcq' && activity?.autoGradeMCQ !== false
       }
     }));
@@ -1133,6 +1171,32 @@ export default function SubmissionChecker({
                                   <label className="form-label font-bold text-xs" htmlFor={`marks_${q.id}`}>
                                     Marks Awarded (Max: {q.marks || 0}):
                                   </label>
+                                  {!isAutoGradedMcqQuestion(q, activity) &&
+                                    (activity?.enableNegativeMarking || resolveQuestionNegativeMark(activity, q) > 0) &&
+                                    (() => {
+                                      const currentStatus = grades[q.id]?.evaluationStatus || null;
+                                      const negPenalty = resolveQuestionNegativeMark(activity, q);
+                                      return (
+                                        <div className="eval-status-actions">
+                                          <button
+                                            type="button"
+                                            className={`btn-eval-status correct${currentStatus === 'correct' ? ' active' : ''}`}
+                                            disabled={isReadOnlyShare}
+                                            onClick={() => handleSelectEvalStatus(q, 'correct')}
+                                          >
+                                            ✓ Correct (+{q.marks || 0})
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className={`btn-eval-status wrong${currentStatus === 'wrong' ? ' active' : ''}`}
+                                            disabled={isReadOnlyShare}
+                                            onClick={() => handleSelectEvalStatus(q, 'wrong')}
+                                          >
+                                            ✕ Wrong ({negPenalty > 0 ? `-${negPenalty}` : '0'})
+                                          </button>
+                                        </div>
+                                      );
+                                    })()}
                                   <div className="marks-input-wrapper">
                                     <input
                                       type="number"

@@ -11,6 +11,7 @@ import {
   ensureParticipantSlotWithinLimit
 } from '../../services/submissionService';
 import { syncServerTime, getSynchronizedTime, parseActivityTime } from '../../services/timeSyncService';
+import { getActivityTypeDisplayLabel } from '../../utils/activityTypeUtils';
 import ClickableTruncatedText from '../Common/ClickableTruncatedText';
 import {
   getParticipantAttempt,
@@ -951,7 +952,7 @@ export default function StudentActivityScreen({
             {/* Activity Info */}
             <div className="activity-info-box">
               <span className="activity-purpose-label">
-                {activity.purpose || 'Exam'}
+                {getActivityTypeDisplayLabel(activity)}
               </span>
               <ClickableTruncatedText
                 as="h2"
@@ -1360,7 +1361,7 @@ export default function StudentActivityScreen({
               </div>
               <div className="info-detail-row flex-between py-2 border-bottom">
                 <span className="text-xs font-semibold text-muted">Type</span>
-                <span className="text-xs font-bold text-dark">{activity.purpose || 'Exam'}</span>
+                <span className="text-xs font-bold text-dark">{getActivityTypeDisplayLabel(activity)}</span>
               </div>
               {activity.endTime && (
                 <div className="info-detail-row flex-between py-2">
@@ -1513,7 +1514,7 @@ export default function StudentActivityScreen({
 
             <div className="text-center mb-6">
               <span className="activity-purpose-label text-xs uppercase font-bold text-muted tracking-wider block mb-1">
-                {activity.purpose || 'Exam'}
+                {getActivityTypeDisplayLabel(activity)}
               </span>
               <h2 className="activity-title-headline text-2xl font-extrabold text-dark mb-2">
                 {activity.title}
@@ -1729,7 +1730,7 @@ export default function StudentActivityScreen({
             {/* ACTIVITY INFO */}
             <div className="activity-info-box">
               <span className="activity-purpose-label">
-                {activity.purpose || 'Exam'}
+                {getActivityTypeDisplayLabel(activity)}
               </span>
               <ClickableTruncatedText
                 as="h2"
@@ -1851,7 +1852,7 @@ export default function StudentActivityScreen({
 
           <div className="activity-info-box">
             <span className="activity-purpose-label">
-              {activity.purpose || 'Exam'}
+              {getActivityTypeDisplayLabel(activity)}
             </span>
             <ClickableTruncatedText
               as="h2"
@@ -1891,7 +1892,7 @@ export default function StudentActivityScreen({
 
             <div className="info-detail-row">
               <span className="text-xs font-semibold text-muted">Type</span>
-              <span className="text-xs font-bold text-dark">{activity.purpose || 'Exam'}</span>
+              <span className="text-xs font-bold text-dark">{getActivityTypeDisplayLabel(activity)}</span>
             </div>
           </div>
 

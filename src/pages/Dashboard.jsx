@@ -12,6 +12,7 @@ const AdminHome = lazy(() => import('../components/Admin/AdminHome'));
 const Step5FinalizeShare = lazy(() => import('../components/Admin/Step5FinalizeShare'));
 const StudentSubmissionResult = lazy(() => import('../components/Student/StudentSubmissionResult'));
 import { getActivityById, subscribeActivityById } from '../services/activityService';
+import { getActivityTypeDisplayLabel } from '../utils/activityTypeUtils';
 import {
   ACTIVITY_PERMISSIONS,
   getActivityPermissionsForUser,
@@ -373,7 +374,7 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
       return {
         id: sub.submissionId || `sub_${ts}`,
         title: sub.activityTitle || sub.activity?.title || 'Activity',
-        purpose: sub.activity?.purpose || 'Exam',
+        purpose: getActivityTypeDisplayLabel(sub.activity),
         date: formatHistoryDateTime(ts),
         timestamp: ts,
         type: 'user',
@@ -392,7 +393,7 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
       return {
         id: act.activityId || `act_${ts}`,
         title: act.title || 'Activity',
-        purpose: act.purpose || 'Exam',
+        purpose: getActivityTypeDisplayLabel(act),
         date: formatHistoryDateTime(ts),
         timestamp: ts,
         type: 'admin',
@@ -681,7 +682,7 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
               {joinedActivity && (
                 <div className="found-activity-card fade-in mt-4">
                   <div className="found-activity-header">
-                    <span className="type-tag-badge">{joinedActivity.purpose || 'Exam'}</span>
+                    <span className="type-tag-badge">{getActivityTypeDisplayLabel(joinedActivity)}</span>
                     <ClickableTruncatedText
                       as="h3"
                       className="found-title"
@@ -716,7 +717,7 @@ export default function Dashboard({ user, profileData, onProfileUpdated }) {
                         navigate(`/activity/${joinedActivity.activityId}`);
                       }}
                     >
-                      Start {joinedActivity.purpose || 'Activity'} &rarr;
+                      Start {getActivityTypeDisplayLabel(joinedActivity)} &rarr;
                     </button>
                   </div>
                 </div>

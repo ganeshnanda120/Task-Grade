@@ -1,5 +1,7 @@
 import { useState, useRef } from 'react';
 import { uploadActivityFile } from '../../services/activityService';
+import QuestionNegativeMarkingField from './QuestionNegativeMarkingField';
+import { validateQuestionNegativeMarkInput } from '../../utils/negativeMarkingUtils';
 
 export default function WrittenEditorPage({
   activityId,
@@ -26,6 +28,17 @@ export default function WrittenEditorPage({
       : hasLockedMarks
       ? String(combinationContext.lockedMarks)
       : ''
+  );
+  const [negativeMark, setNegativeMark] = useState(
+    questionToEdit?.negativeMark !== undefined && questionToEdit?.negativeMark !== null
+      ? String(questionToEdit.negativeMark)
+      : ''
+  );
+  const [negInputActive, setNegInputActive] = useState(() =>
+    Boolean(
+      questionToEdit?.hasExplicitNegativeMark ||
+      (questionToEdit?.negativeMark !== undefined && questionToEdit?.negativeMark !== null && questionToEdit?.negativeMark !== '')
+    )
   );
 
   // Written Answer Guidelines state
@@ -58,6 +71,8 @@ export default function WrittenEditorPage({
   const resetFormState = () => {
     setQuestionText('');
     setMarks('');
+    setNegativeMark('');
+    setNegInputActive(false);
     setAnswerGuidelines('');
     setAttachedFiles([]);
     setError('');
@@ -206,6 +221,15 @@ export default function WrittenEditorPage({
         })
       );
 
+      const negValidation = validateQuestionNegativeMarkInput(negativeMark, marks);
+      if (!negValidation.valid) {
+        setError(negValidation.error);
+        return null;
+      }
+      const hasExplicitNeg =
+        (Boolean(formData?.enableNegativeMarking) && negValidation.numericValue !== null) ||
+        (!formData?.enableNegativeMarking && negInputActive && negValidation.numericValue !== null);
+
       const firstFile = uploadedAttachedFiles[0];
 
       const questionObj = {
@@ -213,6 +237,8 @@ export default function WrittenEditorPage({
         type: 'written',
         questionText: questionText.trim(),
         marks: marks ? parseFloat(marks) : null,
+        negativeMark: hasExplicitNeg ? negValidation.numericValue : null,
+        hasExplicitNegativeMark: hasExplicitNeg,
         answerRequired: questionToEdit?.answerRequired !== false,
         answerGuidelines: answerGuidelines.trim(),
         description: answerGuidelines.trim(),
@@ -481,34 +507,52 @@ export default function WrittenEditorPage({
               </div>
             )}
 
-            {/* MARKS FIELD */}
+            {/* MARKS & NEGATIVE MARKING FIELDS */}
             <div className="marks-section-inside-box1 mt-5 pt-4 border-top">
-              <div className="form-group mb-0" style={{ maxWidth: '240px' }}>
-                <label className="form-label font-semibold text-sm" htmlFor="written-marks">
-                  Marks {isExam ? <span className="req-star">*</span> : <span className="optional-tag">(Optional)</span>}
-                </label>
-                <input
-                  type="text"
-                  id="written-marks"
-                  className="form-input mcq-marks-input"
-                  inputMode="decimal"
-                  placeholder="e.g. 1"
-                  value={marks}
-                  disabled={hasLockedMarks}
-                  onChange={(e) => {
-                    if (hasLockedMarks) return;
+              <div className="form-grid-2">
+                <div className="form-group mb-0" style={{ maxWidth: '240px' }}>
+                  <label className="form-label font-semibold text-sm" htmlFor="written-marks">
+                    Marks {isExam ? <span className="req-star">*</span> : <span className="optional-tag">(Optional)</span>}
+                  </label>
+                  <input
+                    type="text"
+                    id="written-marks"
+                    className="form-input mcq-marks-input"
+                    inputMode="decimal"
+                    placeholder="e.g. 1"
+                    value={marks}
+                    disabled={hasLockedMarks}
+                    onChange={(e) => {
+                      if (hasLockedMarks) return;
+                      setError('');
+                      const val = e.target.value;
+                      if (val === '' || /^\d*\.?\d*$/.test(val)) {
+                        setMarks(val);
+                      }
+                    }}
+                  />
+                  {hasLockedMarks && (
+                    <span className="text-xs text-primary block mt-1">
+                      OR alternative marks locked to {combinationContext.lockedMarks} to match the existing branch.
+                    </span>
+                  )}
+                </div>
+
+                <QuestionNegativeMarkingField
+                  formData={formData}
+                  questionType="written"
+                  value={negativeMark}
+                  isActive={negInputActive}
+                  onToggleActive={(active) => {
                     setError('');
-                    const val = e.target.value;
-                    if (val === '' || /^\d*\.?\d*$/.test(val)) {
-                      setMarks(val);
-                    }
+                    setNegInputActive(active);
                   }}
+                  onChange={(val) => {
+                    setError('');
+                    setNegativeMark(val);
+                  }}
+                  inputId="written-negative-mark"
                 />
-                {hasLockedMarks && (
-                  <span className="text-xs text-primary block mt-1">
-                    OR alternative marks locked to {combinationContext.lockedMarks} to match the existing branch.
-                  </span>
-                )}
               </div>
             </div>
           </div>

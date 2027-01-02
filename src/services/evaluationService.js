@@ -1,4 +1,5 @@
 import { doc, getDoc, setDoc, updateDoc, deleteDoc, getDocs, collection, query, where, runTransaction, writeBatch } from 'firebase/firestore';
+import { resolveQuestionNegativeMark } from '../utils/negativeMarkingUtils.js';
 
 export const EVALUATION_INLINE_BYTE_LIMIT = 850 * 1024; // 850 KB safe inline threshold (< 1 MiB Firestore limit)
 export const EVALUATION_CHUNK_MAX_BYTES = 240 * 1024; // ~240 KB per chunk document
@@ -296,10 +297,8 @@ export const validateQuestionMarks = (rawMarks, question, activity = {}) => {
   }
 
   const maxM = question.marks ? parseFloat(question.marks) : 0;
-  const isNegEnabled = !!activity.enableNegativeMarking;
-  const defaultNeg = parseFloat(activity.negativeMarkValue || '0.25') || 0;
-  const qNeg = question.negativeMark !== undefined ? parseFloat(question.negativeMark) : defaultNeg;
-  const minAllowed = isNegEnabled ? -qNeg : 0;
+  const qNeg = resolveQuestionNegativeMark(activity, question);
+  const minAllowed = -qNeg;
 
   if (num > maxM) {
     return { valid: false, error: `Awarded marks cannot exceed maximum marks (${maxM}).` };
@@ -321,8 +320,6 @@ export const validateQuestionMarks = (rawMarks, question, activity = {}) => {
  */
 export const calculateSubmissionEvaluation = (activity, submission, currentGrades = {}) => {
   const isAutoGradeEnabled = activity?.autoGradeMCQ !== false;
-  const isNegativeMarking = !!activity?.enableNegativeMarking;
-  const defaultNeg = parseFloat(activity?.negativeMarkValue || '0.25') || 0;
 
   const normalized = normalizeActivityQuestions(activity);
   const answersMap = submission.answers || {};
@@ -423,10 +420,9 @@ export const calculateSubmissionEvaluation = (activity, submission, currentGrade
             awarded = maxM;
             if (!feedback) feedback = 'Correct Answer';
           } else {
-            const negVal = q.negativeMark !== undefined && q.negativeMark !== null ? parseFloat(q.negativeMark) : defaultNeg;
-            const penalty = isNegativeMarking ? negVal : 0;
-            awarded = -penalty;
-            if (!feedback) feedback = isNegativeMarking ? `Incorrect Answer (-${penalty} marks)` : 'Incorrect Answer';
+            const penalty = resolveQuestionNegativeMark(activity, q);
+            awarded = penalty > 0 ? -penalty : 0;
+            if (!feedback) feedback = penalty > 0 ? `Incorrect Answer (-${penalty} marks)` : 'Incorrect Answer';
           }
         }
       }
@@ -460,6 +456,7 @@ export const calculateSubmissionEvaluation = (activity, submission, currentGrade
       maxMarks: maxM,
       feedback,
       evalStatus,
+      evaluationStatus: currentGrade.evaluationStatus || null,
       isAutoGraded,
       isAnswered: answered,
       evaluatedAt: currentGrade.evaluatedAt || new Date().toISOString()

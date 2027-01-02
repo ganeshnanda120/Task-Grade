@@ -218,6 +218,7 @@ const slimLargeDataUrls = (payload) => {
 
 const BASIC_INFO_KEYS = [
   'purpose',
+  'customPurposeName',
   'institutionName',
   'title',
   'subject',
@@ -240,6 +241,7 @@ const BASIC_INFO_KEYS = [
   'autoGradeMCQ',
   'enableNegativeMarking',
   'negativeMarkValue',
+  'allQuestionsNegativeMarkValue',
   'showPercentageScore',
   'examMonitoring'
 ];

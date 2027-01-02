@@ -9855,6 +9855,94 @@ img, video, canvas, svg {
   display: none !important;
 }
 
+.btn-add-neg-marking {
+  background: transparent;
+  border: none;
+  padding: 4px 0;
+  color: #2563eb;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.btn-add-neg-marking:hover {
+  text-decoration: underline;
+}
+
+[data-theme="dark"] .btn-add-neg-marking {
+  color: #60a5fa;
+}
+
+.question-neg-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.btn-remove-neg-marking {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 1.1rem;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.btn-remove-neg-marking:hover {
+  color: #dc2626;
+  border-color: rgba(220, 38, 38, 0.4);
+  background: rgba(220, 38, 38, 0.08);
+}
+
+.eval-status-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.btn-eval-status {
+  padding: 6px 14px;
+  border-radius: 8px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  border: 1.5px solid var(--border-color);
+  background: transparent;
+  color: var(--text-dark);
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.btn-eval-status.correct.active {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: #10b981;
+  color: #047857;
+}
+
+.btn-eval-status.wrong.active {
+  background: rgba(239, 68, 68, 0.15);
+  border-color: #ef4444;
+  color: #b91c1c;
+}
+
+[data-theme="dark"] .btn-eval-status.correct.active {
+  color: #34d399;
+}
+
+[data-theme="dark"] .btn-eval-status.wrong.active {
+  color: #f87171;
+}
+
 .written-textarea {
   width: 100%;
   min-height: 170px;

@@ -7,6 +7,7 @@ import {
   validateExamMonitoring
 } from '../../utils/examMonitoringUtils';
 import { parseScheduleTimeMs, validateStartTimeUpdate } from '../../utils/scheduleUtils';
+import { ACTIVITY_PURPOSE_OPTIONS } from '../../utils/activityTypeUtils';
 
 const TIME_CONFIG_OPTIONS = [
   { id: 'individual_question', label: 'Individual question time', infoKey: 'individualQuestionTime' },
@@ -48,7 +49,7 @@ const INFO_POPUP_CONTENT = {
   }
 };
 
-const PURPOSE_OPTIONS = ['Exam', 'Assignment', 'Custom', 'Other'];
+const PURPOSE_OPTIONS = ACTIVITY_PURPOSE_OPTIONS;
 
 export default function Step2BasicInfo({
   activityId,
@@ -489,6 +490,17 @@ export default function Step2BasicInfo({
       if (!formData.totalMarks || Number(formData.totalMarks) <= 0) {
         newErrors.totalMarks = 'Total Marks is compulsory for Exam.';
       }
+    } else if (formData.totalMarks !== undefined && formData.totalMarks !== null && String(formData.totalMarks).trim() !== '') {
+      const tm = Number(formData.totalMarks);
+      if (isNaN(tm) || tm <= 0) {
+        newErrors.totalMarks = 'Total Marks must be a positive number.';
+      }
+    }
+
+    if (formData.purpose === 'Custom') {
+      if (!formData.customPurposeName || !formData.customPurposeName.trim()) {
+        newErrors.customPurposeName = 'Please enter a custom activity name.';
+      }
     }
 
     const startValidation = validateStartTimeUpdate({
@@ -627,10 +639,27 @@ export default function Step2BasicInfo({
       newErrors.examMonitoringPause = monitoringCheck.error;
     }
 
-    if (formData.enableNegativeMarking && formData.autoGradeMCQ) {
-      const negVal = Number(formData.negativeMarkValue);
-      if (formData.negativeMarkValue === '' || formData.negativeMarkValue === undefined || isNaN(negVal) || negVal <= 0) {
-        newErrors.negativeMarkValue = 'Please enter a valid positive negative-mark value for auto-graded MCQs.';
+    if (formData.enableNegativeMarking) {
+      if (
+        formData.autoGradeMCQ &&
+        formData.negativeMarkValue !== undefined &&
+        formData.negativeMarkValue !== null &&
+        String(formData.negativeMarkValue).trim() !== ''
+      ) {
+        const negVal = Number(formData.negativeMarkValue);
+        if (isNaN(negVal) || negVal < 0) {
+          newErrors.negativeMarkValue = 'Please enter a valid non-negative value for auto-grading MCQs.';
+        }
+      }
+      if (
+        formData.allQuestionsNegativeMarkValue !== undefined &&
+        formData.allQuestionsNegativeMarkValue !== null &&
+        String(formData.allQuestionsNegativeMarkValue).trim() !== ''
+      ) {
+        const allNegVal = Number(formData.allQuestionsNegativeMarkValue);
+        if (isNaN(allNegVal) || allNegVal < 0) {
+          newErrors.allQuestionsNegativeMarkValue = 'Please enter a valid non-negative value for all questions.';
+        }
       }
     }
 
@@ -867,20 +896,68 @@ export default function Step2BasicInfo({
         <div className="form-grid-3">
           {/* Purpose */}
           <div className="form-group">
-            <label className="form-label" htmlFor="purpose">
-              Purpose <span className="req-star">*</span>
+            <label className="form-label flex-align-center gap-1" htmlFor="purpose">
+              <span>Purpose <span className="req-star">*</span></span>
+              {formData.purpose === 'Custom' && (
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  width="14"
+                  height="14"
+                  className="text-primary"
+                  aria-label="Customizable activity name"
+                >
+                  <path d="M12 20h9" />
+                  <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+                </svg>
+              )}
             </label>
             <select
               id="purpose"
               className="form-input select-input"
-              value={formData.purpose || 'Exam'}
-              onChange={(e) => handleInputChange('purpose', e.target.value)}
+              value={
+                formData.purpose === 'Other' || formData.purpose === 'Others'
+                  ? 'Homework'
+                  : (formData.purpose || 'Exam')
+              }
+              onChange={(e) => {
+                const nextPurpose = e.target.value;
+                setErrors((prev) => ({ ...prev, customPurposeName: '', totalMarks: '' }));
+                updateFormData({
+                  purpose: nextPurpose,
+                  ...(nextPurpose !== 'Custom' ? { customPurposeName: '' } : {})
+                });
+              }}
               required
             >
               {PURPOSE_OPTIONS.map((p) => (
                 <option key={p} value={p}>{p}</option>
               ))}
             </select>
+            {formData.purpose === 'Custom' && (
+              <div className="mt-2">
+                <input
+                  type="text"
+                  id="customPurposeName"
+                  className="form-input"
+                  placeholder="Enter custom activity name"
+                  value={formData.customPurposeName || ''}
+                  onChange={(e) => handleInputChange('customPurposeName', e.target.value)}
+                  onBlur={(e) => {
+                    const trimmed = e.target.value.trim();
+                    if (trimmed !== e.target.value) {
+                      updateFormData({ customPurposeName: trimmed });
+                    }
+                  }}
+                  required
+                />
+                {errors.customPurposeName && (
+                  <span className="field-error-text mt-1 block">{errors.customPurposeName}</span>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Title */}
@@ -2008,36 +2085,63 @@ export default function Step2BasicInfo({
           </div>
         </div>
 
-        {formData.enableNegativeMarking && formData.autoGradeMCQ && (
+        {formData.enableNegativeMarking && (
           <div className="negative-marking-inputs p-3 bg-light rounded mb-3 border">
-            <div className="form-group mb-0">
-              <label className="form-label text-xs font-semibold">
-                Negative Marks per Wrong Answer (e.g. 0.25, 0.5, 1.0) <span className="req-star">*</span>
-              </label>
-              <input
-                type="text"
-                className="form-input mcq-marks-input"
-                inputMode="decimal"
-                placeholder="0.25"
-                value={formData.negativeMarkValue || ''}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  if (val === '' || /^\d*\.?\d*$/.test(val)) {
-                    handleInputChange('negativeMarkValue', val);
-                  }
-                }}
-              />
-              {errors.negativeMarkValue && (
-                <span className="field-error-text mt-1 block">{errors.negativeMarkValue}</span>
+            <div className={formData.autoGradeMCQ ? 'form-grid-2' : ''}>
+              {formData.autoGradeMCQ && (
+                <div className="form-group mb-0">
+                  <label className="form-label text-xs font-semibold" htmlFor="mcq-negative-mark-global">
+                    Add negative marking for auto-grading MCQs <span className="optional-tag">(Optional)</span>
+                  </label>
+                  <input
+                    id="mcq-negative-mark-global"
+                    type="text"
+                    className="form-input mcq-marks-input"
+                    inputMode="decimal"
+                    placeholder="e.g. 0.25 or 1"
+                    value={formData.negativeMarkValue ?? ''}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === '' || /^\d*\.?\d*$/.test(val)) {
+                        handleInputChange('negativeMarkValue', val);
+                      }
+                    }}
+                  />
+                  {errors.negativeMarkValue && (
+                    <span className="field-error-text mt-1 block">{errors.negativeMarkValue}</span>
+                  )}
+                </div>
               )}
-            </div>
-          </div>
-        )}
 
-        {formData.enableNegativeMarking && !formData.autoGradeMCQ && (
-          <p className="text-xs text-muted mb-3">
-            Auto-grade MCQ is OFF — negative marks will be entered per question when creating MCQs.
-          </p>
+              <div className="form-group mb-0">
+                <label className="form-label text-xs font-semibold" htmlFor="all-questions-negative-mark-global">
+                  Negative marking for all questions <span className="optional-tag">(Optional)</span>
+                </label>
+                <input
+                  id="all-questions-negative-mark-global"
+                  type="text"
+                  className="form-input mcq-marks-input"
+                  inputMode="decimal"
+                  placeholder="e.g. 0.5"
+                  value={formData.allQuestionsNegativeMarkValue ?? ''}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val === '' || /^\d*\.?\d*$/.test(val)) {
+                      handleInputChange('allQuestionsNegativeMarkValue', val);
+                    }
+                  }}
+                />
+                {errors.allQuestionsNegativeMarkValue && (
+                  <span className="field-error-text mt-1 block">{errors.allQuestionsNegativeMarkValue}</span>
+                )}
+              </div>
+            </div>
+            <p className="text-xs text-muted mt-2 mb-0">
+              {formData.autoGradeMCQ
+                ? 'MCQ-specific value applies to auto-graded MCQs; all-questions value applies to Written/Upload (and MCQs if MCQ-specific is blank). Individual question overrides always take priority.'
+                : 'Applies as the default negative mark across MCQ, Written, and Upload questions unless overridden on an individual question.'}
+            </p>
+          </div>
         )}
 
         {/* 3. Show Percentage */}

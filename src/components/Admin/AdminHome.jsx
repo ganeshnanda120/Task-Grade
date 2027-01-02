@@ -13,6 +13,7 @@ import {
 import { getActivityById } from '../../services/activityService';
 import { copyTextToClipboard } from '../../services/invitationService';
 import { sortNewestFirst } from '../../utils/timeUtils';
+import { getActivityTypeDisplayLabel, getNormalizedPurposeCategory } from '../../utils/activityTypeUtils';
 import { syncServerTime, getSynchronizedTime } from '../../services/timeSyncService';
 import { computeSubAdminActivityState } from '../../utils/subAdminWorkflowUtils';
 import {
@@ -371,13 +372,8 @@ export default function AdminHome({
     }
 
     if (typeFilter !== 'All') {
-      const purposeLower = (act.purpose || 'Exam').toLowerCase();
-      const filterLower = typeFilter.toLowerCase();
-      if (typeFilter === 'Other') {
-        if (['exam', 'assignment', 'custom'].includes(purposeLower)) {
-          return false;
-        }
-      } else if (purposeLower !== filterLower) {
+      const normalizedCategory = getNormalizedPurposeCategory(act);
+      if (normalizedCategory.toLowerCase() !== typeFilter.toLowerCase()) {
         return false;
       }
     }
@@ -577,7 +573,7 @@ export default function AdminHome({
                 <div key={act.activityId} className="activity-card draft-card-theme">
                   <div className="card-top-bar">
                     <span className={`purpose-tag tag-${(act.purpose || 'Exam').toLowerCase()}`}>
-                      {act.purpose || 'Exam'}
+                      {getActivityTypeDisplayLabel(act)}
                     </span>
                     <span className="draft-badge-pill">✎ Draft</span>
                   </div>
@@ -976,7 +972,7 @@ export default function AdminHome({
                   <div className="activity-card active-card-theme admin-active-desktop-card">
                   <div className="card-top-bar">
                     <span className={`purpose-tag tag-${(act.purpose || 'Exam').toLowerCase()}`}>
-                      {act.purpose || 'Exam'}
+                      {getActivityTypeDisplayLabel(act)}
                     </span>
                     <span className="active-badge-pill">● Active</span>
                   </div>
@@ -1264,7 +1260,7 @@ export default function AdminHome({
 
           <div className="category-filter-pills">
             <span className="filter-lbl">Category:</span>
-            {['All', 'Exam', 'Assignment', 'Custom', 'Other'].map((cat) => (
+            {['All', 'Exam', 'Assignment', 'Homework', 'Custom'].map((cat) => (
               <button
                 key={cat}
                 type="button"
@@ -1356,7 +1352,7 @@ export default function AdminHome({
                 >
                   <div className="history-item-main">
                     <span className="type-badge admin">
-                      {act.purpose || 'Exam'}
+                      {getActivityTypeDisplayLabel(act)}
                     </span>
                     <div className="admin-completed-title-wrap">
                       <ClickableTruncatedText
