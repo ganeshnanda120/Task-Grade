@@ -50,9 +50,16 @@ export const computeSubAdminActivityState = (
 
   const perms = permsInfo.permissions || {};
   const withdrawnMap = subAdminState?.withdrawnPermissions || {};
-  const isDraft = String(activity.status || '').toLowerCase() === 'draft';
+  const statusLower = String(activity.status || '').toLowerCase();
+  const computedLower = String(activity.computedStatus || '').toLowerCase();
+  const isDraft = statusLower === 'draft';
+  const isExplicitlyCompleted =
+    statusLower === 'completed' ||
+    statusLower === 'expired' ||
+    computedLower === 'completed' ||
+    computedLower === 'expired';
   const endMs = parseScheduleTimeMs(activity.endTimeMs ?? activity.endTime);
-  const hasEnded = endMs !== null && nowMs >= endMs;
+  const hasEnded = isExplicitlyCompleted || (endMs !== null && nowMs >= endMs);
 
   const activePermissions = [];
   const completePermissions = [];
@@ -79,7 +86,7 @@ export const computeSubAdminActivityState = (
     }
 
     if (key === 'questionGeneration' || key === 'participantFormGeneration') {
-      const isDone = subAdminState?.[key]?.completed === true;
+      const isDone = subAdminState?.[key]?.completed === true || hasEnded;
       if (isDone) {
         completePermissions.push(key);
       } else {

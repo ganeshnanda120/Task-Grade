@@ -6,6 +6,20 @@
 export const parseScheduleTimeMs = (val) => {
   if (val === undefined || val === null || val === '') return null;
   if (typeof val === 'number' && !Number.isNaN(val)) return val;
+  if (val instanceof Date) {
+    const ms = val.getTime();
+    return Number.isNaN(ms) ? null : ms;
+  }
+  if (typeof val === 'object') {
+    if (typeof val.toMillis === 'function') {
+      const ms = val.toMillis();
+      return typeof ms === 'number' && !Number.isNaN(ms) ? ms : null;
+    }
+    if (typeof val.seconds === 'number') {
+      const nanos = typeof val.nanoseconds === 'number' ? val.nanoseconds : 0;
+      return val.seconds * 1000 + Math.floor(nanos / 1e6);
+    }
+  }
   const ms = Date.parse(String(val));
   return Number.isNaN(ms) ? null : ms;
 };

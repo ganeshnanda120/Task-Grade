@@ -82,14 +82,43 @@ export default function AdminHome({
     refreshTime();
     const timer = setInterval(() => {
       if (active) setSyncedNowMs(getSynchronizedTime());
-    }, 30000);
+    }, 5000);
+    const handleVisibilityOrFocus = () => {
+      if (active && document.visibilityState !== 'hidden') {
+        setSyncedNowMs(getSynchronizedTime());
+      }
+    };
     window.addEventListener('online', refreshTime);
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
     return () => {
       active = false;
       clearInterval(timer);
       window.removeEventListener('online', refreshTime);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     };
   }, []);
+
+  // Schedule an exact tick when the next upcoming activity endTime arrives
+  useEffect(() => {
+    let nextDelayMs = null;
+    for (const act of activities) {
+      if (!act || act.status === 'draft') continue;
+      const endMs = act.endTimeMs ?? (act.endTime ? Date.parse(String(act.endTime)) : NaN);
+      if (typeof endMs === 'number' && !Number.isNaN(endMs) && endMs > syncedNowMs) {
+        const diff = endMs - syncedNowMs + 100;
+        if (nextDelayMs === null || diff < nextDelayMs) {
+          nextDelayMs = diff;
+        }
+      }
+    }
+    if (nextDelayMs === null || nextDelayMs > 2147483647) return undefined;
+    const timeoutId = setTimeout(() => {
+      setSyncedNowMs(getSynchronizedTime());
+    }, Math.max(50, nextDelayMs));
+    return () => clearTimeout(timeoutId);
+  }, [activities, syncedNowMs]);
 
   const subAdminActivityIdsKey = useMemo(() => {
     const uid = user?.uid;
@@ -335,10 +364,9 @@ export default function AdminHome({
     if (act.status === 'completed' || act.status === 'expired' || act.computedStatus === 'Completed' || act.computedStatus === 'Expired') {
       return false;
     }
-    const now = new Date();
-    const end = act.endTime ? new Date(act.endTime) : null;
+    const end = act.endTimeMs ? new Date(act.endTimeMs) : (act.endTime ? new Date(act.endTime) : null);
     const isValidEnd = end && !isNaN(end.getTime());
-    if (isValidEnd && now > end) {
+    if (isValidEnd && syncedNowMs >= end.getTime()) {
       return false;
     }
     const isPublished = act.status === 'published' || act.status === 'active' || act.shareUrl || act.computedStatus === 'Active';
@@ -347,15 +375,14 @@ export default function AdminHome({
 
   const isActivityCompleted = (act) => {
     if (act.status === 'draft') return false;
-    const now = new Date();
-    const end = act.endTime ? new Date(act.endTime) : null;
+    const end = act.endTimeMs ? new Date(act.endTimeMs) : (act.endTime ? new Date(act.endTime) : null);
     const isValidEnd = end && !isNaN(end.getTime());
     const isExplicitlyCompleted =
       act.status === 'completed' ||
       act.status === 'expired' ||
       act.computedStatus === 'Completed' ||
       act.computedStatus === 'Expired';
-    const isEndPassed = isValidEnd && now > end;
+    const isEndPassed = isValidEnd && syncedNowMs >= end.getTime();
     return isExplicitlyCompleted || isEndPassed;
   };
 

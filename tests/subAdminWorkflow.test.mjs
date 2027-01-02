@@ -171,3 +171,39 @@ test('Draft activities never appear in sub-admin Active list; Draft shows only M
   assert.equal(subEvalState.showInActive, false);
   assert.equal(subEvalState.showInDraft, false);
 });
+
+test('Published activity moves from Active to Complete for all sub-admin permissions once endTime arrives or status is completed', () => {
+  const actAll = baseActivity({
+    adminUids: ['sub_time'],
+    adminPermissions: {
+      sub_time: {
+        questionGeneration: true,
+        participantFormGeneration: true,
+        evaluation: true,
+        edit: true,
+        preview: true
+      }
+    }
+  });
+  const perms = getActivityPermissionsForUser(actAll, 'sub_time');
+
+  // Before end time without saved sub-admin completion -> Active
+  const before = computeSubAdminActivityState(actAll, perms, null, beforeEnd);
+  assert.equal(before.showInActive, true);
+  assert.equal(before.showInComplete, false);
+
+  // At/after end time -> moves out of Active into Complete even if questionGeneration wasn't saved individually
+  const atEnd = computeSubAdminActivityState(actAll, perms, null, Date.parse(actAll.endTime));
+  assert.equal(atEnd.showInActive, false);
+  assert.equal(atEnd.showInComplete, true);
+
+  // Firestore Timestamp-like endTime object also works
+  const actTs = baseActivity({
+    endTime: { seconds: Math.floor(Date.parse('2027-01-01T12:00:00.000Z') / 1000), nanoseconds: 0 },
+    adminUids: ['sub_ts'],
+    adminPermissions: { sub_ts: { evaluation: true } }
+  });
+  const tsPerms = getActivityPermissionsForUser(actTs, 'sub_ts');
+  assert.equal(computeSubAdminActivityState(actTs, tsPerms, null, beforeEnd).showInActive, true);
+  assert.equal(computeSubAdminActivityState(actTs, tsPerms, null, afterEnd).showInComplete, true);
+});
